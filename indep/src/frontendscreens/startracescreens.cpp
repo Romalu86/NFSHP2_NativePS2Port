@@ -2,6 +2,7 @@
 #include "Fred.hpp"
 #include "EventTree.hpp"
 #include "Language.hpp"
+#include "Flags.hpp"
 #include "CarInfo.hpp"
 #include "Race.hpp"
 #include "Player.hpp"
@@ -231,7 +232,7 @@ PreRaceStats::PreRaceStats(StartRaceScreens& owner,std::uint32_t screen)
         if (!row)continue;
         resources.Printf(screen,pos,"%2d",row->position);
         const auto& car=owner.services.frontend->raceSetup->cars->Car(static_cast<std::size_t>(row->model));
-        resources.Printf(screen,type,"%s",GetTranslatedString(*ui.language,car.GetFullName(*ui.language)));
+        resources.SetFittedText(screen,type,ui.language,GetTranslatedString(*ui.language,car.GetShortName(*ui.language)),status);
         resources.SetFittedText(screen,name,ui.language,row->name,type);
         if (knockout)resources.SetLanguageID(screen,status,static_cast<std::uint32_t>(row->status));
         else if (tournament)resources.Printf(screen,status,"%d",row->points);
@@ -309,6 +310,68 @@ const char* FigureOutRaceObjective(RaceScreenServices& services,std::int32_t pla
     }
     return nullptr;
 }
+std::string FormatRaceControlHints(RaceScreenServices& services,std::uint32_t screen,std::uint32_t textKey,
+    const char* format,std::uint32_t legacyButton,std::int32_t player)
+{
+    Require(format && services.frontend && services.frontend->ui && services.frontend->ui->resources,
+        "Race control hints have no actual frontend text owner");
+    auto& resources=*services.frontend->ui->resources;const auto* host=services.frontend->pcHost;
+    if(!services.frontend->raceSetup || !services.frontend->raceSetup->parameters ||
+        !services.frontend->raceSetup->parameters->specialPursuit)
+        return FormatLocalizedButtonText(format,legacyButton,512);
+    const auto* settings=host?host->PcSettings():nullptr;
+    auto device=host?host->PromptDevice():platform::NativePromptDevice::Original;
+    if(settings && settings->input.deviceMode[static_cast<size_t>(player)]==platform::NativeDeviceMode::Gamepad)
+        device=host->GamepadPromptDevice(player);
+    if(settings && settings->input.deviceMode[static_cast<size_t>(player)]==platform::NativeDeviceMode::Keyboard)
+        device=platform::NativePromptDevice::Keyboard;
+    auto* text=static_cast<FlailerTextChunk*>(resources.FindObject(screen,textKey,1));
+    if(text) {
+        const bool physical=settings && device!=platform::NativePromptDevice::Original;
+        const auto* active=services.frontend->screens?services.frontend->screens->active:nullptr;
+        const bool inlineParagraph=active && active->configuration && active->configuration->name &&
+            std::strcmp(active->configuration->name,"Pause BAC controls")==0;
+        const std::uint8_t columns=inlineParagraph?0:3;
+        if(text->nativePromptColumns!=columns)text->DeleteFlailerStrip();text->nativePromptColumns=columns;
+        if(text->nativePhysicalButtonLabel!=physical || text->nativePhysicalButtonDevice!=device)text->DeleteFlailerStrip();
+        text->nativePhysicalButtonLabel=physical;text->nativePhysicalButtonDevice=device;
+    }
+    if(!settings || device==platform::NativePromptDevice::Original)
+        return FormatLocalizedButtonText(format,legacyButton,512);
+    std::array<std::string,4> labels{};
+    const auto prompt=[&](int event) {
+        const auto value=platform::NativeActionPromptText(Input(services),settings->input,player,event,device);
+        if(text && !value.empty()) {
+            labels[static_cast<size_t>(event-126)]=device==platform::NativePromptDevice::Keyboard && value.size()>=2?
+                value.substr(1,value.size()-2):value;
+            return std::string(1,static_cast<char>(0x9a+event-126));
+        }
+        return value.empty()?std::string("[-]"):value;
+    };
+    std::string result;
+    for(const auto* at=reinterpret_cast<const unsigned char*>(format);*at;) {
+        if(at[0]=='%' && at[1]=='c') {result+=prompt(126);at+=2;while(*at==' ' || *at=='\t')++at;continue;}
+        if(IsHelpCharacter(*at)) {
+            const auto* end=at+1;auto last=*at;
+            // An authored chord is one action, not several independent
+            // commands. Replace the complete run so a new scheme can remove
+            // or add its actual modifier without leaving a stale Triangle.
+            for(;;) {
+                const auto* next=end;while(*next==' ' || *next=='\t')++next;
+                if(*next!='+')break;++next;while(*next==' ' || *next=='\t')++next;
+                if(!IsHelpCharacter(*next))break;last=*next;end=next+1;
+            }
+            const int event=last==0x8c?128:last==0x8d?129:(last==0x8f || last==0x8b)?127:0;
+            if(event){result+=prompt(event);at=end;while(*at==' ' || *at=='\t')++at;continue;}
+        }
+        result.push_back(static_cast<char>(*at++));
+    }
+    // Native key names can exceed the old single-byte substitution capacity.
+    // Grow only this completed localized field, retaining its original prose.
+    if(text && text->nativeActionLabels!=labels) {text->DeleteFlailerStrip();text->nativeActionLabels=std::move(labels);}
+    resources.SetLocalizedText(screen,textKey,result.c_str());
+    return result;
+}
 namespace {
 void AdvanceObjective(StartRaceScreens& manager,ScreenCallbackData& data)
 {
@@ -357,7 +420,7 @@ void PreRaceBlurb::HandleEvent(ScreenMessage message,ScreenCallbackData& data)
         if (joystickIsPluggedIn(&input,0))objectiveButtonChar=joystickGetButtonChar(&input,0,126);
         const auto* format=FigureOutRaceObjective(manager_.services,0);
         Require(format && ui.render,"Race objective has no source text or live renderer");
-        const auto text=FormatLocalizedButtonText(format,objectiveButtonChar,512);
+        const auto text=FormatRaceControlHints(manager_.services,screen_,0xAEFE36D8u,format,objectiveButtonChar);
         ui.render->RenderTextIntoRectangle(*ui.resources,screen_,0xAEFE36D8u,0xCCCF9A75u,text.c_str(),1.0f);
     } else if (message==ScreenMessage::Select)AdvanceObjective(manager_,data);
 }

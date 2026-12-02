@@ -5,6 +5,7 @@
 #include "indep/inc/CopDriver.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/TrackPath.hpp"
+#include "indep/inc/Track.hpp"
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/Player.hpp"
 #include "Chopper.hpp"
@@ -567,7 +568,7 @@ CarDriverResult pursuitExternalEntryThink(PursuitManager* manager, PursuitCollis
     return CAR_DRIVER_OK;
 }
 
-CarDriverResult pursuitEntryTeleport(PursuitCollisionEntry* entry, const float position[2], uint16_t heading)
+static CarDriverResult pursuitEntryPlaceAtPoint(PursuitCollisionEntry* entry,const float position[3],uint16_t heading)
 {
     if (!entry) return CAR_DRIVER_INVALID_BINDING;
     // This optional-Car branch exists in the actual original method.
@@ -588,12 +589,27 @@ CarDriverResult pursuitEntryTeleport(PursuitCollisionEntry* entry, const float p
         !binding.environment || !binding.environment->contact.terrain ||
         !binding.pools)
         return CAR_DRIVER_INVALID_BINDING;
-    const float location[3] = {position[0], position[1], 0.0f};
     if (carMovementSetMode(movement, 5) != CAR_MOVEMENT_OK)
         return CAR_DRIVER_MOVEMENT_FAILURE;
-    if (carMovementPlaceAndNotify(movement, driver, location, heading, 0.0f) != CAR_MOVEMENT_OK)
+    if (carMovementPlaceAndNotify(movement, driver, position, heading, 0.0f) != CAR_MOVEMENT_OK)
         return CAR_DRIVER_MOVEMENT_FAILURE;
     return CAR_DRIVER_OK;
+}
+
+CarDriverResult pursuitEntryTeleport(PursuitCollisionEntry* entry,const float position[2],uint16_t heading)
+{
+    if(!entry)return CAR_DRIVER_INVALID_BINDING;
+    if(!entry->movement)return CAR_DRIVER_OK;
+    if(!position)return CAR_DRIVER_INVALID_BINDING;
+    const float location[3]={position[0],position[1],0.0f};
+    return pursuitEntryPlaceAtPoint(entry,location,heading);
+}
+
+static CarDriverResult pursuitEntryPlaceAtTrap(PursuitCollisionEntry* entry,const PursuitSpeedTrap* trap)
+{
+    const auto* source=trap->site?trap->site->sourceMarker:nullptr;
+    return source ? pursuitEntryPlaceAtPoint(entry,source->position,trap->heading) :
+        pursuitEntryTeleport(entry,trap->position,trap->heading);
 }
 
 CarDriverResult pursuitEntryAssignSpeedTrap(PursuitCollisionEntry* entry, PursuitSpeedTrap* trap)
@@ -606,7 +622,7 @@ CarDriverResult pursuitEntryAssignSpeedTrap(PursuitCollisionEntry* entry, Pursui
     PursuitCollisionEntry* previousOfficer=trap->officer;
     entry->speedTrap = trap;
     trap->officer = entry;
-    const CarDriverResult result = pursuitEntryTeleport(entry, trap->position, trap->heading);
+    const CarDriverResult result = pursuitEntryPlaceAtTrap(entry,trap);
     if (result != CAR_DRIVER_OK) {
         entry->speedTrap=previousTrap;trap->officer=previousOfficer;
         return result;
@@ -627,7 +643,9 @@ CarDriverResult pursuitEntryAssignRoadBlock(PursuitCollisionEntry* entry, const 
     const std::int32_t previousSlot=entry->roadBlockSlot;
     pursuitCollisionSetGroup(entry, group);
     entry->roadBlockSlot = slot;
-    const CarDriverResult result = pursuitEntryTeleport(entry, block->carPositions[slot], block->carHeadings[slot]);
+    const auto* source=block->site?block->site->sourceMarker:nullptr;
+    const float point[3]={block->carPositions[slot][0],block->carPositions[slot][1],source?source->position[2]:0.0f};
+    const CarDriverResult result = pursuitEntryPlaceAtPoint(entry,point,block->carHeadings[slot]);
     if (result != CAR_DRIVER_OK) {
         pursuitCollisionSetGroup(entry,previousGroup);
         entry->roadBlockSlot=previousSlot;
@@ -800,7 +818,7 @@ CarDriverResult pursuitEntryDoSpeedTrap(PursuitManager* manager, PursuitCollisio
         const CarDriverResult query = pursuitCanTeleport(manager->world, movement, trap->position, &clear);
         if (query != CAR_DRIVER_OK) return query;
         if (clear) {
-            const CarDriverResult placed = pursuitEntryTeleport(entry, trap->position, trap->heading);
+            const CarDriverResult placed = pursuitEntryPlaceAtTrap(entry,trap);
             if (placed != CAR_DRIVER_OK) return placed;
         }
     }
@@ -1384,7 +1402,7 @@ CarDriverResult pursuitOwnedEntryInitializeAfterCar(PursuitManager* manager, Pur
         car->next || car->previous || !manager->world->carList.previous || !manager->world->carList.next ||
         (manager->collision->manager && manager->collision->manager != manager))
         return CAR_DRIVER_INVALID_BINDING;
-    if (movement->info.modelCode != 4 && (movement->info.modelCode < 31 || movement->info.modelCode > 34))
+    if (movement->info.bodyCategory != 1)
         return CAR_DRIVER_INVALID_BINDING;
 
     manager->collision->manager = manager;
@@ -1620,10 +1638,12 @@ CarDriverResult pursuitEntrySelectRoad(PursuitCollisionEntry* entry)
     entry->recovery.pose=NULL;
     const CarMovement* movement=entry->movement;
     const CarRecoveryPointRegistry* registry=movement->bindings.recoveryPoints;
+    uint32_t searchFlags=2u;
+    if(registry->route && (registry->route->sourceRoadFlags&2u))searchFlags|=CAR_RECOVERY_USE_ELEVATION;
     if(entry->state==5){
         int32_t selected=0;
         if(entry->drivingState==2)
-            selected=carRecoverySelectPose(&entry->recovery,registry,movement->bindings.state->position,3,2u,0.0f);
+            selected=carRecoverySelectPose(&entry->recovery,registry,movement->bindings.state->position,3,searchFlags,0.0f);
         if(selected){
             const CarRecoveryPose* current=carDriverCurrentPose(controller(movement),1);
             const float x=entry->recovery.pose->position[0]-current->position[0];
@@ -1636,7 +1656,7 @@ CarDriverResult pursuitEntrySelectRoad(PursuitCollisionEntry* entry)
             if(width<side)selected=0;
         }
         if(!selected)
-            carRecoverySelectPose(&entry->recovery,registry,movement->bindings.state->position,0,2u,0.0f);
+            carRecoverySelectPose(&entry->recovery,registry,movement->bindings.state->position,0,searchFlags,0.0f);
     }else if(entry->state==6){
         const CarMovement* selected=NULL;
         if(entry->drivingState==9||entry->drivingState==10){
@@ -1692,7 +1712,9 @@ CarDriverResult pursuitEntryBuildRoadCommand(PursuitCollisionEntry* entry,Driver
     }
     driverCommandAdvance(command,NULL,entry->movement->bindings.environment->clock->worldTimer,0.0f);
     CarRecoverySelection road=entry->recovery;
-    for(int32_t index=0;index<DRIVER_COMMAND_CAPACITY;++index){
+    const bool preserveSourceCorner=!keepAuthoredStart && registry->route && (registry->route->sourceRoadFlags&2u);
+    const int32_t authoredCount=DRIVER_COMMAND_CAPACITY-(preserveSourceCorner?1:0);
+    for(int32_t index=0;index<authoredCount;++index){
         if(!road.group||!road.pose)return CAR_DRIVER_MISSING_ROAD;
         float across=entry->acrossOffset;
         if(entry->laneIndex!=-1){
@@ -1700,12 +1722,20 @@ CarDriverResult pursuitEntryBuildRoadCommand(PursuitCollisionEntry* entry,Driver
             across=across+authored;
         }
         float point[4];driverRoadPointPosition(road.pose,point,entry->alongOffset,across);
+        if(preserveSourceCorner && index==0){
+            // The native dense-road path replaces its first ahead sample
+            // with this planar query position. Sparse source bends must
+            // remain ahead of that origin inside the same20-point owner.
+            float origin[4];memcpy(origin,point,sizeof(origin));
+            origin[0]=position[0];origin[1]=position[1];
+            driverCommandAppend(command,origin,&road,0,0,NULL);
+        }
         driverCommandAppend(command,point,&road,0,0,NULL);
         const CarDriverResult result=driverRoadNextPose(registry,&road);
         if(result!=CAR_DRIVER_OK)return result;
         if(!road.pose)break;
     }
-    if(!keepAuthoredStart){
+    if(!keepAuthoredStart && !preserveSourceCorner){
         command->points[0].position[0]=position[0];
         command->points[0].position[1]=position[1];
     }

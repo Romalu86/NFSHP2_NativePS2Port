@@ -15,6 +15,7 @@ extern "C" {
 struct CarMovement;
 struct CollisionBreakable;
 struct CollisionBreakableDefinition;
+struct CollisionPlacedObject;
 struct CollisionTerrainShape;
 struct CollisionObjectRegistry;
 struct World;
@@ -22,6 +23,9 @@ struct TerrainEffectEmitters;
 struct WorldImpactAudio;
 struct CollisionAudioVoice;
 struct CollisionAudioVoiceBlock;
+struct CollisionPairBlock;
+struct CollisionContactBlock;
+struct CollisionTerrainBlock;
 struct Sound3dBindings;
 struct RaceParameters;
 typedef struct CollisionParticipant CollisionParticipant;
@@ -38,6 +42,13 @@ struct CollisionParticipant {
     TerrainSurface* terrain;
     TerrainPolygon* polygon;
     CarCollisionState* carState;
+    /* Optional imported wall proxies belong to exactly this moving body. */
+    CollisionShape* importedTerrainOwner;
+    /* Immutable finite faces share one static shape. Eligibility belongs to
+     * each moving participant's original source window/layer, never the face. */
+    const TerrainImportedFiniteFace* importedFiniteFace;
+    TerrainTopology* importedFiniteTopology;
+    struct CollisionPlacedObject* placement;
 };
 
 /* A live pair retains its feature witness across the broadphase and all
@@ -116,19 +127,24 @@ typedef enum CollisionSystemResult {
 
 /* Native arrays replace console allocation pools. Failure is reported before
  * using an unavailable slot; no contact is replaced by a fabricated result.
- * Every registered dynamic/terrain shape has an ID in
- * [0,COLLISION_ID_COUNT). Placed objects borrow their separate resource
+ * Original tracks retain the native initial capacities. Imported geometry
+ * explicitly enables stable additional pool blocks and IDs below32767.
+ * Placed objects borrow their separate resource
  * registry until promotion. Bind the actual World's simulation RNG before
  * stepping; its stream is distinct from the default math/effects stream. */
 struct CollisionSystem {
     CollisionSpace* space;
-    CollisionParticipant* participants[COLLISION_ID_COUNT];
+    std::vector<CollisionParticipant*> participants;
     CollisionPair pairRoot;
     CollisionQueuedContact contactRoot;
     CollisionPair* pairs;
     size_t pairCapacity;
+    struct CollisionPairBlock* pairBlocks;
+    size_t pairExtraCapacity;
     CollisionQueuedContact* contacts;
     size_t contactCapacity;
+    struct CollisionContactBlock* contactBlocks;
+    size_t contactExtraCapacity;
     CollisionImpact* impacts;
     size_t impactCapacity;
     /* InitCollision creates32 slots; its expandable source pool grows by9.
@@ -136,6 +152,8 @@ struct CollisionSystem {
     struct CollisionImpactBlock* impactBlocks;
     struct CollisionTerrainShape* terrainShapes;
     size_t terrainCapacity;
+    struct CollisionTerrainBlock* terrainBlocks;
+    size_t terrainExtraCapacity;
     struct CollisionObjectRegistry* objects;
     const struct World* world;
     const CollisionSolverTuning* tuning;
@@ -167,6 +185,14 @@ void collisionSystemInitialize(CollisionSystem* system, CollisionSpace* space,
                                CollisionQueuedContact* contacts, size_t contactCapacity,
                                CollisionImpact* impacts, size_t impactCapacity,
                                const CollisionSolverTuning* tuning);
+/* Explicit PC imported-geometry storage adaptation. Existing initial arrays
+ * and stock limits remain authoritative until this owner is enabled. Extra
+ * stable blocks grow by the native(count>>2)+1 rule, without moving owners. */
+void collisionSystemEnableImportedStorage(CollisionSystem* system);
+size_t collisionSystemTerrainSlotCount(const CollisionSystem* system);
+struct CollisionTerrainShape* collisionSystemTerrainSlot(CollisionSystem* system, size_t index);
+size_t collisionSystemPairSlotCount(const CollisionSystem* system);
+size_t collisionSystemContactSlotCount(const CollisionSystem* system);
 void collisionSystemBindWorld(CollisionSystem* system, struct World* world);
 CollisionSystemResult collisionSystemBindTerrainEffects(CollisionSystem* system,
     struct TerrainEffectEmitters* const* emitters);
@@ -299,6 +325,11 @@ typedef struct CollisionTerrainShape {
     TerrainTopology* topology;
     TerrainPolygon* polygon;
     int32_t occupied;
+    TerrainPolygon importedPolygon;
+    CollisionShape* importedOwner;
+    /* Native snapshot17: high bit tags a finite-face index; owner is null
+     * for this shared source face. Untagged rows retain native16 edge meaning. */
+    uint32_t importedEdgeIndex;
 } CollisionTerrainShape;
 
 /* Geometry has capacity for four vertices, four edges, two faces and 32
@@ -312,6 +343,8 @@ CollisionSystemResult collisionTerrainShapeInitialize(CollisionSystem* system,
                                                        TerrainPolygon* polygon, int32_t id);
 void collisionTerrainShapeDispose(CollisionSystem* system, CollisionTerrainShape* terrain);
 void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipant* participant);
+/* Called only with the previous contact queue empty, before pair searches. */
+void collisionSystemPrepareImportedTerrain(CollisionSystem* system);
 void collisionTerrainShapeSnapshot(CollisionTerrainShape* terrain, struct ReplaySnapshot* snapshot);
 void collisionTerrainSnapshotEverything(CollisionSystem* system, TerrainTopology* topology,
                                         struct ReplaySnapshot* snapshot);

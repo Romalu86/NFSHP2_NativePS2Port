@@ -1156,6 +1156,7 @@ namespace hp2 {
 struct WindowsInputCatalog::Storage {
     Sdl2Api& api{ProcessInputApi()};
     std::vector<std::unique_ptr<Sdl2Device>> devices;
+    std::vector<platform::NativeInputDeviceInfo> observedDevices;
     std::vector<SDL_JoystickID> ids;
     platform::NativeInputTimestamp timestamp{platform::NativeInputTimeline::Clock::now(),api.initialized?api.ticks():0};
     std::vector<platform::NativePadObservation> pending;
@@ -1165,6 +1166,12 @@ struct WindowsInputCatalog::Storage {
     std::condition_variable samplerWake;
     std::thread sampler;
     bool stopSampler{};
+    std::atomic<bool> stopFeedbackRequested{};
+    void StopRequestedFeedback() noexcept {
+        if(!stopFeedbackRequested.exchange(false,std::memory_order_acq_rel))return;
+        const auto now=GetTickCount64();
+        for(const auto& device:devices) {device->SetRumble(0,0,now);device->SetTriggers(0,0);}
+    }
     ~Storage() {
         if(!sampler.joinable())return;
         {
@@ -1184,6 +1191,7 @@ struct WindowsInputCatalog::Storage {
             while(!samplerWake.wait_for(lock,std::chrono::milliseconds(4),[this]{return stopSampler;})) {
                 lock.unlock();
                 api.update();
+                {SdlJoystickLock joystickLock(api);StopRequestedFeedback();}
                 lock.lock();
             }
             if(SUCCEEDED(com))CoUninitialize();
@@ -1243,6 +1251,7 @@ struct WindowsInputCatalog::Storage {
         lastUpdate=refreshTick;
         api.pump();
         SdlJoystickLock joystickLock(api);
+        StopRequestedFeedback();
         if(!sampler.joinable())api.update();
         const auto now=GetTickCount64();
         const auto observationTime=platform::NativeInputTimeline::Clock::now();
@@ -1324,6 +1333,8 @@ struct WindowsInputCatalog::Storage {
                 physicalPath?device->pathIdentity:device->connectionIdentity;
         }
         std::sort(devices.begin(),devices.end(),[](const auto& left,const auto& right){return left->info.index<right->info.index;});
+        observedDevices.resize(devices.size());
+        for(std::size_t index=0;index<devices.size();++index)observedDevices[index]=devices[index]->info;
         for(const auto& device:devices)device->RefreshRumble(now);
     }
     Sdl2Device* Find(const std::string& key,int fallback,bool refresh) {
@@ -1345,10 +1356,10 @@ bool WindowsInputCatalog::Available() const noexcept{return storage_->api.initia
 const std::string& WindowsInputCatalog::Error() const noexcept{return storage_->api.error;}
 std::vector<platform::NativeInputDeviceInfo> WindowsInputCatalog::Enumerate(bool refresh)
 {
-    if(refresh)storage_->Refresh();std::vector<platform::NativeInputDeviceInfo> result;result.reserve(storage_->devices.size());
-    for(const auto& device:storage_->devices)result.push_back(device->info);
-    return result;
+    if(refresh)storage_->Refresh();return storage_->observedDevices;
 }
+const std::vector<platform::NativeInputDeviceInfo>& WindowsInputCatalog::ObservedDevices() const noexcept
+{return storage_->observedDevices;}
 platform::NativePadSample WindowsInputCatalog::Read(const std::string& key,std::int32_t fallbackIndex,bool refresh)
 {
     auto* device=storage_->Find(key,fallbackIndex,refresh);
@@ -1371,6 +1382,10 @@ void WindowsInputCatalog::StopRumble() noexcept
     // No discovery or allocation on focus loss and destruction.
     const auto now=GetTickCount64();
     for(const auto& device:storage_->devices)if(device->Attached())device->SetRumble(0,0,now);
+}
+void WindowsInputCatalog::RequestStopFeedback() noexcept
+{
+    storage_->stopFeedbackRequested.store(true,std::memory_order_release);
 }
 
 void WindowsInputCatalog::SetDualSenseTriggers(const std::string& key,std::uint8_t left,std::uint8_t right) noexcept
@@ -1411,7 +1426,7 @@ struct WindowsInputDevice::Storage {
     bool escapeStartedInGame{};
     std::vector<platform::NativePadObservation> observations;
     std::exception_ptr failure;
-    bool focused{},seedKeys{},preparedStep{};
+    bool focused{},seedKeys{},preparedStep{},stopFeedbackPending{};
     Storage(void* value,const platform::NativeInputSettings& preferences)
         :window(static_cast<HWND>(value)),settings(preferences)
     {
@@ -1426,7 +1441,14 @@ struct WindowsInputDevice::Storage {
         if(value==focused)return;
         focused=value;timeline.Focus(time,value);physicalKeys.fill(false);
         seedKeys=value;
-        if(!value) {cheatText.Cancel();catalog.StopRumble();catalog.StopDualSenseTriggers();}
+        if(!value) {cheatText.Cancel();stopFeedbackPending=true;}
+    }
+    void FlushFocusFeedback() noexcept {
+        if(!std::exchange(stopFeedbackPending,false))return;
+        // Focus can arrive as a sent Win32 message inside SDL_PumpEvents or
+        // another driver's call. Re-entering SDL's joystick/HID locks there
+        // can deadlock the window owner against its device-update thread.
+        catalog.RequestStopFeedback();
     }
     void Key(platform::NativeInputTimeline::Clock::time_point time,std::uint16_t key,bool down,bool delivered=false) {
         // A sent focus loss can be dispatched before older posted key messages.
@@ -1494,27 +1516,34 @@ void WindowsInputDevice::Poll(bool suppressEnter)
 {
     using namespace platform;auto& device=*storage_;
     if(device.failure)std::rethrow_exception(device.failure);
+    device.Focus(NativeInputTimeline::Clock::now(),GetForegroundWindow()==device.window);
+    device.FlushFocusFeedback();
+    if(!device.focused){device.observations.clear();return;}
     if(NativeGamepadEnabled(device.settings,0) || NativeGamepadEnabled(device.settings,1))
         device.catalog.PollObservations(device.observations);
     if(device.failure)std::rethrow_exception(device.failure);
     // SDL's window-thread pump may dispatch sent Win32 focus messages too.
     const auto now=NativeInputTimeline::Clock::now();
     device.Focus(now,GetForegroundWindow()==device.window);
+    device.FlushFocusFeedback();
+    if(!device.focused){device.observations.clear();return;}
     for(const auto& observation:device.observations)for(std::size_t port=0;port<2;++port)
         if(observation.instanceId==device.selectedIds[port])
             device.timeline.Controller(observation.time,static_cast<std::int32_t>(port),observation.sample);
-    const auto devices=device.catalog.Enumerate(false);
+    const auto& devices=device.catalog.ObservedDevices();
     for(std::int32_t port=0;port<2;++port) {
         const auto index=static_cast<std::size_t>(port);
         const auto selected=ResolveNativePlayerDevice(device.settings,devices,port);
-        const auto key=selected>=0?devices[static_cast<std::size_t>(selected)].id:std::string{};
+        const std::string emptyKey;
+        const auto& key=selected>=0?devices[static_cast<std::size_t>(selected)].id:emptyKey;
         const auto pad=selected>=0?device.catalog.Read(key,-1,false):NativePadSample{};
         if(device.selectedIds[index]!=pad.instanceId) {
             if(device.dualSense[index])device.catalog.SetDualSenseTriggers(device.selectedKeys[index],0,0);
             device.timeline.Controller(now,port,pad);
         }
         device.selectedIds[index]=pad.instanceId;device.selectedKeys[index]=key;
-        device.deviceNames[index]=selected>=0?devices[static_cast<std::size_t>(selected)].name:std::string{};
+        if(selected>=0)device.deviceNames[index]=devices[static_cast<std::size_t>(selected)].name;
+        else device.deviceNames[index].clear();
         device.playStation[index]=selected>=0 && devices[static_cast<std::size_t>(selected)].playStation;
         device.dualSense[index]=selected>=0 && devices[static_cast<std::size_t>(selected)].dualSense;
     }
@@ -1531,6 +1560,10 @@ void WindowsInputDevice::Poll(bool suppressEnter)
     std::array<bool,256> ignored{};
     device.cheatText.FilterKeyboard(ignored,device.physicalKeys[VK_MENU],device.physicalKeys[VK_CONTROL],
         device.focused,frontend::easterEggs.active!=0);
+}
+void WindowsInputDevice::FlushFocusFeedback() noexcept
+{
+    storage_->FlushFocusFeedback();
 }
 void WindowsInputDevice::BeginStep(platform::NativeInputTimeline::Clock::time_point boundary)
 {
@@ -1650,6 +1683,7 @@ void WindowsInputDevice::SetDrivingTriggers(std::int32_t port,std::uint32_t thro
     using namespace platform;
     auto& device=*storage_;
     const auto index=static_cast<std::size_t>(port);
+    if(!device.focused || GetForegroundWindow()!=device.window){device.catalog.RequestStopFeedback();return;}
     const auto& profile=device.settings.profiles[index];
     std::array<std::uint8_t,2> strength{};
     if(profile.adaptiveTriggers && device.focused && !device.menuInput && !device.inputBlocked &&
@@ -1766,6 +1800,7 @@ void WindowsInputDevice::SetRumble(int32_t port,uint8_t smallMotor,uint8_t large
     if(port<0 || port>=2)throw std::out_of_range("Windows rumble port");
     auto& device=*storage_;const auto index=static_cast<std::size_t>(port);
     if(!platform::NativeGamepadEnabled(device.settings,port))return;
+    if(!device.focused || GetForegroundWindow()!=device.window){device.catalog.RequestStopFeedback();return;}
     std::uint16_t low{},high{};
     if(device.settings.vibration && GetForegroundWindow()==device.window) {
         const auto gain=static_cast<unsigned>(device.settings.profiles[index].vibrationScale);

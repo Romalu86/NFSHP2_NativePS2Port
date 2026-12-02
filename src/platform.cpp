@@ -35,6 +35,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int)
 #include <sstream>
 #include <string>
 #include <vector>
+#include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -221,13 +222,24 @@ void NativeFrameTiming::Reset(Clock::time_point now) noexcept
 
 std::array<char,48> nativeFrameRateCaption() noexcept
 {
-    std::array<char,48> caption{};
-    if(applicationShowFrameRate) {
-        if(applicationFrameTiming.frameRateAvailable)
-            std::snprintf(caption.data(),caption.size(),"FPS: %.0f",std::round(applicationFrameTiming.framesPerSecond));
-        else std::snprintf(caption.data(),caption.size(),"FPS: --");
+    struct CaptionCache {
+        std::array<char,48> text{};
+        double rounded{};
+        bool initialized{},shown{},available{};
+    };
+    static thread_local CaptionCache cache;
+    const bool shown=applicationShowFrameRate!=0;
+    const bool available=shown && applicationFrameTiming.frameRateAvailable;
+    const auto rounded=available?std::round(applicationFrameTiming.framesPerSecond):0.0;
+    if(!cache.initialized || cache.shown!=shown || cache.available!=available ||
+        std::memcmp(&cache.rounded,&rounded,sizeof(rounded))!=0) {
+        cache.text={};cache.initialized=true;cache.shown=shown;cache.available=available;cache.rounded=rounded;
+        if(shown) {
+            if(available)std::snprintf(cache.text.data(),cache.text.size(),"FPS: %.0f",rounded);
+            else std::snprintf(cache.text.data(),cache.text.size(),"FPS: --");
+        }
     }
-    return caption;
+    return cache.text;
 }
 
 bool NativeFrameTiming::Observe(Clock::time_point now,
@@ -238,9 +250,17 @@ bool NativeFrameTiming::Observe(Clock::time_point now,
     lastObservation_=now;
     if(renderer) {
         hasPresentationTarget_=hasPresentationTarget_ || renderer->presentationTarget;
+        if(renderer->asynchronousPresentation) {
+            const auto accepted=renderer->acceptedPresentCount;
+            // Baseline the monotonic physical acceptance counter after a
+            // timing reset or device replacement. Never count queued jobs.
+            if(renderer->presentationTarget && acceptedPresentCounterInitialized_ && accepted>=lastAcceptedPresentCount_)
+                presentedFrames_+=accepted-lastAcceptedPresentCount_;
+            lastAcceptedPresentCount_=accepted;acceptedPresentCounterInitialized_=true;
+        }
         if(renderer->submittedFrame && renderer->submittedFrame!=lastSubmission_) {
             lastSubmission_=renderer->submittedFrame;
-            if(renderer->presentationTarget && renderer->presentAccepted)++presentedFrames_;
+            if(!renderer->asynchronousPresentation && renderer->presentationTarget && renderer->presentAccepted)++presentedFrames_;
             const auto cpu=updateMilliseconds+renderer->gatherMilliseconds+renderer->recordSubmitMilliseconds;
             if(std::isfinite(cpu) && cpu>=0.0) {cpuMilliseconds_+=cpu;++cpuSamples_;}
         }
@@ -1201,11 +1221,13 @@ public:
                 dispatchInputMessage_=&message;DispatchMessageW(&message);dispatchInputMessage_=nullptr;
             }
             if(!IsWindow(window_))return false;
+            if(input_)input_->FlushFocusFeedback();
             if(!IsIconic(window_))break;
             wasMinimized=true;
             if(!WaitMessage())throw std::runtime_error("Win32 WaitMessage failed while minimized");
         }
         if(wasMinimized) {++presentationTimingEpoch_;presentationLimit_.Reset(FrameTime());}
+        if(std::exchange(presentationDirty_,false) && graphics_)graphics_->InvalidatePrepared();
         if((GetAsyncKeyState(VK_RETURN)&0x8000)==0)fullscreenShortcutKeys_.fill(false);
         input_->Poll(fullscreenShortcutKeys_[0] || fullscreenShortcutKeys_[1]);
         RefreshMenuCursor();
@@ -1218,15 +1240,16 @@ public:
             fullscreenTogglePending_=false;
             fullscreenToggle_();
         }
+        SetPresentationActivity(GetForegroundWindow()==window_ && IsWindowVisible(window_) && !IsIconic(window_));
         if(graphics_)graphics_->CollectCompletedSunDepth();
         PublishRefreshTiming();
         return true;
     }
     std::uint64_t PresentationTimingEpoch() const noexcept override {return presentationTimingEpoch_;}
     bool PresentationDue(NativeFrameTiming::Clock::time_point now) const noexcept override
-    {return presentationLimit_.Due(now);}
+    {return presentationActive_ && presentationLimit_.Due(now);}
     NativeFrameTiming::Clock::time_point PresentationDeadline() const noexcept override
-    {return presentationLimit_.Deadline();}
+    {return presentationActive_ ? presentationLimit_.Deadline():NativeFrameTiming::Clock::time_point::max();}
     void WaitUntil(NativeFrameTiming::Clock::time_point deadline) override
     {
         const auto remaining=std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-FrameTime()).count();
@@ -1318,7 +1341,7 @@ public:
         const bool display=previous.width!=settings.width || previous.height!=settings.height ||
             previous.fullscreenSize!=settings.fullscreenSize ||
             previous.fullscreen!=settings.fullscreen || previous.vsync!=settings.vsync;
-        const bool resize=previous.raceAspect!=settings.raceAspect || previous.renderScale!=settings.renderScale;
+        const bool resize=previous.raceAspect!=settings.raceAspect;
         try {validateNativePcSettings(settings);}
         catch(const std::exception& failure) {error=failure.what();return false;}
         const auto apply=[&](const NativePcSettings& requested) {
@@ -1329,7 +1352,6 @@ public:
             else if(resize)ResizeRenderTargets();
             input_->SetSettings(requested.input);
             presentationLimit_.SetLimit(requested.frameLimit);
-            graphics_->SetSharpScaling(requested.sharpScaling);
             configureNativeRenderSettings(requested.render);
             applicationShowFrameRate=requested.showFps;
         };
@@ -1513,7 +1535,7 @@ private:
     {
         EcstasyVulkanOptions options;
         const auto [width,height]=LogicalCanvas();
-        options.width=RenderExtent(width,height);options.height=RenderExtent(height,height);
+        options.width=static_cast<std::uint32_t>(width);options.height=static_cast<std::uint32_t>(height);
         options.logicalWidth=static_cast<std::uint32_t>(width);options.logicalHeight=static_cast<std::uint32_t>(height);
         options.nativeInstance=instance_;options.nativeWindow=window_;
         options.vsync=settings.vsync;options.fixedRenderExtent=true;
@@ -1521,9 +1543,7 @@ private:
         options.antialiasing=static_cast<EcstasyAntialiasing>(settings.antialiasing);
         options.anisotropy=static_cast<std::uint32_t>(settings.anisotropy);
         options.adapterId=settings.videoAdapter;
-        auto result=std::make_unique<EcstasyVulkanDevice>(options);
-        result->SetSharpScaling(settings.sharpScaling);
-        return result;
+        return std::make_unique<EcstasyVulkanDevice>(options);
     }
     std::pair<int,int> LogicalCanvas() const noexcept
     {
@@ -1534,15 +1554,8 @@ private:
     {
         if(!graphics_)return;
         const auto [width,height]=LogicalCanvas();
-        graphics_->Resize(RenderExtent(width,height),RenderExtent(height,height));
+        graphics_->Resize(static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(height));
         graphics_->SetLogicalSize(static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(height));
-    }
-    std::uint32_t RenderExtent(int dimension,int logicalHeight) const noexcept
-    {
-        if(!pcSettings_.renderScale)return static_cast<std::uint32_t>(dimension);
-        const auto pixels=static_cast<std::uint64_t>(dimension)*448u*static_cast<unsigned>(pcSettings_.renderScale)/
-            static_cast<unsigned>(logicalHeight);
-        return static_cast<std::uint32_t>(std::clamp(pixels,std::uint64_t{1},std::uint64_t{16384}));
     }
     bool HandleFullscreenShortcut(UINT message,WPARAM key,LPARAM keyFlags) noexcept
     {
@@ -1613,6 +1626,15 @@ private:
             SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
         }
         if(message==WM_SYSCOMMAND && ((first&0xfff0u)==SC_SIZE || (first&0xfff0u)==SC_MAXIMIZE))return 0;
+        if(self) {
+            // Atomic queue policy only. Never enter WSI or mutate a frame
+            // from a sent focus/minimize callback inside a driver call.
+            if(message==WM_KILLFOCUS || (message==WM_ACTIVATEAPP && !first) ||
+                (message==WM_SIZE && first==SIZE_MINIMIZED) ||
+                (message==WM_SHOWWINDOW && !first))self->SetPresentationActivity(false);
+            else if(message==WM_SETFOCUS || (message==WM_ACTIVATEAPP && first))
+                self->SetPresentationActivity(!IsIconic(window) && IsWindowVisible(window));
+        }
         if(self && self->input_) {
             if(message==WM_KEYDOWN && (static_cast<std::uintptr_t>(second)&(std::uintptr_t{1}<<30))==0) {
                 self->lastMouseUse_=0;
@@ -1696,11 +1718,16 @@ private:
                 limits.ptMinTrackSize={self->lockedOuterWidth_,self->lockedOuterHeight_};
                 limits.ptMaxTrackSize=limits.ptMinTrackSize;return 0;
             }
-            if(message==WM_WINDOWPOSCHANGING && !IsIconic(window)) {
-                auto& position=*reinterpret_cast<WINDOWPOS*>(second);
-                if(!(position.flags&SWP_NOSIZE)) {position.cx=self->lockedOuterWidth_;position.cy=self->lockedOuterHeight_;}
-            }
+            // The fixed style and tracking limits govern user resizing.
+            // Do not rewrite Windows' icon-sized rectangle during minimize.
         }
+        // Expose/erase/display changes invalidate preserved swapchain contents.
+        // The next full scene publishes a new generation before any image can
+        // be reused. This window has no GDI background brush or client painter.
+        if(self && (message==WM_PAINT || message==WM_ERASEBKGND || message==WM_DISPLAYCHANGE))
+            self->presentationDirty_=true;
+        if(self && (message==WM_SIZE || message==WM_WINDOWPOSCHANGED || message==WM_DPICHANGED || message==WM_DISPLAYCHANGE))
+            self->clientGeometryDirty_=true;
         if(self && message==WM_DISPLAYCHANGE)self->displayChanged_=true;
         if(message==WM_CLOSE) {DestroyWindow(window);return 0;}
         if(message==WM_DESTROY) {PostQuitMessage(0);return 0;}
@@ -1708,9 +1735,11 @@ private:
     }
     void RefreshClientSize()
     {
+        if(!clientGeometryDirty_)return;
         RECT rectangle{};Require(GetClientRect(window_,&rectangle)!=FALSE,"Windows client rectangle is unavailable");
         clientWidth_=static_cast<std::uint32_t>(std::max(0L,rectangle.right-rectangle.left));
         clientHeight_=static_cast<std::uint32_t>(std::max(0L,rectangle.bottom-rectangle.top));
+        clientGeometryDirty_=false;
     }
     void Close() noexcept
     {
@@ -1727,14 +1756,24 @@ private:
         if(class_)UnregisterClassW(L"NFSHP2NativePAL",instance_);
         class_=0;
     }
+    void SetPresentationActivity(bool active) noexcept
+    {
+        // Keep the host deadline and the native queue's atomic WSI policy
+        // under the same owner. Otherwise an inactive prepared frame spins
+        // between two threads on VK_NOT_READY without any presentation.
+        // Tick still advances input/simulation at its own logical deadline.
+        presentationActive_=active;
+        if(graphics_)graphics_->SetPresentationActive(active);
+    }
     HINSTANCE instance_{};HWND window_{};ATOM class_{};
     std::uint32_t width_{},height_{};
     std::uint32_t clientWidth_{},clientHeight_{};
     std::string monitorDevice_;
     NativePresentationClock presentationLimit_;
+    bool presentationActive_{true};
     HANDLE frameTimer_{};
     LONG lockedOuterWidth_{},lockedOuterHeight_{};
-    bool geometryChange_{},displayChanged_{};
+    bool geometryChange_{},displayChanged_{},clientGeometryDirty_{true};
     HCURSOR menuCursor_{},fileCursor_{};
     ULONGLONG lastMouseUse_{};
     std::optional<LPARAM> lastMousePosition_;
@@ -1755,7 +1794,7 @@ private:
     std::function<void()> fullscreenToggle_;
     std::array<bool,2> fullscreenShortcutKeys_{};
     bool fullscreenTogglePending_{};
-    bool suppressAltMenu_{};
+    bool suppressAltMenu_{},presentationDirty_{};
     // Last successful OS request, not a second saved gameplay/settings owner.
     std::optional<std::array<int,6>> appliedDisplayRequest_;
     DEVMODEW desktopMode_{};
@@ -1771,6 +1810,7 @@ private:
 }
 int runNativeWindowsApplication(int argc,const wchar_t* const* argv)
 {
+    if(const int result=runNativeGameUninstallHelper(argc,argv);result>=0)return result;
     NativeCrashReporter crash;
     std::filesystem::path failureDirectory;
     const char* operation="resolve_launch";
@@ -1813,11 +1853,10 @@ int runNativeWindowsApplication(int argc,const wchar_t* const* argv)
         applyNativeProcessOverrides(settings,launch);
         if(settings.antialiasing==NativeAntialiasing::Fxaa)settings.antialiasing=NativeAntialiasing::Off;
         std::unique_ptr<GameResources> files;
-        if(!launch.configureOnly) {
+        {
             operation="open_resources";
             if(!launch.showHelp)try {files=FindNativeGameData(executable,launch);}
             catch(const std::runtime_error& error) {
-                if(!openConfigurator)throw;
                 crash.Event("launch.source_required",error.what());
             }
             if(!files) {
@@ -1825,6 +1864,14 @@ int runNativeWindowsApplication(int argc,const wchar_t* const* argv)
                 if(!files) {crash.Event("session.end","game-data selection cancelled",true);return 0;}
             }
         }
+        if(!std::filesystem::equivalent(launch.dataSource,executable.parent_path())) {
+            const auto installedExecutable=launch.dataSource/L"NFSHP2.exe";
+            std::wstring command=L"\""+installedExecutable.wstring()+L"\"";
+            STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION child{};
+            Require(CreateProcessW(installedExecutable.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,launch.dataSource.c_str(),&startup,&child)!=FALSE,"Could not open the installed launcher");
+            CloseHandle(child.hThread);CloseHandle(child.hProcess);return 0;
+        }
+        settings.gameplay.restoredCarContent=NativeAddonEnabled("restored");
         if(openConfigurator) {
             operation="configure";
             NativeConfigurator configurator(settings,launch,pcFile);

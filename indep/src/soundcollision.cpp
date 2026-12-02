@@ -5,15 +5,22 @@
 #include "indep/inc/Sound3d.hpp"
 #include "indep/inc/Sound3dSample.hpp"
 #include "indep/inc/RaceParameters.hpp"
+#include "indep/inc/World.hpp"
+#include "indep/inc/TrackPath.hpp"
 #include "indep/inc/Smokeable.hpp"
 #include "bware/inc/bWare.hpp"
 #include <cmath>
+#include <algorithm>
+#include <cstdio>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <new>
 #include <string.h>
 
 #include "bsound/include/bSample.h"
+#include "bsound/include/bSound.h"
+#include "bsound/include/bRegion.h"
 
 // Native storage for the original expandable bSlotPool, not physical voices.
 // A POD pointer in the C-compatible owner keeps existing zero initialization
@@ -22,6 +29,21 @@ struct CollisionAudioVoiceBlock {
     CollisionAudioVoiceBlock* next{};
     CollisionAudioVoice voices[(40>>2)+1]{};
 };
+
+namespace {
+bool sourceActivationAudio(const WorldImpactAudio* owner)
+{
+    if(!owner || !owner->collisions || !owner->collisions->world)return false;
+    const auto* world=owner->collisions->world;
+    const auto* car=world->totalCars>0?world->carTable[0]:nullptr;
+    const auto* movement=car?static_cast<const CarMovement*>(car->movement):nullptr;
+    const auto* route=movement?movement->bindings.route:nullptr;
+    return route && route->nativePreparedPaths && route->nativePreparedInputVersion>=30u;
+}
+WorldAudioResult playSourceActivation(WorldImpactAudio* owner,const float position[4],
+    const CollisionSourceAudioDefinition& source);
+}
+
 
 WorldAudioResult worldAudioPlayBustRoadBlock(WorldAudioRequestQueue* queue,
     const WorldAudioManagerState* manager, const float position[4])
@@ -153,6 +175,13 @@ WorldAudioResult collisionAudioPlaySmokeable(WorldImpactAudio* owner, const floa
 {
     if (!owner || !owner->audio || !owner->audio->enabled) return WORLD_AUDIO_INVALID_BINDING;
     if (!*owner->audio->enabled) return WORLD_AUDIO_OK;
+    if(definition && definition->sourceAudio) {
+        // The native Smokeable activation owns this one-shot, independently
+        // of the short-lived contact's0.1s age/heavy-car impulse admission.
+        // Use its actual imported cue/attenuation through the same native
+        // collision sample pool. Native29 retains its old contact-only path.
+        return sourceActivationAudio(owner)?playSourceActivation(owner,position,*definition->sourceAudio):WORLD_AUDIO_OK;
+    }
     WorldAudioResult result=definition && definition->materialIndex==28 ?
         collisionAudioPlayFoliage(owner,position) : worldImpactAudioPlay(owner,position);
     if (result!=WORLD_AUDIO_OK || !definition) return result;
@@ -212,12 +241,12 @@ WorldAudioResult destroyVoice(WorldImpactAudio* owner, CollisionAudioVoice* voic
     return WORLD_AUDIO_OK;
 }
 
-WorldAudioResult copySample(WorldImpactAudio* owner, WorldAudioVoiceRef source,
-    CollisionAudioVoice** destination)
+template<class Create>
+WorldAudioResult allocateSample(WorldImpactAudio* owner, CollisionAudioVoice** destination,Create&& create)
 {
     *destination=nullptr;
     const auto assign=[&](CollisionAudioVoice& voice) {
-        const auto result=worldAudioCopyVoice(audioQueue(owner),source,&voice.sample);
+        const auto result=create(&voice.sample);
         if (result!=WORLD_AUDIO_OK) return result;
         voice.occupied=1;
         *destination=&voice;
@@ -240,6 +269,118 @@ WorldAudioResult copySample(WorldImpactAudio* owner, WorldAudioVoiceRef source,
     if (result!=WORLD_AUDIO_OK) return result;
     *next=block.release();
     return WORLD_AUDIO_OK;
+}
+
+WorldAudioResult copySample(WorldImpactAudio* owner, WorldAudioVoiceRef source,
+    CollisionAudioVoice** destination)
+{
+    return allocateSample(owner,destination,[&](WorldAudioVoiceRef* sample){
+        return worldAudioCopyVoice(audioQueue(owner),source,sample);
+    });
+}
+
+const CollisionSourceAudioDefinition* sourceImpactDefinition(const WorldImpactAudio& owner,const CollisionImpact& impact)
+{
+    for(const auto* participant:{impact.pair->first,impact.pair->second}) {
+        if(!participant)continue;
+        if(participant->breakable) {
+            if(const auto* definition=participant->breakable->definition)
+                if(definition->sourceAudio) {
+                    // Native activation already emitted the prop's source
+                    // one-shot. A retained normal contact still owns its
+                    // ordinary PAL metal/wood crash; do not duplicate GEN.
+                    if(sourceActivationAudio(&owner) && participant->breakable->activationImpulse==0.0f)continue;
+                    return definition->sourceAudio;
+                }
+        } else if(!participant->movement && !participant->polygon && owner.collisions->objects) {
+            const auto& objects=*owner.collisions->objects;
+            for(std::size_t i=0;i<objects.placementCount;++i) {
+                const auto& placement=objects.placements[i];
+                if(&placement.participant==participant && placement.definition && placement.definition->sourceAudio)
+                    return placement.definition->sourceAudio;
+            }
+        }
+    }
+    return nullptr;
+}
+
+WorldAudioResult playSourceSample(WorldImpactAudio* owner,const float distancePoint[4],
+    const float panPoint[4],const CollisionSourceAudioDefinition& source,CollisionAudioVoice** destination)
+{
+    if(!owner || !owner->audio || !owner->audio->enabled || !distancePoint || !panPoint || !destination)
+        return WORLD_AUDIO_INVALID_BINDING;
+    if(!*owner->audio->enabled || worldAudioRuntime.disabled)return WORLD_AUDIO_OK;
+    if(!boundContactAudio(owner))return WORLD_AUDIO_INVALID_BINDING;
+    auto* queue=audioQueue(owner);
+    if(!queue->library || !source.bankName)return WORLD_AUDIO_INVALID_BINDING;
+    const auto* region=queue->library->Region(source.bankName);
+    if(!region)return WORLD_AUDIO_INVALID_BINDING;
+    // Retain the source prop's authored attenuation and exact bank/cues.
+    // Contact and activation admission stay with their respective native
+    // callers; neither is fabricated by an artificial aged/heavy impact.
+    float distance;auto result=collisionAudioGetDistanceToCamera(owner,distancePoint,&distance);
+    if(result!=WORLD_AUDIO_OK)return result;
+    const auto integerDistance=static_cast<std::int32_t>(std::nearbyint(distance));
+    if(integerDistance<0 || integerDistance>=source.cutoff)return WORLD_AUDIO_OK;
+    auto radius=source.falloffRadius;
+    if((source.flags&1u) && owner->parameters->mode>=2)radius=100; // source split-listener denominator
+    const std::int64_t squared=std::int64_t(integerDistance)*integerDistance,range=std::int64_t(radius)*radius;
+    const float volume=float((range-squared)*source.maximum/range)*(1.0f/127.0f)*source.gain;
+    const auto selected=vectorRandomBounded(source.eventCount,owner->audio->randomState);
+    char name[32];std::snprintf(name,sizeof(name),"AP_GEN_%03d",source.events[selected]);
+    const auto* cue=worldAudioFindInBank(&region->Bank(),name);
+    if(!cue)return WORLD_AUDIO_INVALID_BINDING;
+    result=allocateSample(owner,destination,[&](WorldAudioVoiceRef* voice){
+        return worldAudioAcquireVoice(queue,&region->Bank(),cue,0,0,voice);
+    });
+    if(result!=WORLD_AUDIO_OK)return result;
+    result=worldAudioSetVoiceCategory(queue,(*destination)->sample,0);
+    if(result!=WORLD_AUDIO_OK)return result;
+    result=worldAudioPlayVoice(queue,(*destination)->sample,volume,0,0);
+    if(result!=WORLD_AUDIO_OK)return result;
+    std::uint16_t azimuth;
+    if(sound3dComputeAzimuth(owner->spatial,panPoint,&azimuth)!=SOUND3D_OK)return WORLD_AUDIO_INVALID_BINDING;
+    return worldAudioSetVoiceControlCode(queue,(*destination)->sample,azimuth);
+}
+
+WorldAudioResult createSourceImpactSample(WorldImpactAudio* owner,CollisionImpact* impact,
+    const CollisionSourceAudioDefinition& source)
+{
+    // Original normal-contact gate remains unchanged. Light props use the
+    // distinct native activation owner instead of weakening this threshold.
+    const float strength=(impact->accumulatedMagnitude*.03333333507180214f)*.6499999761581421f;
+    if(!(strength>.20000000298023224f))return WORLD_AUDIO_OK;
+    return playSourceSample(owner,impact->firstPoint,impact->point,source,&impact->normalSound);
+}
+
+WorldAudioResult playSourceActivation(WorldImpactAudio* owner,const float position[4],
+    const CollisionSourceAudioDefinition& source)
+{
+    CollisionAudioVoice* voice=nullptr;
+    const auto result=playSourceSample(owner,position,position,source,&voice);
+    // Native detached voices outlive the activating object's contact and
+    // are paused/drained/retired by the existing CollisionSounds owner.
+    if(voice)detachVoice(owner,voice);
+    // Record the actual one-shot admission, not a per-frame voice scan. This
+    // distinguishes remote attenuation/channel admission from a missing
+    // activation without replaying, reserving or boosting another sample.
+    const auto* sample=voice?voice->sample.instance:nullptr;
+    const auto* queue=audioQueue(owner);
+    float distance=-1.0f;
+    (void)collisionAudioGetDistanceToCamera(owner,position,&distance);
+    char detail[512]{};
+    std::snprintf(detail,sizeof(detail),
+        "ticks=%d result=%d bank=%s cue=%s distance=%.3f cutoff=%d source_gain=%.6f "
+        "volume=%.6f category0=%.6f playing=%d handle=%d paused=%d muted=%d disabled=%d",
+        owner&&owner->collisions?owner->collisions->nowTicks:0,static_cast<int>(result),
+        source.bankName?source.bankName:"-",sample?sample->sampleName:"-",
+        static_cast<double>(distance),static_cast<int>(source.cutoff),static_cast<double>(source.gain),
+        static_cast<double>(sample?sample->volume:0.0f),
+        static_cast<double>(queue&&queue->library?queue->library->GetCategoryVolume(0):0.0f),
+        sample?sample->playing:0,sample?sample->hasHandle:0,sample?sample->paused:0,
+        sample?sample->muted:0,worldAudioRuntime.disabled);
+    hp2::platform::RecordSessionEvent("audio.prop_activation",detail);
+    return result;
 }
 
 WorldAudioVoiceRef collisionSampleType(WorldImpactAudio* owner, const CollisionImpact* impact)
@@ -381,6 +522,7 @@ WorldAudioResult collisionAudioCreateSample(WorldImpactAudio* owner, CollisionIm
     // leaves the actual template table empty (SoundLoadRegions1AE7DC), so
     // PAL1E52DC returns no sample. Keep that path without claiming readiness.
     if (!oldEnough(owner,impact)) return WORLD_AUDIO_OK;
+    if(const auto* source=sourceImpactDefinition(*owner,*impact))return createSourceImpactSample(owner,impact,*source);
     const auto sample=collisionSampleType(owner,impact);
     if (!sample.instance) return WORLD_AUDIO_OK;
     if (!boundContactAudio(owner)) return WORLD_AUDIO_INVALID_BINDING;

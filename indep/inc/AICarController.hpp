@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include "indep/inc/CarController.hpp"
+#include "indep/inc/TrackPath.hpp"
 #include <stdint.h>
 
 typedef struct DriverAIPerception DriverAIPerception;
@@ -212,6 +213,11 @@ typedef struct DriverAIBase {
     float retainedSnapshotScalar;
     DriverHistory deltaLineSpeedHistory;
     float retainedSnapshotPoint[4];
+    /* Native22 imported-course adapter. Traffic owns its distinct source
+     * path in TrafficDriver; this owner is used only by racer/cop AI. */
+    int32_t sourcePolicy;
+    TrackSourcePathState sourcePath;
+    struct DriverPreparedRoadSpeeds* preparedRoadSpeeds;
 } DriverAIBase;
 
 void driverAIReleaseBoost(DriverAIBase* driver);
@@ -228,6 +234,7 @@ void driverAIFindRoad(DriverAIBase* driver,int32_t firstGroup,int32_t lastGroup)
 float driverAILateralExcess(const DriverAIBase* driver);
 void driverAIUpdateRoad(DriverAIBase* driver);
 void driverAIThink(DriverAIBase* driver,float elapsed);
+int32_t driverAISourcePathUpdate(DriverAIBase* driver);
 /* Actual post-action mover policy, including withdrawal of belt admission.
  * A failed real mover transition is retained in driver->result. */
 void driverAIUpdateMovementMode(DriverAIBase* driver);
@@ -363,6 +370,10 @@ int32_t driverAIConnectionsFreeSlot(const DriverAIBase* driver);
 void driverAIPointAlongHeading(DriverAIBase* driver);
 int32_t driverAISelectConnection(DriverAIBase* driver,const CarRecoveryConnection* connection,
     int32_t* lane,const DriverAIRoadState* road);
+/* A prepared PC junction chooses one section. The mandatory PAL record is
+ * still a construction fallback; consumers bind the chosen native link. */
+const CarRecoveryConnection* driverAIResolveImportedConnection(const DriverAIBase* driver,
+    const CarRecoveryGroup* localGroup,const CarRecoveryConnection* requested,int32_t* lane);
 void driverAIConnectionsUpdate(DriverAIBase* driver);
 
 #ifdef __cplusplus

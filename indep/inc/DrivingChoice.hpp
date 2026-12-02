@@ -49,6 +49,65 @@ typedef struct DriverLanePoints {
     DriverLanePoint points[DRIVER_COMMAND_CAPACITY];
 } DriverLanePoints;
 
+/* Imported PC path/corridor input, with no foreign object layout or separate
+ * simulation. All coordinates are the current native world frame. The path
+ * borrows exact PCR source samples, not the generated traffic half-banks. */
+typedef struct DriverSourceRoadSample {
+    float rawCenter[3];
+    float preferredCenter[3];
+    float boundary12[3];
+    float boundary15[3];
+    float tangent[3];
+} DriverSourceRoadSample;
+
+typedef struct DriverSourcePathView {
+    const void* context;
+    int32_t (*sample)(const void* context,int32_t offset,DriverSourceRoadSample* sample);
+    int32_t (*neighboringSection)(const void* context,const CarMovement* other);
+    int32_t minimumOffset;
+    int32_t length;
+    int32_t measurementLength;
+    int32_t direction;
+    float lateralHandedness;
+} DriverSourcePathView;
+
+typedef struct DriverSourceCorridorRequest {
+    CarMovement* movement;
+    const struct WorldSimulation* simulation;
+    const DriverSourcePathView* path;
+    float wanted[3];
+    float wantedSpeed;
+    float horizon;
+    float bestPenalty;
+    float wallsPenalty;
+    float sidePenalty;
+    float bodyPenalty;
+    float carPenalty;
+    float sideRestrictionPenalty;
+    float nearCarMargin;
+    int32_t traffic;
+    int32_t sideEnabled;
+    int32_t spikesEnabled;
+} DriverSourceCorridorRequest;
+
+typedef struct DriverSourceCorridorResult {
+    float target[3];
+    float speed;
+    int32_t selectedLane;
+    int32_t centerLane;
+    CarMovement* closingCar;
+    float closingSpeed;
+    float closingDistance;
+    CarMovement* followingCar;
+    float followingDistance;
+    /* Transient corridor decision; no replay or gameplay setting. A Belt
+     * path cannot execute a newly constrained physical avoidance target. */
+    int32_t requiresPhysical;
+} DriverSourceCorridorResult;
+
+int32_t driverLaneSourceCorridor(const DriverSourceCorridorRequest* request,
+    DriverSourceCorridorResult* result);
+
 int32_t driverLaneGoalAllowed(const DriverAIGoal* goal,const DriverAIRoadState* road,
     DriverAIPerception* perception,int32_t vehicleClass);
 int32_t driverLaneGoalsMatch(const DriverAIGoal* first,const DriverAIGoal* second);

@@ -91,11 +91,12 @@ void worldEventsUnregisterCarHandler(WorldEventDispatcher* dispatcher);
 #ifdef __cplusplus
 #include <cstdint>
 #include <vector>
+#include "indep/inc/Track.hpp"
 
 namespace hp2 {
 class WorldEventsData {
 public:
-    explicit WorldEventsData(const std::vector<std::uint8_t>& bundle);
+    explicit WorldEventsData(const std::vector<std::uint8_t>& bundle,const NativeTrackWorldFrame& frame={});
     WorldEventsData(const WorldEventsData&)=delete;
     WorldEventsData& operator=(const WorldEventsData&)=delete;
     const WorldSpatialContainer* Containers() const { return containers_.data(); }

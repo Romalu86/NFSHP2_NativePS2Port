@@ -322,7 +322,8 @@ int32_t raceCommentaryAnnounceRecord(RaceCommentary* commentary, const Car* car)
     const CarMovement* movement = (const CarMovement*)car->movement;
     const int32_t ticks = car->raceEntry->segmentTicks[commentary->race->finishCheckpoint];
     const RaceProfileBestTime* best = raceProfileFindBestTime(commentary->profile,
-        commentary->settings->selectedScenario, movement->info.routeVehicleClass, commentary->settings->reverse);
+        commentary->settings->selectedScenario, movement->info.routeVehicleClass,
+        (commentary->settings->reverse&1)|((commentary->settings->nativeImportedMirror&1)<<1));
     if (ticks != commentary->race->bestSegmentTicks || ticks >= best->ticks ||
         !best->ticks || best->ticks == INT32_MAX) return 0;
     worldAudioMessagesEnqueue(commentary->audio, 0xA4, NULL, 0);

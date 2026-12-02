@@ -120,6 +120,9 @@ typedef enum CarAppearanceResult {
 } CarAppearanceResult;
 
 CarAppearanceResult carSwitchSkin(Car* car, int32_t skinNumber);
+/* Imported source surface lighting advances for every car at the logical
+ * update boundary, independently of visibility and presentation count. */
+void carRenderAdvanceSurfaceLighting(Car* car, int32_t worldFrames);
 struct ReplaySnapshot;
 void carDoSnapshot(Car* car,struct ReplaySnapshot* snapshot);
 
@@ -349,6 +352,10 @@ CarMovementResult carMovementPlaceAndNotify(CarMovement* movement, struct CarDri
     const float position[3], uint16_t heading, float speed);
 void carMovementRecover(CarMovement* movement, const CarRecoveryGroup* group, const CarRecoveryPose* pose,
                         float speed, float directionScale, int32_t setWindow, int32_t holdFrames);
+/* V4 imported traffic: reset at an authored lane, retaining actual registry
+ * owners and the original SetRoad/JustReset order. Stock Reset is unchanged. */
+void carMovementRecoverTrafficLane(CarMovement* movement,const CarRecoveryGroup* group,
+    const CarRecoveryPose* pose,float speed,int32_t lane);
 void carMovementDefaultCollisionNotify(CarMovement* movement);
 void carMovementBindCollision(CarMovement* movement, struct CollisionSystem* system,
                                struct CollisionParticipant* participant);

@@ -66,9 +66,13 @@ public:
     // explicitly supplied destinations are writable; original disc resources
     // and current profile files are never overwritten as a side effect.
     void SaveRecordingToFile(const std::filesystem::path& path,const RaceParameters& parameters) const;
+    // Explicit host diagnostic: reuse REC encoding with output-only views of
+    // the retained race checkpoints; never capture the failed live World.
+    void SaveReplayFailureToFile(const std::filesystem::path& path,const RaceParameters& parameters) const;
+    void PreserveFailedSeekRecording(const RaceParameters& parameters) noexcept;
     void RequestSaveRecording(const std::filesystem::path& path);
     void RequestEraseRecording();
-    void BindSessionHost(NativeApplicationHost* host);
+    void BindSessionHost(NativeApplicationHost* host,const std::filesystem::path& diagnosticDirectory={});
     // An optional PAL file-specific relocation. It is never inferred from
     // a small integer or a current host address. No known Player callback
     // token occurs in the five shipped recordings; any encountered non-null
@@ -82,6 +86,7 @@ public:
     // Source+24, independent of the selected recording at+0C.
     std::int32_t forcedRecording{-1};
 private:
+    void SaveRecordingImpl(const std::filesystem::path& path,const RaceParameters& parameters,bool forensic) const;
     struct ResourceFile;
     struct SessionDiagnostics;
     friend class ::ReplayManagerOwner;

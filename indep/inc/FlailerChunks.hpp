@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace hp2 {class TextureMetadataStorage;}
@@ -45,10 +46,15 @@ struct Font {
     mutable std::shared_ptr<const ::hp2::TextureMetadataStorage> textureStorage;
     mutable float textureWidth{};
     mutable float textureHeight{};
+    // Native prompt adaptation derives visible ink from this font's actual
+    // bound atlas once. No decoded image or process-global cache is retained.
+    mutable std::array<std::array<float,4>,256> glyphInkBounds{};
+    mutable bool glyphInkReady{};
 
     float GetKerning(int nextCharacter,const tTTGlyph* glyph) const;
     float GetWidestCharacter(const char* text) const;
     const EditorMarkerTexture* GetTextureInfo(FlailerResources& resources) const;
+    std::array<float,4> GetGlyphInkBounds(FlailerResources& resources,const tTTGlyph& glyph) const;
 };
 
 struct FlailerObjectChunk {
@@ -110,6 +116,10 @@ struct FlailerTextChunk : FlailerObjectChunk {
     float nativeFitBaseX{},nativeFitBaseY{};
     bool nativePhysicalButtonLabel{};
     platform::NativePromptDevice nativePhysicalButtonDevice{};
+    bool nativeSplitFirstPlayerShoulders{};
+    // Transient whole-action/icon runs; no serialized resource layout changes.
+    std::array<std::string,4> nativeActionLabels{};
+    std::uint8_t nativePromptColumns{1}; // Whole chord owners explicitly reserve3 cells.
     float RenderHelpCharacter(FlailerResources& resources,float x,float y,std::uint8_t character,
         float alphaScale,const char* labelOverride=nullptr);
     void Render(FlailerResources& resources,const LanguageManager* language,

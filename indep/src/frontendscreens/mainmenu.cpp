@@ -379,6 +379,7 @@ MainMenuTrackDescription PickTrackNumberForExpressGame(const MainMenuScreenServi
     for (std::size_t index=0;index<tracks.Records().size();++index) {
         const auto* track=tracks.Find(static_cast<std::int32_t>(index));
         if (!track)continue;
+        if(track->nativeAddonFlags)continue; // Keep untested prototype modes out of Express Race.
         if (IsTrackUnlocked(*setup.events,track->baseNumber,0))
             choices.push_back({track->number,0});
         if (IsTrackUnlocked(*setup.events,track->baseNumber,1))

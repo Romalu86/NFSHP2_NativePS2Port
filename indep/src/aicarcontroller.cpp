@@ -15,8 +15,88 @@
 #include "indep/inc/DrivingLocation.hpp"
 #include "indep/inc/eMath.hpp"
 #include "bware/inc/bMath.hpp"
+#include "bware/inc/bWare.hpp"
 #include <math.h>
 #include <cmath>
+#include <cstdio>
+#include <array>
+#include <limits>
+#include <algorithm>
+
+namespace {
+int32_t sourceAIChosenSection(void* context,const TrackSourcePathState* path,
+    const int32_t* candidates,int32_t count,int32_t endpoint)
+{
+    const auto* driver=static_cast<const DriverAIBase*>(context);
+    const auto contains=[&](int32_t section) {
+        return std::find(candidates,candidates+count,section)!=candidates+count;
+    };
+    // A published native command is the selected route, including a passing
+    // action's branch. Reading it must never consume another random choice.
+    if(driver->controls)for(int32_t i=0;i<driver->controls->command.count;++i) {
+        const auto* group=driver->controls->command.points[i].road.group;
+        if(group && group->category==0 && contains(group->id))return group->id;
+    }
+    const auto* registry=driver->physics.movement->bindings.recoveryPoints;
+    const CarRecoveryGroup* current=nullptr;
+    for(size_t i=0;i<registry->groupCount;++i)if(registry->groups[i].category==0 &&
+        registry->groups[i].id==path->current.section){current=&registry->groups[i];break;}
+    int32_t mandatory=-1;
+    if(current)for(int32_t i=0;i<current->poseCount;++i) {
+        const auto* pose=&current->poses[i];if((pose->flags&255u)==255u)continue;
+        const auto* link=carRecoveryPointConnection(registry,pose);
+        if(!link || !contains(link->groupId) || (link->flags&8u))continue;
+        const int32_t id=static_cast<int32_t>(link-registry->connections);
+        const auto optionalKind=registry->route->nativePreparedPaths && registry->route->nativePreparedInputVersion>=58u?0u:1u;
+        if((link->flags&7u)==optionalKind)for(const auto& choice:driver->connectionChoices)
+            if(choice.active && choice.accepted && choice.connectionIndex==id)return link->groupId;
+        if((link->flags&7u)==2u)mandatory=link->groupId;
+    }
+    return mandatory>=0?mandatory:trackSourcePathLeastChoose(nullptr,path,candidates,count,endpoint);
+}
+}
+
+int32_t driverAISourcePathUpdate(DriverAIBase* driver)
+{
+    if(!driver || driver->kind!=CAR_DRIVER_AI || !driver->physics.movement)return 0;
+    const auto* movement=driver->physics.movement;const auto* route=movement->bindings.route;
+    const bool prepared=route && route->nativePreparedPaths && route->nativePreparedInputVersion>=58u;
+    if(!driver->sourcePolicy && !prepared)return 0;
+    const auto* group=driver->currentRoad->group;const auto* pose=driver->currentRoad->recovery.recoveryPose;
+    if(!group || group->category!=0 || group->id<0 || group->id>=route->sectionCount)return 0;
+    const int32_t owned=carRecoveryOwnedPoseIndex(group,pose);if(owned<0)return 0;
+    auto& path=driver->sourcePath;
+    if(path.route!=route)trackSourcePathInitialize(&path,route,sourceAIChosenSection,driver);
+    path.choose=sourceAIChosenSection;path.chooseContext=driver;
+    if(path.current.section!=group->id || !path.current.direction) {
+        // A raw AIP node is not a native recovery-pose index: both original
+        // decision poses and native23 ground subdivisions add native poses.
+        // Bind the selected section, then locate its actual source sample
+        // from the car position without changing the native branch choice.
+        if(!trackSourcePathBind(&path,group->id,0,1))return 0;
+    }
+    if(!trackSourcePathUpdateSample(&path,movement->bindings.state->position))return 0;
+    if(prepared && driver->previousGroupId>=0 && driver->previousGroupId!=group->id &&
+       driver->previousGroupId<route->sectionCount) {
+        // Derive incoming history from the actual native road transition,
+        // never from an arbitrary other section sharing the nearest point.
+        const int incoming=route->sourceSectionEndpoints[group->id*2];
+        const auto* previousEnds=route->sourceSectionEndpoints+driver->previousGroupId*2;
+        const int count=route->sections[driver->previousGroupId].nodeCount;
+        if(previousEnds[1]==incoming)path.previous={driver->previousGroupId,count-1,1};
+        else if(previousEnds[0]==incoming)path.previous={driver->previousGroupId,0,-1};
+    }
+    const int32_t endpoint=route->sourceSectionEndpoints[group->id*2+1];
+    const auto& vertex=route->sourceEndpoints[endpoint];int32_t candidates[8],count=0;
+    for(int32_t i=0;i<vertex.count;++i)if(vertex.sections[i]!=group->id)candidates[count++]=vertex.sections[i];
+    const int32_t selected=sourceAIChosenSection(driver,&path,candidates,count,endpoint);
+    if(selected>=0) {
+        const auto* ends=route->sourceSectionEndpoints+selected*2;
+        const int32_t direction=endpoint!=ends[0] && endpoint==ends[1]?-1:1;
+        path.next={selected,direction>0?0:route->sections[selected].nodeCount-1,direction};
+    }
+    return 1;
+}
 
 void driverAIRoadInitialize(DriverAIRoadState* road,CarDriverKind kind)
 {
@@ -124,6 +204,12 @@ CarDriverResult driverAIInitialize(DriverAIBase* driver,CarMovement* movement,
         !movement->bindings.recoveryPoints->connections || !movement->bindings.recoveryPoints->connectionCount ||
         !controls || (kind!=CAR_DRIVER_AI && kind!=CAR_DRIVER_TRAFFIC))
         return CAR_DRIVER_INVALID_BINDING;
+    const auto* route=movement->bindings.route;const auto* info=movement->bindings.owner->driverInfo;
+    if(kind==CAR_DRIVER_AI && route && (route->sourceRoadFlags&2u) && route->nativePreparedPaths &&
+        route->nativePreparedInputVersion>=59u && info && info->driverClass==2 &&
+        (!info->nativePCNavigationProfile || !info->nativePCNavigationSkill ||
+         raceDriverPCNavigationSkill(info->nativePCNavigationProfile)!=info->nativePCNavigationSkill))
+        return CAR_DRIVER_INVALID_BINDING;
     memset(driver,0,sizeof(*driver));
     carControllerInitialize(&driver->controller,movement->bindings.owner);
     driver->physics=*physics;driver->environment=environment;driver->controls=controls;driver->kind=kind;
@@ -133,6 +219,11 @@ CarDriverResult driverAIInitialize(DriverAIBase* driver,CarMovement* movement,
     driver->previousGroupId=-1;driver->thinkDelay=(float)(int16_t)movement->bindings.owner->tableIndex*-.007142857648432255f;
     driver->actionCode=11;driver->progressSampleTicks=6000;driver->stopDelaySeconds=10000000;
     driver->waitMoving=1;driver->selectedConnectionIndex=-1;driver->paceEnabled=1;
+    if(kind==CAR_DRIVER_AI && (movement->bindings.route->sourceRoadFlags&2u) &&
+       !movement->bindings.route->nativePreparedPaths) {
+        driver->sourcePolicy=1;
+        trackSourcePathInitialize(&driver->sourcePath,movement->bindings.route,sourceAIChosenSection,driver);
+    }
     if (!driverHistoryInitialize(&driver->progressHistory,10))
         return driver->result=CAR_DRIVER_ALLOCATION_FAILURE;
     // Final190303..19032C allocates the distinct named DeltaLineSPeed
@@ -144,12 +235,17 @@ CarDriverResult driverAIInitialize(DriverAIBase* driver,CarMovement* movement,
     driverAIConnectionsClear(driver);
     driver->nextConnectionIndex=(int32_t)carRecoveryConnectionAtDistance(
         movement->bindings.recoveryPoints,movement->routeLocation.distance);
+    if(kind==CAR_DRIVER_AI && movement->bindings.route->nativePreparedPaths){
+        driver->preparedRoadSpeeds=driverPreparedRoadSpeedsCreate(physics);
+        if(!driver->preparedRoadSpeeds)return driver->result=CAR_DRIVER_ALLOCATION_FAILURE;
+    }
     movement->bindings.driver=&driver->currentRoad->recovery;
     return driver->result=CAR_DRIVER_OK;
 }
 
 void driverAIDispose(DriverAIBase* driver)
 {
+    driverPreparedRoadSpeedsDispose(driver->preparedRoadSpeeds);driver->preparedRoadSpeeds=nullptr;
     free(driver->action);driver->action=NULL;
     driverHistoryDispose(&driver->progressHistory);
     driverHistoryDispose(&driver->deltaLineSpeedHistory);
@@ -216,7 +312,14 @@ void driverAISnapshot(DriverAIBase* driver,ReplaySnapshot* snapshot)
     carControllerSnapshot(driver->physics.movement,snapshot);
     driverPerceptionSnapshot(&driver->perception,registry,world,snapshot);
     replaySnapshotMoveData(snapshot,&driver->actionCode,1,-1,0);
-    replaySnapshotMoveInteger(snapshot,&driver->previousGroupId,1);
+    // PCRv2 admits real traffic groups128..254. Keep the original signed
+    // byte for stock/older recordings; native21 declares this wider owner.
+    const bool widePreviousGroup=registry && registry->route && (registry->route->sourceRoadFlags&16u) &&
+        snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=21u;
+    replaySnapshotMoveInteger(snapshot,&driver->previousGroupId,widePreviousGroup?2:1);
+    if(widePreviousGroup && snapshot->result==REPLAY_SNAPSHOT_OK &&
+       (driver->previousGroupId < -1 || driver->previousGroupId>254))
+        snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;
     replaySnapshotMoveFloat(snapshot,&driver->thinkDelay);
     driverAIActionSnapshot(driver,snapshot);
     replaySnapshotMoveData(snapshot,&driver->speedOffsetSampleTicks,4,-1,0);
@@ -276,6 +379,25 @@ void driverAISnapshot(DriverAIBase* driver,ReplaySnapshot* snapshot)
     replaySnapshotMoveInteger(snapshot,&driver->selectedConnectionIndex,4);
     replaySnapshotMoveData(snapshot,&driver->connectionDelayTicks,4,-1,0);
     replaySnapshotMoveData(snapshot,&driver->lastRecoveryActionTicks,4,-1,0);
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=22u) {
+        replaySnapshotMoveData(snapshot,&driver->sourcePolicy,1,4,0);
+        if(driver->sourcePolicy<0 || driver->sourcePolicy>1 ||
+            (driver->sourcePolicy && (driver->kind!=CAR_DRIVER_AI || !(registry->route->sourceRoadFlags&2u) ||
+                registry->route->nativePreparedPaths)))
+            snapshot->result=REPLAY_SNAPSHOT_UNRESOLVED_REFERENCE;
+        if(driver->sourcePolicy) {
+            driver->sourcePath.choose=sourceAIChosenSection;driver->sourcePath.chooseContext=driver;
+            driver->sourcePath.route=registry->route;trackSourcePathSnapshot(&driver->sourcePath,snapshot);
+        }
+    } else if(snapshot->restoring)driver->sourcePolicy=0;
+    else if(driver->sourcePolicy)snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;
+    if(snapshot->restoring && driver->kind==CAR_DRIVER_AI && !driver->sourcePolicy &&
+       registry->route->nativePreparedPaths && snapshot->nativeStateVersion>=58u) {
+        // Prepared navigation borrows a derived PC view; its authoritative
+        // road/command/history were restored above. Do not retain a future
+        // view across a replay seek or add another serialized path owner.
+        trackSourcePathInitialize(&driver->sourcePath,registry->route,sourceAIChosenSection,driver);
+    }
     replaySnapshotEndSection(snapshot);
 }
 #include "indep/inc/CameraMover.hpp"
@@ -604,6 +726,12 @@ void driverAIApplyAction(DriverAIBase* driver)
                     (policy->launch->skipFrontend&&policy->raceVariantMode))speed=speed*0.75f;
                 speed=speed*driverAINativeRacePerformanceScale(driver,movement->bindings.state->performanceScale);
             }
+            if(action->useRoadSpeed && road->group->sourceDenseGround && driver->kind==CAR_DRIVER_AI &&
+               !movement->bindings.route->nativePreparedPaths)
+                speed=driverCommandSourceFeasibleSpeed(&driver->controls->command,&driver->physics,speed);
+            if(action->useRoadSpeed && driver->preparedRoadSpeeds)
+                speed=driverPreparedRoadSpeed(driver->preparedRoadSpeeds,road->group,
+                    road->recovery.recoveryPose,road->lane,speed);
             tolerance=action->speedTolerance;
             enabled=action->enabled;
         }
@@ -660,6 +788,85 @@ static int32_t currentLane(const DriverAIBase* driver,const DriverAIRoadState* r
 {
     return driverAIRoadEmpty(road) ? driverAILaneForClass(1,driver->physics.routeVehicleClass):road->lane;
 }
+namespace {
+thread_local unsigned connectionSelectionDepth{};
+thread_local const DriverAIRoadState* connectionPlanningRoad{};
+struct ConnectionSelectionScope {
+    ConnectionSelectionScope(){++connectionSelectionDepth;}
+    ~ConnectionSelectionScope(){--connectionSelectionDepth;}
+};
+struct ConnectionPlanningScope {
+    const DriverAIRoadState* previous;
+    explicit ConnectionPlanningScope(const DriverAIRoadState* road):previous(connectionPlanningRoad){connectionPlanningRoad=road;}
+    ~ConnectionPlanningScope(){connectionPlanningRoad=previous;}
+};
+void connectionCapacityDiagnostic(const DriverAIBase* driver,const CarRecoveryConnection* requested,
+    const DriverAIRoadState* road)
+{
+    const auto* movement=driver->physics.movement;
+    const auto* registry=movement->bindings.recoveryPoints;
+    if(!(registry->route->sourceRoadFlags&1u))return;
+    char detail[768];
+    const auto* planning=connectionPlanningRoad;
+    const auto* current=driver->currentRoad;
+    std::snprintf(detail,sizeof(detail),
+        "driver=%d kind=%d request=%d flags=%u target=%u:%u current=%d:%d argument=%d:%d planning=%d:%d depth=%u distance=%.6f route=%p registry=%p",
+        movement->bindings.owner->driverInfo->driverNumber,driver->kind,
+        carRecoveryOwnedConnectionIndex(registry,requested),static_cast<unsigned>(requested->flags),
+        static_cast<unsigned>(requested->groupId),static_cast<unsigned>(requested->poseIndex),
+        current&&current->group?current->group->id:-1,current?carRecoveryOwnedPoseIndex(current->group,current->recovery.recoveryPose):-1,
+        road&&road->group?road->group->id:-1,road?carRecoveryOwnedPoseIndex(road->group,road->recovery.recoveryPose):-1,
+        planning&&planning->group?planning->group->id:-1,planning?carRecoveryOwnedPoseIndex(planning->group,planning->recovery.recoveryPose):-1,
+        connectionSelectionDepth,movement->routeLocation.distance,static_cast<const void*>(registry->route),static_cast<const void*>(registry));
+    hp2::platform::RecordSessionEvent("ai.connection_capacity",detail);
+    std::fprintf(stderr,"CONNECTION_CAPACITY %s\n",detail);
+    for(unsigned slot=0;slot<8;++slot) {
+        const auto& choice=driver->connectionChoices[slot];
+        if(!choice.active || choice.connectionIndex>=registry->connectionCount)continue;
+        const auto& connection=registry->connections[choice.connectionIndex];
+        const auto* target=carRecoveryConnectionGroup(registry,&connection);
+        int fromGroup=-1,fromPose=-1;
+        for(size_t g=0;g<registry->groupCount && fromGroup<0;++g)
+            for(int p=0;p<registry->groups[g].poseCount;++p)
+                if((registry->groups[g].poses[p].flags&255u)==choice.connectionIndex) {
+                    fromGroup=registry->groups[g].id;fromPose=p;break;
+                }
+        std::snprintf(detail,sizeof(detail),"slot=%u index=%u flags=%u accepted=%d lane=%d origin=%d:%d target=%d:%u category=%d distance=%.6f ahead=%.6f",
+            slot,static_cast<unsigned>(choice.connectionIndex),static_cast<unsigned>(connection.flags),choice.accepted,choice.lane,
+            fromGroup,fromPose,target?target->id:-1,static_cast<unsigned>(connection.poseIndex),target?target->category:-1,
+            connection.routeDistance,trackRouteDistanceDifference(registry->route,connection.routeDistance,movement->routeLocation.distance));
+        hp2::platform::RecordSessionEvent("ai.connection_capacity_slot",detail);
+        std::fprintf(stderr,"CONNECTION_CAPACITY_SLOT %s\n",detail);
+    }
+}
+}
+const CarRecoveryConnection* driverAIResolveImportedConnection(const DriverAIBase* driver,
+    const CarRecoveryGroup* localGroup,const CarRecoveryConnection* requested,int32_t* lane)
+{
+    if(!driver || !localGroup || !requested || !lane || driver->kind!=CAR_DRIVER_AI ||
+       localGroup->category!=0 || !localGroup->sourceDenseGround || (requested->flags&7u)!=2u || (requested->flags&8u))return requested;
+    const auto* movement=driver->physics.movement;const auto* registry=movement->bindings.recoveryPoints;
+    const auto* route=movement->bindings.route;
+    if(!(route->sourceRoadFlags&2u) || !route->nativePreparedPaths || route->nativePreparedInputVersion<58u ||
+       !route->sourceSectionEndpoints || localGroup->id<0 || localGroup->id>=route->sectionCount ||
+       requested->groupId>=route->sectionCount || requested->poseIndex!=0)return requested;
+    const int endpoint=route->sourceSectionEndpoints[requested->groupId*2];
+    if(route->sourceSectionEndpoints[localGroup->id*2+1]!=endpoint)return requested;
+    const DriverAIConnectionChoice* memo=nullptr;
+    for(const auto& choice:driver->connectionChoices) {
+        if(!choice.active || !choice.accepted)continue;
+        hp2::Require(choice.connectionIndex<registry->connectionCount,"Selected PC junction memo has a foreign native connection");
+        const auto& link=registry->connections[choice.connectionIndex];const auto kind=link.flags&7u;
+        if((link.flags&72u) || (kind!=0u && kind!=2u) || link.poseIndex!=0 || link.groupId>=route->sectionCount ||
+           route->sourceSectionEndpoints[link.groupId*2]!=endpoint)continue;
+        if(!memo || kind==0u)memo=&choice;
+    }
+    if(!memo)return requested;
+    const auto* selected=&registry->connections[memo->connectionIndex];
+    // SelectConnection already made/reused this PC choice. Resolving its
+    // destination is read-only and must not make another random decision.
+    *lane=memo->lane;return selected;
+}
 int32_t driverAISelectConnection(DriverAIBase* driver,const CarRecoveryConnection* connection,
     int32_t* lane,const DriverAIRoadState* road)
 {
@@ -667,6 +874,7 @@ int32_t driverAISelectConnection(DriverAIBase* driver,const CarRecoveryConnectio
         if (driver) driver->result=CAR_DRIVER_INVALID_BINDING;
         return 0;
     }
+    ConnectionSelectionScope selectionScope;
     const CarMovement* movement=driver->physics.movement;
     const CarRecoveryPointRegistry* registry=movement->bindings.recoveryPoints;
     const int32_t ownedIndex=carRecoveryOwnedConnectionIndex(registry,connection);
@@ -683,8 +891,11 @@ int32_t driverAISelectConnection(DriverAIBase* driver,const CarRecoveryConnectio
         const DriverAIConnectionChoice* choice=&driver->connectionChoices[slot];
         if (choice->active && choice->connectionIndex==index) {*lane=choice->lane;return choice->accepted;}
     }
+    int32_t importedAccepted=0;
+    if(driverAIImportedConnectionChoice(driver,connection,lane,road,currentLane(driver,road),&importedAccepted))
+        return importedAccepted;
     const int32_t slot=driverAIConnectionsFreeSlot(driver);
-    if (slot<0) {driver->result=CAR_DRIVER_CAPACITY;return 0;}
+    if (slot<0) {connectionCapacityDiagnostic(driver,connection,road);driver->result=CAR_DRIVER_CAPACITY;return 0;}
     int32_t accepted=kind==2;
     if (kind!=2) {
         const DriverAIEnvironment* environment=driver->environment;
@@ -718,10 +929,59 @@ int32_t driverAISelectConnection(DriverAIBase* driver,const CarRecoveryConnectio
         if (!accepted) *lane=road->lane;
     }
     if (accepted && *lane<0) driverAIChooseLane(driver,group,pose,1,lane,road);
-    if ((uint32_t)*lane>=2) *lane=currentLane(driver,road);
+    const auto* selectedGroup=carRecoveryConnectionGroup(registry,connection);
+    const bool authoredTraffic31=registry->route->nativePreparedInputVersion>=31u &&
+        driver->kind==CAR_DRIVER_TRAFFIC && selectedGroup && (selectedGroup->nativeAuthoredTrafficProfiles&4);
+    if(authoredTraffic31) {
+        if(*lane<0 || *lane>=20 || !(selectedGroup->laneFlags[*lane]&3u))*lane=currentLane(driver,road);
+    } else if ((uint32_t)*lane>=2) *lane=currentLane(driver,road);
     DriverAIConnectionChoice* choice=&driver->connectionChoices[slot];
     choice->active=1;choice->accepted=accepted;choice->lane=*lane&63;choice->connectionIndex=index;
     return accepted;
+}
+static std::array<float,255> sourceConnectionOriginDistances(const DriverAIBase* driver,float horizon)
+{
+    std::array<float,255> distances;distances.fill(std::numeric_limits<float>::infinity());
+    const auto* registry=driver->physics.movement->bindings.recoveryPoints;
+    const auto* current=driver->currentRoad;
+    if(!current || !current->group || carRecoveryOwnedPoseIndex(current->group,current->recovery.recoveryPose)<0)return distances;
+    struct Arrival {const CarRecoveryGroup* group;int pose;float distance;bool closed;};
+    // Every arrival is either the actual current pose or a target of one
+    // wire connection. The low-byte point format permits255 links, so this
+    // exact bound does not grow with a race's elapsed time or car count.
+    std::array<Arrival,256> arrivals{};size_t count=0;
+    const auto append=[&](const CarRecoveryGroup* group,const CarRecoveryPose* pose,float distance){
+        if(!(distance<=horizon) || !group || group->category!=current->group->category)return;
+        const int index=carRecoveryOwnedPoseIndex(group,pose);if(index<0)return;
+        for(size_t i=0;i<count;++i)if(arrivals[i].group==group && arrivals[i].pose==index){
+            if(distance<arrivals[i].distance){arrivals[i].distance=distance;arrivals[i].closed=false;}return;}
+        hp2::Require(count<arrivals.size(),"Source road arrivals exceed their actual connection domain");
+        arrivals[count++]={group,index,distance,false};
+    };
+    const auto* state=driver->physics.movement->bindings.state;
+    append(current->group,current->recovery.recoveryPose,
+        driverCommandDistanceThree(state->position,current->recovery.recoveryPose->position));
+    for(;;){
+        size_t selected=count;float nearest=std::numeric_limits<float>::infinity();
+        for(size_t i=0;i<count;++i)if(!arrivals[i].closed && arrivals[i].distance<nearest){selected=i;nearest=arrivals[i].distance;}
+        if(selected==count)break;
+        const Arrival arrival=arrivals[selected];arrivals[selected].closed=true;float distance=arrival.distance;
+        for(int p=arrival.pose;p<arrival.group->poseCount && distance<=horizon;++p){
+            const auto* pose=&arrival.group->poses[p];const unsigned index=pose->flags&255u;
+            if(index!=255u && index<registry->connectionCount){
+                const auto* connection=&registry->connections[index];const unsigned kind=connection->flags&7u;
+                if(!(connection->flags&8u) && (!(connection->flags&64u) || kind==2u)){
+                    distances[index]=minimumFinite(distances[index],distance);
+                    const auto* target=carRecoveryConnectionPose(registry,connection);
+                    const auto* group=carRecoveryConnectionGroup(registry,connection);
+                    if(target)append(group,target,distance+driverCommandDistanceThree(pose->position,target->position));
+                    if(kind==2u)break;
+                }
+            }
+            distance+=pose->segmentLength;
+        }
+    }
+    return distances;
 }
 void driverAIConnectionsUpdate(DriverAIBase* driver)
 {
@@ -735,9 +995,70 @@ void driverAIConnectionsUpdate(DriverAIBase* driver)
         driver->result=CAR_DRIVER_MISSING_ROAD;return;
     }
     const float distance=movement->routeLocation.distance;
+    const bool sourceOrigins=(registry->route->sourceRoadFlags&2u)!=0;
+    const DriverPhysicsTuning* tuning=driver->physics.tuning ? driver->physics.tuning:&driverPhysicsDefaultTuning;
+    const float horizon=minimumFinite(maximumFinite(tuning->planningSeconds*(movement->bindings.state->speed*1.1f),100),250);
+    std::array<float,255> originDistances{};
+    if(sourceOrigins){
+        // No global source countdown can identify a forward branch before
+        // an actual road has been acquired. Leave its ordinary refresh owner
+        // to publish that road before forecasting any speculative choices.
+        if(!driver->currentRoad || driverAIRoadEmpty(driver->currentRoad))return;
+        float retainedHorizon=horizon;
+        if(driver->controls && driver->controls->command.count){
+            DriverCommand retained=driver->controls->command;float point[4];
+            driverCommandImportedTrafficPointAtDistance(&retained,movement->bindings.state,
+                movement->bindings.environment->clock->worldTimer,0,point);
+            const int first=retained.count>=2?retained.closestPoint:0;
+            float remaining=driverCommandDistanceThree(retained.points[first].position,
+                retained.count>=2?point:movement->bindings.state->position);
+            for(int p=first+1;p<retained.count;++p)remaining+=driverCommandDistanceThree(retained.points[p-1].position,retained.points[p].position);
+            // Coalescing a source junction can replace its optional record
+            // with the entered road's basis. Keep the whole actual forward
+            // command extent, not only a surviving low-byte marker at it.
+            retainedHorizon=maximumFinite(retainedHorizon,remaining);
+        }
+        originDistances=sourceConnectionOriginDistances(driver,retainedHorizon);
+    }
+    const bool opposingSourceTraffic=(registry->route->sourceRoadFlags&1u) &&
+        driver->kind==CAR_DRIVER_TRAFFIC && driver->owner.traffic && !driver->owner.traffic->roadBranch;
+    const float travelDirection=opposingSourceTraffic?-1.0f:1.0f;
+    const auto advanceCursor=[&]() {
+        if(opposingSourceTraffic) {
+            if(driver->nextConnectionIndex<=0)driver->nextConnectionIndex=static_cast<int32_t>(registry->connectionCount)-1;
+            else --driver->nextConnectionIndex;
+        } else {
+            ++driver->nextConnectionIndex;
+            if(static_cast<size_t>(driver->nextConnectionIndex)>=registry->connectionCount)driver->nextConnectionIndex=0;
+        }
+    };
+    const auto ownsConnection=[&](const CarRecoveryConnection* connection) {
+        if(!(registry->route->sourceRoadFlags&1u))return true;
+        const auto* target=carRecoveryConnectionGroup(registry,connection);
+        // Invalid links still reach the normal binding guard. The imported
+        // source graph has independent racer and directional traffic copies;
+        // a driver cannot reach another copy through its authored links.
+        if(!target)return true;
+        if(driver->kind!=CAR_DRIVER_TRAFFIC)return target->category!=1;
+        if(registry->route->nativePreparedInputVersion==31u && driver->currentRoad && driver->currentRoad->group &&
+            (driver->currentRoad->group->nativeAuthoredTrafficProfiles&4)) {
+            const int index=carRecoveryOwnedConnectionIndex(registry,connection);
+            return target->category==1 && (target->nativeAuthoredTrafficProfiles&4) &&
+                !(target->nativeAuthoredTrafficProfiles&2) && index>=0 && std::isfinite(originDistances[index]);
+        }
+        int32_t first,last;trafficDriverGetRouteNumbersToUse(driver->owner.traffic,&first,&last);
+        return target->category==1 && target->id>=first && target->id<=last;
+    };
     if (driver->nextConnectionIndex<0 ||
         (size_t)driver->nextConnectionIndex>=registry->connectionCount)
         driver->nextConnectionIndex=(int32_t)carRecoveryConnectionAtDistance(registry,distance);
+    if(opposingSourceTraffic) {
+        // Imported opposing poses retain decreasing source route distance.
+        // The ordinary ascending cursor would forecast turns behind them and
+        // retire a selected fork while the car was still approaching it.
+        driver->nextConnectionIndex=static_cast<int32_t>(carRecoveryConnectionAtDistance(registry,distance));
+        if(registry->connections[driver->nextConnectionIndex].routeDistance>distance)advanceCursor();
+    }
     for (int slot=0;slot<8;++slot) {
         DriverAIConnectionChoice* choice=&driver->connectionChoices[slot];
         if (choice->active && (size_t)choice->connectionIndex>=registry->connectionCount) {
@@ -746,14 +1067,35 @@ void driverAIConnectionsUpdate(DriverAIBase* driver)
                 driver->selectedConnectionIndex=-1;
             continue;
         }
-        if (choice->active && trackRouteDistanceDifference(registry->route,distance,
-                registry->connections[choice->connectionIndex].routeDistance)>10) {
+        if(choice->active && !ownsConnection(&registry->connections[choice->connectionIndex])) {
+            choice->active=0;
+            if(choice->connectionIndex==driver->selectedConnectionIndex)driver->selectedConnectionIndex=-1;
+            continue;
+        }
+        bool retainedCurrentNext=false;
+        if(choice->active && choice->accepted && sourceOrigins && driver->kind==CAR_DRIVER_AI &&
+            registry->route->nativePreparedPaths && registry->route->nativePreparedInputVersion>=59u &&
+            driver->currentRoad && driver->currentRoad->group && driver->currentRoad->group->category==0 &&
+            driver->currentRoad->group->sourceDenseGround) {
+            const auto& link=registry->connections[choice->connectionIndex];const auto* group=driver->currentRoad->group;
+            const auto* route=registry->route;const auto kind=link.flags&7u;
+            // PC update_path_branch retains its chosen next section while
+            // it is still a candidate at the actual current section's exit.
+            // A shorter speed/command forecast is not a new junction choice.
+            retainedCurrentNext=group->id>=0 && group->id<route->sectionCount && link.groupId<route->sectionCount &&
+                link.groupId!=group->id && link.poseIndex==0 && !(link.flags&72u) && (kind==0u || kind==2u) &&
+                route->sourceSectionEndpoints[group->id*2+1]==route->sourceSectionEndpoints[link.groupId*2];
+        }
+        if(choice->active && sourceOrigins && !std::isfinite(originDistances[choice->connectionIndex]) && !retainedCurrentNext){
+            choice->active=0;if(choice->connectionIndex==driver->selectedConnectionIndex)driver->selectedConnectionIndex=-1;
+            continue;
+        }
+        if (!sourceOrigins && choice->active && trackRouteDistanceDifference(registry->route,distance,
+                registry->connections[choice->connectionIndex].routeDistance)*travelDirection>10) {
             choice->active=0;
             if (choice->connectionIndex==driver->selectedConnectionIndex) driver->selectedConnectionIndex=-1;
         }
     }
-    const DriverPhysicsTuning* tuning=driver->physics.tuning ? driver->physics.tuning:&driverPhysicsDefaultTuning;
-    const float horizon=minimumFinite(maximumFinite(tuning->planningSeconds*(movement->bindings.state->speed*1.1f),100),250);
     // A valid route can have fewer connections than the eight remembered
     // choices. All of them may be behind the car, or marked non-selectable.
     // Neither case consumes a choice slot. End the search after one authored
@@ -763,16 +1105,25 @@ void driverAIConnectionsUpdate(DriverAIBase* driver)
     while (driverAIConnectionsFreeSlot(driver)!=-1 && inspected<registry->connectionCount) {
         ++inspected;
         const CarRecoveryConnection* connection=&registry->connections[driver->nextConnectionIndex];
-        const float delta=trackRouteDistanceDifference(registry->route,connection->routeDistance,distance);
+        if(!ownsConnection(connection)) {
+            advanceCursor();
+            continue;
+        }
+        if(sourceOrigins){
+            if(originDistances[driver->nextConnectionIndex]<horizon){
+                int32_t lane=-1;driverAISelectConnection(driver,connection,&lane,driver->currentRoad);
+                if(driver->result!=CAR_DRIVER_OK)return;
+            }
+            advanceCursor();continue;
+        }
+        const float delta=trackRouteDistanceDifference(registry->route,connection->routeDistance,distance)*travelDirection;
         if (delta<0) {
-            ++driver->nextConnectionIndex;
-            if ((size_t)driver->nextConnectionIndex>=registry->connectionCount) driver->nextConnectionIndex=0;
+            advanceCursor();
         } else {
             if (!(delta<horizon)) break;
             int32_t lane=-1;driverAISelectConnection(driver,connection,&lane,driver->currentRoad);
             if (driver->result!=CAR_DRIVER_OK) return;
-            ++driver->nextConnectionIndex;
-            if ((size_t)driver->nextConnectionIndex>=registry->connectionCount) driver->nextConnectionIndex=0;
+            advanceCursor();
         }
     }
 }
@@ -805,7 +1156,18 @@ int32_t driverAIChooseLane(DriverAIBase* driver,const CarRecoveryGroup* group,co
     const int32_t now=driver->physics.movement->bindings.environment->clock->worldTimer;
     driverAIRoadAssign(&road,group,pose,*lane,lockSelection,now);
     if(!group||!pose)return 0;
-    for(int32_t selector=1;selector<=candidates;++selector){
+    ConnectionPlanningScope planningScope(&road);
+    const auto* route=driver->physics.movement->bindings.route;
+    // Input31 forecasted connected owners from both direction banks and
+    // preferred its retained lane. Input32 restores the native ordered lane
+    // collision choice; authored links remain inside the spawn direction.
+    const bool authoredTraffic31=route && route->nativePreparedInputVersion==31u && driver->kind==CAR_DRIVER_TRAFFIC &&
+        group && (group->nativeAuthoredTrafficProfiles&4);
+    const int preferred=authoredTraffic31 && driver->currentRoad && driver->currentRoad->group &&
+        (driver->currentRoad->group->nativeAuthoredTrafficProfiles&4) && driver->currentRoad->lane>=0 && driver->currentRoad->lane<20?
+        driverLaneSelectorForIndex(driver->currentRoad->lane):1;
+    for(int32_t attempt=1;attempt<=candidates;++attempt){
+        const int32_t selector=authoredTraffic31 && attempt<=2?(attempt==1?preferred:3-preferred):attempt;
         driverAIGoalSet(&goal,selector,NULL,0);
         const int32_t candidate=driverAILaneForClass(selector,driver->physics.routeVehicleClass);
         driverAIRoadSetLane(&road,candidate,lockSelection,now);
@@ -861,6 +1223,42 @@ static const CarRecoveryGroup* groupById(const CarRecoveryPointRegistry* registr
         if(registry->groups[index].id==id)return &registry->groups[index];
     return NULL;
 }
+static bool sourceRoadNearEndpoint(const TrackRoute* route,const CarRecoveryPointRegistry* registry,
+    const CarRecoveryGroup* group,const CarRecoveryPose* pose,int side)
+{
+    if(!group || group->category!=0 || group->id<0 || group->id>=route->sectionCount)return false;
+    const auto& section=route->sections[group->id];if(section.nodeCount<2)return false;
+    const int at=carRecoveryOwnedPoseIndex(group,pose);
+    const auto* adjacent=carRecoverySourceAnchor(registry,group->id,side?section.nodeCount-2:1);
+    const int boundary=carRecoveryOwnedPoseIndex(group,adjacent);
+    return at>=0 && boundary>=0 && (side?at>=boundary:at<=boundary);
+}
+static bool sourceRoadCommandOwns(const DriverAIBase* driver,const CarRecoveryGroup* group)
+{
+    if(!driver->controls)return false;
+    const auto* registry=driver->physics.movement->bindings.recoveryPoints;bool owned=false;
+    for(size_t g=0;g<registry->groupCount;++g)if(&registry->groups[g]==group){owned=true;break;}
+    if(!owned)return false;
+    for(int p=0;p<driver->controls->command.count;++p){const auto& road=driver->controls->command.points[p].road;
+        if(road.group==group && carRecoveryOwnedPoseIndex(group,road.pose)>=0)return true;}
+    return false;
+}
+static bool sourceRoadRetainLocalChoice(const DriverAIBase* driver,
+    const CarRecoveryGroup* alternative,const CarRecoveryPose* alternativePose)
+{
+    const auto* movement=driver->physics.movement;const auto* route=movement->bindings.route;
+    const auto* registry=movement->bindings.recoveryPoints;const auto* current=driver->currentRoad;
+    if(route->nativePreparedInputVersion<56u || !route->sourceSectionEndpoints || !current ||
+       !current->group || current->group==alternative || !sourceRoadCommandOwns(driver,current->group) ||
+       !trackSourceRoadContains(route,registry,current->group,current->recovery.recoveryPose,movement->bindings.state->position))return false;
+    // PC containing_section keeps the selected local path before a global
+    // nearest search. Only the finite quads of a shared original XYZ junction
+    // qualify here; an unrelated overlapping deck still uses physical support.
+    for(int a=0;a<2;++a)if(sourceRoadNearEndpoint(route,registry,current->group,current->recovery.recoveryPose,a))
+        for(int b=0;b<2;++b)if(sourceRoadNearEndpoint(route,registry,alternative,alternativePose,b) &&
+            route->sourceSectionEndpoints[current->group->id*2+a]==route->sourceSectionEndpoints[alternative->id*2+b])return true;
+    return false;
+}
 const CarRecoveryGroup* driverAICurrentGroup(DriverAIBase* driver,int32_t refreshIfMissing)
 {
     if(refreshIfMissing && (driverAIRoadEmpty(driver->currentRoad) ||
@@ -879,21 +1277,74 @@ const CarRecoveryPose* driverAICurrentPose(DriverAIBase* driver,int32_t refreshI
 }
 void driverAIRefreshRoad(DriverAIBase* driver)
 {
+    if(driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverSourceNavigation58(driver->owner.traffic)) {
+        (void)trafficDriverSourceRefreshRoad(driver->owner.traffic);return;
+    }
     DriverAIRoadState* road=driver->currentRoad;
-    driverAIRoadInitialize(road,driver->kind);
+    const auto* route=driver->physics.movement->bindings.route;
+    const bool sourceGroundOwner=driver->kind==CAR_DRIVER_AI && route &&
+        (route->sourceRoadFlags&2u) && route->nativePreparedPaths && route->nativePreparedInputVersion>=52u;
+    // Keep the preferred physical-road owner available to the imported
+    // finite-corridor query. PAL and earlier inputs retain their reset.
+    if(!sourceGroundOwner)driverAIRoadInitialize(road,driver->kind);
     int32_t first=0,last=49;
     if(driver->kind==CAR_DRIVER_TRAFFIC){
         if(!driver->owner.traffic){driver->result=CAR_DRIVER_INVALID_BINDING;return;}
-        first=driver->owner.traffic->roadBranch?50:60;
-        last=driver->owner.traffic->roadBranch?59:69;
+        trafficDriverGetRouteNumbersToUse(driver->owner.traffic,&first,&last);
     }else if(driver->kind!=CAR_DRIVER_AI){driver->result=CAR_DRIVER_INVALID_BINDING;return;}
+    else if(route && (route->sourceRoadFlags&2u))
+        last=route->sectionCount-1;
     driverAIFindRoad(driver,first,last);
 }
 void driverAIFindRoad(DriverAIBase* driver,int32_t firstGroup,int32_t lastGroup)
 {
     const CarMovement* movement=driver->physics.movement;
     const CarRecoveryPointRegistry* registry=movement->bindings.recoveryPoints;
+    const auto* route=movement->bindings.route;
+    if(driver->kind==CAR_DRIVER_AI && route && (route->sourceRoadFlags&2u) &&
+       route->nativePreparedPaths && route->nativePreparedInputVersion>=52u) {
+        const auto* selectedGroup=driver->currentRoad->group;
+        const auto* selectedPose=driver->currentRoad->recovery.recoveryPose;
+        if(trackSourceGroundRoad(route,registry,movement->bindings.state->position,
+            movement->bindings.environment->contact.terrain,&selectedGroup,&selectedPose) &&
+           selectedGroup->id>=firstGroup && selectedGroup->id<=lastGroup) {
+            if(sourceRoadRetainLocalChoice(driver,selectedGroup,selectedPose)) {
+                CarRecoveryPointRegistry local=*registry;local.groups=driver->currentRoad->group;local.groupCount=1;
+                const auto* retained=local.groups;const auto* retainedPose=driver->currentRoad->recovery.recoveryPose;
+                if(trackSourceGroundRoad(route,&local,movement->bindings.state->position,
+                    movement->bindings.environment->contact.terrain,&retained,&retainedPose)) {
+                    selectedGroup=retained;selectedPose=retainedPose;
+                }
+            }
+            if(selectedGroup==driver->currentRoad->group &&
+               carRecoveryOwnedPoseIndex(selectedGroup,driver->currentRoad->recovery.recoveryPose)>=0) {
+                // Refresh a containing road without rerolling its selected
+                // lane or restarting the native lane-selection cooldown.
+                driver->currentRoad->recovery.recoveryPose=selectedPose;
+                return;
+            }
+            // A lost-road rebind must not reuse a command or connection
+            // chosen on the other deck/branch. The native action itself,
+            // its timers and random policy remain owned by the controller.
+            if(!driver->controls){driver->result=CAR_DRIVER_INVALID_BINDING;return;}
+            driverCommandInitialize(&driver->controls->command);
+            if(driver->action) {
+                driverCommandInitialize(&driver->action->command);
+                driver->action->pathValid=0;
+            }
+            driverAIConnectionsClear(driver);driver->selectedConnectionIndex=-1;
+            driver->nextConnectionIndex=static_cast<int32_t>(carRecoveryConnectionAtDistance(registry,selectedPose->routeDistance));
+            driverAIRoadInitialize(driver->currentRoad,driver->kind);
+            driverAISetRoad(driver,selectedGroup,selectedPose);
+            return;
+        }
+        // Outside every finite source road, use the existing lost-road
+        // search rather than inventing a corridor or future connection.
+        driverAIRoadInitialize(driver->currentRoad,driver->kind);
+    }
     const CarRecoveryGroup* previous=driver->currentRoad->group;
+    const bool imported=(registry->route->sourceRoadFlags&1u)!=0;
+    const uint32_t searchFlags=3u | (imported?CAR_RECOVERY_USE_ELEVATION:0u);
     const CarRecoveryGroup* selectedGroup=NULL;
     const CarRecoveryPose* selectedPose=NULL;
     float closest=999999.0f;
@@ -901,8 +1352,11 @@ void driverAIFindRoad(DriverAIBase* driver,int32_t firstGroup,int32_t lastGroup)
         for(int32_t id=firstGroup;id<=lastGroup;++id){
             const CarRecoveryGroup* group=groupById(registry,id);
             if(!group)continue;
-            if(pass==0&&!carRecoveryGroupContainsRouteDistance(group,movement->routeLocation.distance))continue;
-            const CarRecoveryPose* pose=carRecoveryFindInGroup(registry,group,movement->bindings.state->position,999999.0f,0.0f,3u);
+            if(registry->route->nativePreparedInputVersion>=31u && driver->kind==CAR_DRIVER_TRAFFIC &&
+                (group->nativeAuthoredTrafficProfiles&4) && (group->nativeAuthoredTrafficProfiles&2))continue;
+            if(imported && driver->kind==CAR_DRIVER_AI && group->category!=0)continue;
+            if(!imported && pass==0&&!carRecoveryGroupContainsRouteDistance(group,movement->routeLocation.distance))continue;
+            const CarRecoveryPose* pose=carRecoveryFindInGroup(registry,group,movement->bindings.state->position,999999.0f,0.0f,searchFlags);
             if(!pose)continue;
             float point[4];driverRoadPointPosition(pose,point,0.0f,0.0f);
             const float x=movement->bindings.state->position[0]-point[0];
@@ -912,7 +1366,9 @@ void driverAIFindRoad(DriverAIBase* driver,int32_t firstGroup,int32_t lastGroup)
             const float yy=y*y;
             const float zz=z*z;
             const float distance=sqrtf((xx+yy)+zz);
-            if(distance<closest&&group!=previous){selectedGroup=group;selectedPose=pose;closest=distance;}
+            if(distance<closest && (imported || group!=previous)){
+                selectedGroup=group;selectedPose=pose;closest=distance;
+            }
         }
     }
     if(selectedGroup&&selectedPose)driverAISetRoad(driver,selectedGroup,selectedPose);
@@ -934,6 +1390,9 @@ void driverAISetRoad(DriverAIBase* driver,const CarRecoveryGroup* group,const Ca
 }
 void driverAIUpdateRoad(DriverAIBase* driver)
 {
+    if(driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverSourceNavigation58(driver->owner.traffic)) {
+        (void)trafficDriverSourceRefreshRoad(driver->owner.traffic);return;
+    }
     DriverAIRoadState* road=driver->currentRoad;
     if(driverAIRoadEmpty(road)){
         driverAIRefreshRoad(driver);
@@ -955,7 +1414,12 @@ void driverAIUpdateRoad(DriverAIBase* driver)
     const float second=y*previous->direction[0];
     const float lateral=first-second;
     const float halfExtent=driver->perception.lateralExtent;
-    if(previous->halfWidths[1]<lateral-halfExtent||lateral+halfExtent < -previous->halfWidths[0]){
+    const bool outside=previous->halfWidths[1]<lateral-halfExtent||lateral+halfExtent < -previous->halfWidths[0];
+    // A sparse following source sample can turn far away from the current
+    // incoming segment. Its infinite tangent must not discard a containing
+    // authored road quad and reset the actual selected lane/route owner.
+    if(outside && !trackSourceRoadContains(driver->physics.movement->bindings.route,
+        driver->physics.movement->bindings.recoveryPoints,group,previous,position)){
         driverAIRefreshRoad(driver);
         return;
     }
@@ -977,6 +1441,7 @@ void driverAIUpdateRoad(DriverAIBase* driver)
         if(!connection){driver->result=CAR_DRIVER_MISSING_ROAD;return;}
         int32_t lane=-1;
         if(driverAISelectConnection(driver,connection,&lane,road)){
+            connection=driverAIResolveImportedConnection(driver,group,connection,&lane);
             driver->previousGroupId=driverAIRoadEmpty(road)?-1:road->group->id;
             const CarRecoveryPointRegistry* registry=driver->physics.movement->bindings.recoveryPoints;
             const CarRecoveryGroup* nextGroup=carRecoveryConnectionGroup(registry,connection);
@@ -1009,7 +1474,15 @@ void driverAIUpdateMovementMode(DriverAIBase* driver)
     CarMovement* movement=driver->physics.movement;
     const auto* policy=driver->environment->policy;
     // PAL1919B0: NeedBelt=false also exits an already active belt mover.
-    if(policy->beltMovementEnabled && driverAICanUseBelt(driver)){
+    bool useBelt=policy->beltMovementEnabled && driverAICanUseBelt(driver);
+    const auto* route=movement->bindings.route;
+    const bool sourceObstacles=(driver->sourcePolicy && !route->nativePreparedPaths) ||
+        (driver->kind==CAR_DRIVER_AI && (route->sourceRoadFlags&2u) &&
+         route->nativePreparedPaths && route->nativePreparedInputVersion>=58u) ||
+        (driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverSourceNavigation58(driver->owner.traffic));
+    if(useBelt && sourceObstacles &&
+       aiControlsSourceRequiresPhysics(driver->controls))useBelt=false;
+    if(useBelt){
         if(movement->mode!=6&&!setMode(driver,6))return;
         beltMoverActivate(movement->belt);
     }else if(movement->mode==6)
@@ -1039,6 +1512,18 @@ int32_t driverAICanUseBelt(const DriverAIBase* driver)
         timerRunning(driver->replanDelayTicks)||timerRunning(driver->restoreModeDelayTicks)||
         movement->bindings.state->forwardSpeed<5.0f||movement->bindings.state->activeContactCount<=0||
         !driver->action)return 0;
+    const auto* route=movement->bindings.route;
+    if(driver->kind==CAR_DRIVER_AI && route && (route->sourceRoadFlags&2u) &&
+       route->nativePreparedPaths && route->nativePreparedInputVersion>=57u &&
+       std::equal(driver->controls->command.points[0].position,
+           driver->controls->command.points[0].position+3,driver->controls->command.points[1].position)) {
+        // Distinct decision records can share one source junction point.
+        // A zero first span gives the Belt curve no incoming endpoint
+        // tangent; it cannot project a car still approaching that junction.
+        // Keep the command's semantic anchors and use the native physical
+        // mover until an ordinary replan publishes a valid incoming span.
+        return 0;
+    }
     const int32_t kind=driver->action->kind;
     if(kind==6||kind==7||kind==10||kind==8||kind==9||
         movement->bindings.owner->driverInfo->behaviorProfile==-2)return 0;

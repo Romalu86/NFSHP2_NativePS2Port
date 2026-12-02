@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include "indep/inc/Race.hpp"
 #include "indep/inc/CameraCoordinator.hpp"
+#include "indep/inc/Track.hpp"
 
 #include <cstring>
 #include <stdexcept>
@@ -85,7 +86,11 @@ private:
 
 } // namespace
 
-CameraDataItems::CameraDataItems(const std::uint8_t* bytes, std::size_t size) {
+CameraDataItems::CameraDataItems(const std::uint8_t* bytes, std::size_t size)
+    :CameraDataItems(bytes,size,nullptr) {}
+
+CameraDataItems::CameraDataItems(const std::uint8_t* bytes, std::size_t size,
+    const NativeTrackWorldFrame* trackWorldFrame) {
     CameraReader reader(bytes, size);
     auto decoded = std::make_shared<Data>();
     decoded->format = reader.Word();
@@ -151,6 +156,21 @@ CameraDataItems::CameraDataItems(const std::uint8_t* bytes, std::size_t size) {
         vertex.y = reader.Scalar();
     }
     decoded->encodedBytes = reader.Position();
+    if(trackWorldFrame && trackWorldFrame->reflectLegacyY) {
+        // Format2 curves are track-world paths; format1 curves remain local
+        // to the moving car. Region polygons are world-space in both formats.
+        // Conjugate each owned coordinate once before publishing borrowed spans.
+        if(decoded->format==2) {
+            for(auto& point:decoded->eyeKeys)trackWorldFrame->Point(point.data());
+            for(auto& point:decoded->targetKeys)trackWorldFrame->Point(point.data());
+            for(auto& roll:decoded->rollKeys)roll[0]=-roll[0];
+        }
+        for(auto& vertex:decoded->regionVertices)vertex.y=-vertex.y;
+        for(auto& triangle:decoded->regionTriangles)
+            std::swap(triangle.vertices[1],triangle.vertices[2]);
+        // Mirror changes both heading and road direction, preserving their
+        // dot product. Race reverse is independent; directionGate stays native.
+    }
     data_ = std::move(decoded);
 }
 
@@ -222,7 +242,8 @@ struct Authored {
     CarViewAuthoredCamera view{};
     std::vector<CarViewRegionVertex> vertices;
     std::vector<CarViewRegionTriangle> triangles;
-    Authored(const std::uint8_t* bytes,std::size_t size):decoded(bytes,size)
+    Authored(const std::uint8_t* bytes,std::size_t size,
+        const hp2::NativeTrackWorldFrame* trackWorldFrame=nullptr):decoded(bytes,size,trackWorldFrame)
     {
         const auto& data=decoded.Get();
         auto& items=view.items;
@@ -295,7 +316,8 @@ struct CarViewCameraResources {
      * these same decoded takes; repeated playback does not append pose data. */
     std::vector<ReplayFile> replayFiles;
 
-    void LoadRange(const std::uint8_t* bytes,std::size_t size,std::size_t first,std::size_t end,unsigned depth=0)
+    void LoadRange(const std::uint8_t* bytes,std::size_t size,std::size_t first,std::size_t end,unsigned depth=0,
+        const hp2::NativeTrackWorldFrame* trackWorldFrame=nullptr)
     {
         if (depth>32) throw std::runtime_error("Camera resource nesting exceeds 32 levels");
         while (first<end) {
@@ -322,7 +344,8 @@ struct CarViewCameraResources {
                     const std::size_t aligned=(child+23)&~std::size_t(15);
                     if (aligned>last) throw std::runtime_error("Camera alignment exceeds chunk");
                     if (group>=0 && childKind==leaf) {
-                        auto record=std::make_shared<Authored>(bytes+aligned,last-aligned);
+                        auto record=std::make_shared<Authored>(bytes+aligned,last-aligned,
+                            group==0 || group==1?trackWorldFrame:nullptr);
                         auto& destination=groups[static_cast<std::size_t>(group)];
                         const std::size_t maximum=group==0?512:32;
                         if (destination.size()>=maximum) throw std::runtime_error("Camera catalogue capacity exceeded");
@@ -353,7 +376,7 @@ struct CarViewCameraResources {
                             record.keys[point][axis]=scalar(bytes,size,base+48+point*16+axis*4);
                 }
                 currentOffsets=std::move(records);
-            } else if (kind&0x80000000u) LoadRange(bytes,size,payload,stop,depth+1);
+            } else if (kind&0x80000000u) LoadRange(bytes,size,payload,stop,depth+1,trackWorldFrame);
             first=stop;
         }
     }
@@ -367,17 +390,25 @@ extern "C" int carViewCameraResourcesBindMovers(CarViewCameraResources* resource
     if (!resources || (registry && resources->movers && resources->movers!=registry)) return 0;
     resources->movers=registry;return 1;
 }
-extern "C" int carViewCameraResourcesLoadBundle(CarViewCameraResources* resources,const uint8_t* bytes,size_t size)
+namespace {
+int loadCameraBundle(CarViewCameraResources* resources,const uint8_t* bytes,size_t size,
+    const hp2::NativeTrackWorldFrame* trackWorldFrame)
 {
     if (!resources || (!bytes&&size)) return 0;
     try {
         /* A failed decode leaves the live catalogue and its borrowed views
          * intact; copies here share decoded records, not wire memory. */
-        auto prepared=*resources;prepared.LoadRange(bytes,size,0,size);*resources=std::move(prepared);
+        auto prepared=*resources;prepared.LoadRange(bytes,size,0,size,0,trackWorldFrame);*resources=std::move(prepared);
         if (resources->movers) carViewMoversInvalidate(resources->movers);
         return 1;
     } catch (...) { return 0; }
 }
+}
+extern "C" int carViewCameraResourcesLoadBundle(CarViewCameraResources* resources,const uint8_t* bytes,size_t size)
+{return loadCameraBundle(resources,bytes,size,nullptr);}
+int carViewCameraResourcesLoadBundle(CarViewCameraResources* resources,const uint8_t* bytes,size_t size,
+    const hp2::NativeTrackWorldFrame& frame)
+{return loadCameraBundle(resources,bytes,size,&frame);}
 extern "C" int carViewCameraResourcesCommitReplayGroup(CarViewCameraResources* resources,int32_t group)
 {
     if (!resources || group<0 || group>1) return 0;
@@ -550,6 +581,9 @@ CarViewMover* carViewMoverCreateForFlyby(CarViewMoverRegistry* registry,int32_t 
     return mover;
 }
 
+static CarViewMoverResult coordinatorCreateBumper(CarViewMover* mover,CarMovement* movement,
+    const CarViewAuthoredCamera* authored,CarViewChild* child);
+
 int32_t carViewMoverFlybyFinished(const CarViewMover* mover)
 {
     if (!mover || mover->kind!=CAR_VIEW_MOVER_FLYBY || !mover->registry ||
@@ -568,7 +602,10 @@ CarViewMoverResult carViewMoverUpdateFlyby(CarViewMover* mover)
     if(change)mover->dirty=0;
     else {
         const auto* base=carViewChildBase(&mover->child);
-        change=!base || base->kind!=9 || mover->child.kind!=CAR_VIEW_CHILD_PATH ||
+        if(environment.terrain && environment.terrain->importedGroundCount &&
+            mover->child.kind==CAR_VIEW_CHILD_BUMPER)
+            change=carBumperCameraFinished(mover->child.owner.bumper)!=0;
+        else change=!base || base->kind!=9 || mover->child.kind!=CAR_VIEW_CHILD_PATH ||
             carPathCameraFinished(mover->child.owner.path)!=0;
     }
     if (!change)return CAR_VIEW_MOVER_OK;
@@ -580,6 +617,21 @@ CarViewMoverResult carViewMoverUpdateFlyby(CarViewMover* mover)
     if(group.empty())return CAR_VIEW_MOVER_MISSING_RESOURCE;
     if(state.nextIndex<0 || static_cast<std::size_t>(state.nextIndex)>=group.size())state.nextIndex=0;
     const auto& authored=group[static_cast<std::size_t>(state.nextIndex)]->view;
+    if(environment.terrain && environment.terrain->importedGroundCount && authored.items.format==1) {
+        // Explicit imported-course presentation adaptation. The producer
+        // retains the four original common car-relative curves verbatim.
+        // Their existing BumperCamera applies the actual starting Car pose
+        // (PRS placement), including its current authored direction/mirror.
+        const auto* players=environment.simulation?environment.simulation->players:nullptr;
+        auto* player=players && players->count>0?players->players[0]:nullptr;
+        if(!player || !player->car || !player->car->bindings.owner)
+            return CAR_VIEW_MOVER_INVALID_BINDING;
+        carViewChildDispose(&mover->child);
+        const auto result=coordinatorCreateBumper(mover,player->car,&authored,&mover->child);
+        if(result!=CAR_VIEW_MOVER_OK)return result;
+        ++state.resourceRevision;state.activeIndex=state.nextIndex++;
+        return CAR_VIEW_MOVER_OK;
+    }
     auto lease=retainChildResource(*environment.resources,&authored);
     if(!lease)return CAR_VIEW_MOVER_ALLOCATION_FAILURE;
     ++state.resourceRevision;
@@ -1023,10 +1075,18 @@ CarViewMoverResult carViewMoverUpdateCar(CarViewMover* mover)
     if (!driver) return CAR_VIEW_MOVER_INVALID_BINDING;
     const int32_t now=environment->services->clock->worldTimeFrames;
     const int32_t age=(int32_t)((uint32_t)now-(uint32_t)mover->state.car.lastSelectionFrame);
+    const bool importedWithoutRegions=environment->terrain && environment->terrain->importedGroundCount &&
+        carViewCameraResourcesRegionCount(environment->resources)==0;
     int32_t region=-1,changed=0;
     const int32_t dirty=mover->dirty;mover->dirty=0;
     if (mover->child.kind==CAR_VIEW_CHILD_NONE || dirty) {
         region=carViewMoverSelectRegion(mover,car,driver);changed=1;
+    } else if(importedWithoutRegions && mover->child.kind==CAR_VIEW_CHILD_BUMPER &&
+        carBumperCameraFinished(mover->child.owner.bumper)) {
+        // No source-PC authored track regions exist for these courses. Use
+        // the original common cinematic candidates and their Finished
+        // contract, rather than retaining one rear-facing chase forever.
+        changed=1;
     } else if (age>=56) {
         const int32_t previous=mover->state.car.regionIndex;
         const CarViewAuthoredCamera* authored=previous>=0?
@@ -1062,18 +1122,31 @@ CarViewMoverResult carViewMoverUpdateCar(CarViewMover* mover)
     }
     if (region==-1 || blocked) {
         region=-1;
-        const CarChaseCameraVehicle* vehicle=coordinatorVehicleForMovement(environment,car);
-        if (!vehicle || !vehicle->catalogue) return CAR_VIEW_MOVER_INVALID_BINDING;
-        const int layout=environment->services->presentationLayout==3;
-        const int32_t count=vehicle->catalogue->viewCount[layout];
-        int32_t selected=count>0?(int32_t)vectorDefaultRandomBounded((uint32_t)count):0;
-        if (selected==mover->state.car.viewIndex && count>0) selected=(selected+1)%count;
-        mover->state.car.viewIndex=selected;mover->state.car.rearFacing=!mover->state.car.rearFacing;
-        CarChaseCameraContext context=coordinatorChaseContext(mover,car,selected,1,mover->state.car.rearFacing,300.0f,0);
-        CarCinematicResult result;
-        mover->child.owner.chase=carChaseCameraCreate(&context,&result);
-        if (!mover->child.owner.chase) return CAR_VIEW_MOVER_CAMERA_FAILURE;
-        mover->child.kind=CAR_VIEW_CHILD_CHASE;
+        if(importedWithoutRegions) {
+            const auto& candidates=environment->resources->groups[2];
+            if(candidates.empty())return CAR_VIEW_MOVER_MISSING_RESOURCE;
+            auto selected=static_cast<std::size_t>(vectorDefaultRandomBounded(
+                static_cast<std::uint32_t>(candidates.size())));
+            if(selected==static_cast<std::size_t>(mover->state.car.viewIndex) && candidates.size()>1)
+                selected=(selected+1)%candidates.size();
+            mover->state.car.viewIndex=static_cast<int32_t>(selected);mover->state.car.rearFacing=0;
+            const auto result=coordinatorCreateBumper(mover,car,&candidates[selected]->view,&mover->child);
+            if(result!=CAR_VIEW_MOVER_OK)return result;
+            ++mover->state.car.resourceRevision;
+        } else {
+            const CarChaseCameraVehicle* vehicle=coordinatorVehicleForMovement(environment,car);
+            if (!vehicle || !vehicle->catalogue) return CAR_VIEW_MOVER_INVALID_BINDING;
+            const int layout=environment->services->presentationLayout==3;
+            const int32_t count=vehicle->catalogue->viewCount[layout];
+            int32_t selected=count>0?(int32_t)vectorDefaultRandomBounded((uint32_t)count):0;
+            if (selected==mover->state.car.viewIndex && count>0) selected=(selected+1)%count;
+            mover->state.car.viewIndex=selected;mover->state.car.rearFacing=!mover->state.car.rearFacing;
+            CarChaseCameraContext context=coordinatorChaseContext(mover,car,selected,1,mover->state.car.rearFacing,300.0f,0);
+            CarCinematicResult result;
+            mover->child.owner.chase=carChaseCameraCreate(&context,&result);
+            if (!mover->child.owner.chase) return CAR_VIEW_MOVER_CAMERA_FAILURE;
+            mover->child.kind=CAR_VIEW_CHILD_CHASE;
+        }
     }
     mover->state.car.regionIndex=region;mover->state.car.lastSelectionFrame=now;
     return CAR_VIEW_MOVER_OK;

@@ -254,10 +254,13 @@ void ReplayScreen::CalculateTimelineMarkers(bool visible)
         }
         if(marker) {
             *marker={};marker->bitmap=Bitmap(ui,key);
+            // The retained checkpoint owns navigation even when this UI
+            // resource has no matching decorative marker bitmap.
+            marker->start=static_cast<float>(snapshot->worldTimer)*secondsPerTick;
+            marker->end=static_cast<float>(snapshot->endTime)*secondsPerTick;
+            marker->snapshot=snapshot;
             if(marker->bitmap) {
-                marker->start=static_cast<float>(snapshot->worldTimer)*secondsPerTick;
-                marker->end=static_cast<float>(snapshot->endTime)*secondsPerTick;
-                marker->snapshot=snapshot;Visibility(ui,marker->bitmap,true);
+                Visibility(ui,marker->bitmap,true);
             }
         }
     }
@@ -451,8 +454,9 @@ void ReplayScreen::JoyHandler(std::int32_t port,std::int32_t event,std::uint8_t 
         const float now=static_cast<float>(Clock().worldTimer)*secondsPerTick;
         for(std::size_t i=0;i<markerCount_;++i) {
             auto& marker=markers_[i];
-            if(event==101) {if(1.0f<=now-marker.start)selected=&marker;}
-            else if(now<marker.start) {selected=&marker;break;}
+            if(event==101) {
+                if(1.0f<=now-marker.start && (!selected || selected->start<marker.start))selected=&marker;
+            } else if(now<marker.start && (!selected || marker.start<selected->start))selected=&marker;
         }
         if(selected) {
             Require(selected->snapshot,"ReplayScreen timeline destination has no retained snapshot");

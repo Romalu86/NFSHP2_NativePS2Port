@@ -98,7 +98,15 @@ void FlailerHelpMenu::Summon(const std::int32_t* items)
                 return true;
             };
             Require(validFormat(prefix) && validFormat(description),"Help format requires unavailable arguments");
-            ui_->resources->Printf(screenKey_,icons[index],prefix);
+            if(auto* icon=static_cast<FlailerTextChunk*>(ui_->resources->FindObject(screenKey_,icons[index],1));
+                icon && ui_->resources->PromptDevice()!=platform::NativePromptDevice::Original) {
+                // Generic menu help describes fixed NativeMenuInputState,
+                // not a driving scheme. Preserve its authored icon sequence
+                // and use the same whole-run column as the driving pages.
+                if(icon->nativeActionLabels[0]!=prefix || icon->nativePromptColumns!=3)icon->DeleteFlailerStrip();
+                icon->nativeActionLabels[0]=prefix;icon->nativePromptColumns=3;
+                ui_->resources->SetLocalizedText(screenKey_,icons[index],"\x9a");
+            } else ui_->resources->Printf(screenKey_,icons[index],prefix);
             ui_->resources->Printf(screenKey_,descriptions[index],description);
             ui_->resources->SetObjectVisibility(screenKey_,descriptions[index],1);
             ui_->resources->SetObjectVisibility(screenKey_,icons[index],1);

@@ -242,6 +242,19 @@ float driverCollisionVelocityTime(const DriverPhysicsVehicle* first,
                              secondState->velocity[1]-firstState->velocity[1]};
     return driverCollisionBoxTime2D(&boxes[0],&boxes[1],position,velocity);
 }
+static int32_t driverCollisionPathFirstPoint(DriverCommand* command,const DriverPhysicsVehicle* vehicle)
+{
+    const auto* movement=vehicle->movement;const int32_t now=movement->bindings.environment->clock->worldTimer;
+    if(movement->bindings.route && (movement->bindings.route->sourceRoadFlags&2u) &&
+       !movement->bindings.route->nativePreparedPaths && command->count>=2){
+        // The physical imported actuator retains these exact bends. Its
+        // collision forecast must not discard a real corner within4m and
+        // replace it with a chord to the next sparse source sample.
+        float point[4];driverCommandImportedTrafficPointAtDistance(command,movement->bindings.state,now,0,point);
+        return command->closestPoint;
+    }
+    return driverCommandClosestPoint(command,movement->bindings.state,now);
+}
 int32_t driverCollisionPredictPair(const DriverPhysicsVehicle* first,const DriverCommand* firstCommand,
     const DriverPhysicsVehicle* second,const DriverCommand* secondCommand,float horizon,float* time)
 {
@@ -291,10 +304,8 @@ int32_t driverCollisionPredictPair(const DriverPhysicsVehicle* first,const Drive
     DriverCollisionBox boxes[2][DRIVER_COMMAND_CAPACITY];
     driverCollisionBuildPathBoxes(&paths[0],boxes[0],first,firstScale);
     driverCollisionBuildPathBoxes(&paths[1],boxes[1],second,secondScale);
-    int32_t firstIndex=driverCommandClosestPoint(&paths[0],firstState,
-        firstMovement->bindings.environment->clock->worldTimer);
-    int32_t secondIndex=driverCommandClosestPoint(&paths[1],secondState,
-        secondMovement->bindings.environment->clock->worldTimer);
+    int32_t firstIndex=driverCollisionPathFirstPoint(&paths[0],first);
+    int32_t secondIndex=driverCollisionPathFirstPoint(&paths[1],second);
     float firstPosition[2]={firstState->position[0],firstState->position[1]};
     float secondPosition[2]={secondState->position[0],secondState->position[1]};
     float accumulated=0.0f;

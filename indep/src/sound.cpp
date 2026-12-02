@@ -150,6 +150,10 @@ WorldAudioResult soundJukeboxStop(const CarSoundBindings& bindings)
 {
     // PAL1AEC90: the music enable cell alone gates the original Stop.
     if (!applicationLaunchOptions.musicEnabled) return WORLD_AUDIO_OK;
+    // Native no-output sessions retain the saved music preference but never
+    // create/bind a jukebox voice. There is no live voice to stop on unload.
+    if (bindings.globals && !bindings.globals->policy.audioSystemEnabled)
+        return WORLD_AUDIO_OK;
     if (!bindings.audio || soundJukeboxPlayer.audio!=bindings.audio)
         return WORLD_AUDIO_INVALID_BINDING;
     return soundJukeboxPlayer.Stop();
@@ -520,6 +524,7 @@ WorldAudioResult soundLoadRegionsInGame(const CarSoundBindings& bindings,
     auto result=soundJukeboxSetSelection(bindings,frontend,parameters,4);
     if (result!=WORLD_AUDIO_OK)return result;
     for (auto& record:soundDriverState.regions) {record.name[0]=0;record.loaded=0;}
+    soundDriverState.regions.resize(4);
     const auto assign=[](SoundRegionRecord& record,const char* name) {
         const auto length=std::strlen(name);
         if (length>=record.name.size())return false;
@@ -531,12 +536,15 @@ WorldAudioResult soundLoadRegionsInGame(const CarSoundBindings& bindings,
         if (!std::memchr(bindings.trackInfo->tireBankName,0,sizeof(bindings.trackInfo->tireBankName)) ||
             !assign(soundDriverState.regions[next++],bindings.trackInfo->tireBankName))return WORLD_AUDIO_INVALID_BINDING;
     }
-    for (int32_t number=0;number<2;++number) {
-        const RaceDriverInfo* driver=nullptr;
-        for (int32_t i=0;i<parameters.driverCount;++i)
-            if (parameters.drivers[i].driverNumber==number) {driver=&parameters.drivers[i];break;}
-        if (!driver || driver->eliminated>0)continue;
-        const auto& name=bindings.cars->Car(static_cast<std::size_t>(driver->appearance.modelCode)).engineSound;
+    if(std::any_of(bindings.cars->Cars().begin(),bindings.cars->Cars().end(),[](const auto& car){return car.pcVehicle;})) {
+        if(next>=soundDriverState.regions.size() || !assign(soundDriverState.regions[next++],"PCVEHICLES"))return WORLD_AUDIO_CAPACITY;
+    }
+    for (int32_t i=0;i<parameters.driverCount;++i) {
+        const auto* driver=&parameters.drivers[i];
+        if (driver->eliminated>0)continue;
+        const auto& definition=bindings.cars->Car(static_cast<std::size_t>(driver->appearance.modelCode));
+        if(driver->driverNumber>=2 && !definition.pcVehicle)continue;
+        const auto& name=definition.engineSound;
         if (name.empty())continue;
         bool found=false;
         for (const auto& record:soundDriverState.regions)
@@ -544,6 +552,14 @@ WorldAudioResult soundLoadRegionsInGame(const CarSoundBindings& bindings,
         if (!found) {
             if (next>=soundDriverState.regions.size() || !assign(soundDriverState.regions[next++],name.c_str()))
                 return WORLD_AUDIO_INVALID_BINDING;
+        }
+    }
+    for(const char* imported:{soundScapeImportedBankName(),soundScapeImportedImpactBankName()})if(imported) {
+        bool found=false;for(const auto& record:soundDriverState.regions)
+            if(std::strcmp(record.name.data(),imported)==0){found=true;break;}
+        if(!found) {
+            if(next==soundDriverState.regions.size())soundDriverState.regions.emplace_back();
+            if(!assign(soundDriverState.regions[next++],imported))return WORLD_AUDIO_INVALID_BINDING;
         }
     }
     result=soundLoadRegion(bindings,soundDriverState.regions[0].name.data());

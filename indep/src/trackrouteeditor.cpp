@@ -24,8 +24,9 @@ static void normalizeThree(float value[4])
 
 static const CarRecoveryGroup* findGroup(const TrackRouteEditor* editor,int32_t id)
 {
-    if(id<0||id>=100)return NULL;
     const CarRecoveryPointRegistry* registry=editor->context.registry;
+    const int32_t limit=(registry->route->sourceRoadFlags&16u)?255:100;
+    if(id<0||id>=limit)return NULL;
     for(size_t index=0;index<registry->groupCount;++index)
         if(registry->groups[index].id==id)return &registry->groups[index];
     return NULL;
@@ -51,14 +52,15 @@ TrackRouteEditor* trackRouteEditorCreate(const TrackRouteEditorContext* context,
     TrackRouteEditorResult* result)
 {
     if(result)*result=TRACK_ROUTE_EDITOR_INVALID_BINDING;
-    if(!context||!context->registry||!context->terrain||!context->clock||
+    if(!context||!context->registry||!context->registry->route||!context->terrain||!context->clock||
        !context->input||!context->settings||!context->markers||
        !context->mutableGroups||context->mutableGroupCount!=context->registry->groupCount)
         return NULL;
+    const int32_t limit=(context->registry->route->sourceRoadFlags&16u)?255:100;
     for(size_t index=0;index<context->mutableGroupCount;++index){
         const CarRecoveryMutableGroup* group=&context->mutableGroups[index];
         if(group->group!=&context->registry->groups[index]||group->poses!=group->group->poses||
-           group->group->poseCount<1||group->group->id<0||group->group->id>=100)return NULL;
+           group->group->poseCount<1||group->group->id<0||group->group->id>=limit)return NULL;
     }
     TrackRouteEditor* editor=static_cast<TrackRouteEditor*>(calloc(1,sizeof(*editor)));
     if(!editor){if(result)*result=TRACK_ROUTE_EDITOR_ALLOCATION_FAILURE;return NULL;}
@@ -99,10 +101,11 @@ void trackRouteEditorDispose(TrackRouteEditor* editor)
 void trackRouteEditorFindNear(TrackRouteEditor* editor,const float point[4])
 {
     float radius=40.0f;
+    const int32_t limit=(editor->context.registry->route->sourceRoadFlags&16u)?255:100;
     for(int pass=0;pass<2;++pass){
         int32_t selected=editor->context.settings->selectedGroup;
-        for(int attempt=0;attempt<99;++attempt){
-            selected=(selected+1)%100;
+        for(int attempt=0;attempt<limit-1;++attempt){
+            selected=(selected+1)%limit;
             const CarRecoveryGroup* group=findGroup(editor,selected);
             if(!group)continue;
             const CarRecoveryPose* pose=carRecoveryFindInGroup(editor->context.registry,

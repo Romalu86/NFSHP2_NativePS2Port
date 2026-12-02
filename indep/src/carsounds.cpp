@@ -7,6 +7,7 @@
 #include "indep/inc/Car.hpp"
 #include "indep/inc/World.hpp"
 #include "indep/inc/CarDriver.hpp"
+#include "indep/inc/TrafficDriver.hpp"
 #include "indep/inc/Player.hpp"
 #include "indep/inc/World.hpp"
 #include "CarInfo.hpp"
@@ -388,7 +389,15 @@ WorldAudioResult CarSoundState::UpdateSirenSound()
 
 const WorldAudioCue* CarSoundState::GetHornSample()
 {
-    return nullptr; // The original BaseCarSound virtual method returns NULL.
+    if(movement_ && movement_->bindings.info && bindings_.cars) {
+        const auto& car=bindings_.cars->Car(static_cast<std::size_t>(movement_->bindings.info->modelCode));
+        if(car.pcVehicle) {
+            const auto* bank=soundBank(*bindings_.audio,car.engineSound.c_str());
+            const auto name=std::string(car.playerEngineSamplePrefix.data())+"Horn";
+            return bank?worldAudioFindInBank(bank,name.c_str()):nullptr;
+        }
+    }
+    return nullptr; // The original BaseCarSound virtual method returns NULL for stock cars.
 }
 
 WorldAudioResult CarSoundState::UpdateSplash(float volume, int32_t& level, int32_t& countdown)
@@ -676,7 +685,7 @@ BasePlayerCarSound::BasePlayerCarSound(CarMovement* movement, const CarSoundBind
     // their InGame horn and the native player engine factory, which owns a
     // dedicated RPM/throttle loop on the player's engine-volume category.
     const bool traffic=definition.bodyCategory==2;
-    const auto* modelBank = traffic ? nullptr : soundBank(*bindings.audio, definition.engineSound.c_str());
+    const auto* modelBank = traffic && !definition.pcVehicle ? nullptr : soundBank(*bindings.audio, definition.engineSound.c_str());
     topology_ = std::make_unique<TerrainSurface>();
     terrainSurfaceInitialize(topology_.get(), movement->bindings.environment->contact.terrain->topology);
     envelope_ = &bindings.globals->playerEnvelope;
@@ -725,7 +734,7 @@ BasePlayerCarSound::~BasePlayerCarSound()
 const WorldAudioCue* BasePlayerCarSound::GetHornSample()
 {
     const auto& definition = playerCarDefinition(movement_, bindings_);
-    if(definition.bodyCategory==2)return nullptr; // Real InGame Horn01..03 chooser.
+    if(definition.bodyCategory==2 && !definition.pcVehicle)return nullptr; // Real InGame Horn01..03 chooser.
     const auto& prefix = definition.playerEngineSamplePrefix;
     const auto end = std::find(prefix.begin(), prefix.end(), '\0');
     if (end == prefix.end()) throw PlayerCarAudioFailure{WORLD_AUDIO_INVALID_BINDING};
@@ -1021,6 +1030,9 @@ WorldAudioResult carSoundUpdateAll(const WorldSimulation* simulation)
         if (car->driverInfo->driverClass == 1) continue;
         auto* movement = movementFor(car);
         if (!movement || !movement->frame->environment.sound) return WORLD_AUDIO_INVALID_BINDING;
+        const auto* driver=car->Driver();
+        if(driver && driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverUsesSource(driver->owner.traffic) &&
+            !driver->owner.traffic->source.active)continue;
         maybeInsertCarSound(movement->frame->environment.sound);
     }
     for (Car* car = world->carList.next; car != &world->carList; car = car->next) {

@@ -12,6 +12,7 @@
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/RaceCoordinator.hpp"
+#include "indep/inc/Replay.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/Fred.hpp"
 #include "bware/inc/bWare.hpp"
@@ -20,6 +21,58 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <iterator>
+
+namespace {
+struct PCNavigationProfile {uint8_t id,skill;};
+// Original AI/AIRacers.ini, Racer records in registry order. Source SHA256:
+// 65e33e1f8a62d5c39aa6f095bb95d5bb5292e282e06aa3ab3c66c6d0ef516658.
+// PC choose_racer_grid_entry(0,9) selects these entity IDs, not PAL profiles.
+constexpr PCNavigationProfile pcNavigationProfiles[]{
+    {2,9},{3,9},{4,9},{5,9},{14,9},{15,9},{16,9},{17,9},
+    {18,4},{19,4},{20,5},{21,5},{22,6},{23,6},{24,7},{25,7},
+    {26,1},{27,1},{28,2},{29,2},{30,3},{31,3},{32,4},{33,4}};
+constexpr PCNavigationProfile pcPerpetratorNavigationProfiles[]{
+    {9,9},{10,9},{11,9},{12,9},{37,9},{38,9},{39,9},{40,9}};
+}
+int32_t raceDriverPCNavigationSkill(int32_t profileId)
+{
+    for(const auto& profile:pcNavigationProfiles)if(profile.id==profileId)return profile.skill;
+    for(const auto& profile:pcPerpetratorNavigationProfiles)if(profile.id==profileId)return profile.skill;
+    return 0;
+}
+void raceParametersAssignPCNavigationProfiles(RaceParameters* race)
+{
+    hp2::Require(race && race->drivers && race->driverCount>=0 && race->driverCount<=RACE_DRIVER_LIMIT,
+        "PC navigation roster has no retained driver owner");
+    // PC event0 keeps Racer profiles even with COPS enabled. Its human-cop
+    // event4/10 selects Perp profiles. The native specialPursuit owner is the
+    // explicit host equivalent; other PAL event enums are not PC event IDs.
+    const auto* profiles=race->specialPursuit?pcPerpetratorNavigationProfiles:pcNavigationProfiles;
+    const size_t profileCount=race->specialPursuit?std::size(pcPerpetratorNavigationProfiles):std::size(pcNavigationProfiles);
+    bool used[256]{};size_t racers=0;
+    for(int i=0;i<race->driverCount;++i) {
+        const auto& driver=race->drivers[i];if(driver.driverClass!=2)continue;++racers;
+        if(!driver.nativePCNavigationProfile) {
+            hp2::Require(!driver.nativePCNavigationSkill,"PC navigation skill has no source profile");continue;
+        }
+        bool owned=false;for(size_t p=0;p<profileCount;++p)if(profiles[p].id==driver.nativePCNavigationProfile && profiles[p].skill==driver.nativePCNavigationSkill)owned=true;
+        hp2::Require(owned &&
+            !used[driver.nativePCNavigationProfile],"PC navigation retained an invalid or duplicate source profile");
+        used[driver.nativePCNavigationProfile]=true;
+    }
+    // Reject an enlarged host roster before the original duplicate-rejection
+    // loop could exhaust its actual 24 Racer / 8 Perp source identities.
+    hp2::Require(racers<=profileCount,"PC navigation roster exceeds its source profiles");
+    for(int i=0;i<race->driverCount;++i) {
+        auto& driver=race->drivers[i];if(driver.driverClass!=2 || driver.nativePCNavigationProfile)continue;
+        size_t selected;
+        do {selected=vectorDefaultRandomBounded(static_cast<uint32_t>(profileCount));}
+        while(used[profiles[selected].id]);
+        const auto& profile=profiles[selected];used[profile.id]=true;
+        driver.nativePCNavigationProfile=profile.id;driver.nativePCNavigationSkill=profile.skill;
+    }
+}
 
 namespace hp2::frontend {
 
@@ -269,6 +322,7 @@ void FrontendPlayerManager::PickRandomTracksForChallengeKnockout(const FrontendR
     const auto& records=bindings.tracks->Records();
     for (const auto& info:records) {
         if (!info.name[0])continue;
+        if(info.nativeAddonFlags)continue; // Prototype tracks require explicit selection.
         if (IsTrackUnlocked(*bindings.events,info.baseNumber,0))choices.push_back({&info,0});
         if (IsTrackUnlocked(*bindings.events,info.baseNumber,1))choices.push_back({&info,1});
     }
@@ -354,9 +408,13 @@ void HighScoreTable::InitStatsTables()
 {
     auto& tracks=tracks_.MutableRecords();
     std::int32_t next=0;
-    for (auto& track:tracks) {
+    // Keep released course-bank order independent of addon scenario IDs.
+    // A new course in an unused lower ID cannot shift existing stock scores.
+    for(const bool additional:{false,true})for (auto& track:tracks) {
         if (!track.name[0] || !track.courseAvailable || track.number!=track.baseNumber)continue;
-        track.courseIndex=static_cast<std::int16_t>(next<16 ? next : 0);
+        if((track.nativeAddonFlags!=0)!=additional)continue;
+        Require(static_cast<std::size_t>(next)<CourseCapacity,"High-score course capacity exceeds the native scenario catalogue");
+        track.courseIndex=static_cast<std::int16_t>(next);
         ++next;
     }
     for (auto& track:tracks) {
@@ -365,9 +423,70 @@ void HighScoreTable::InitStatsTables()
         Require(base,"High-score track variant has no canonical base track");
         track.courseIndex=base->courseIndex;
     }
-    total_.fill({0,0,0});lap_.fill({0,0,0});
+    total_.assign((MirrorCourseOffset+std::max<std::size_t>(16,static_cast<std::size_t>(next)))*450,{0,0,0});
+    lap_.assign((MirrorCourseOffset+std::max<std::size_t>(16,static_cast<std::size_t>(next)))*50,{0,0,0});
+    lapView_.bestTimes=lap_.data();lapView_.bestTimeCount=lap_.size();
+    retainedAdditionalRecords_.clear();
     for (auto& record:total_)record.ticks=std::numeric_limits<std::int32_t>::max();
     for (auto& record:lap_)record.ticks=std::numeric_limits<std::int32_t>::max();
+}
+
+std::vector<HighScoreTable::AdditionalCourseRecords> HighScoreTable::ExportAdditionalRecords() const
+{
+    auto records=retainedAdditionalRecords_;
+    for(const auto& course:tracks_.Records()) {
+        if(!course.name[0] || !course.courseAvailable || course.number!=course.baseNumber ||
+            (course.courseIndex<16 && !course.nativeAddonFlags))continue;
+      for(std::uint32_t mirror=0;mirror<=(course.nativeAddonFlags?1u:0u);++mirror) {
+        const auto found=std::find_if(records.begin(),records.end(),[&](const auto& row){return row.baseNumber==static_cast<std::uint32_t>(course.number)&&row.mirror==mirror;});
+        const auto index=static_cast<std::size_t>(course.courseIndex)+mirror*MirrorCourseOffset;
+        AdditionalCourseRecords row;row.baseNumber=static_cast<std::uint32_t>(course.number);row.mirror=mirror;
+        Require((index+1)*450<=total_.size() && (index+1)*50<=lap_.size(),"Additional high-score bank is outside its owner");
+        std::copy_n(total_.begin()+index*450,450,row.total.begin());
+        std::copy_n(lap_.begin()+index*50,50,row.lap.begin());
+        if(found==records.end())records.push_back(std::move(row));else *found=std::move(row);
+      }
+    }
+    std::sort(records.begin(),records.end(),[](const auto& a,const auto& b){return std::pair{a.baseNumber,a.mirror}<std::pair{b.baseNumber,b.mirror};});
+    Require(records.size()<=CourseCapacity*2,"Additional high-score record capacity exceeded");return records;
+}
+
+void HighScoreTable::ImportAdditionalRecords(std::vector<AdditionalCourseRecords> records)
+{
+    const RaceProfileBestTime empty{std::numeric_limits<std::int32_t>::max(),0,0};
+    std::fill(total_.begin()+TotalRecordCount,total_.end(),empty);
+    std::fill(lap_.begin()+LapRecordCount,lap_.end(),empty);
+    for(const auto& course:tracks_.Records())if(course.name[0] && course.courseAvailable &&
+        course.number==course.baseNumber && course.nativeAddonFlags && course.courseIndex>=0) {
+        const auto index=static_cast<std::size_t>(course.courseIndex);
+        std::fill_n(total_.begin()+index*450,450,empty);std::fill_n(lap_.begin()+index*50,50,empty);
+    }
+    for(const auto& row:records) {
+        const auto* course=tracks_.Find(static_cast<std::int32_t>(row.baseNumber));
+        if(!course || !course->name[0] || !course->courseAvailable || course->number!=course->baseNumber ||
+            (course->courseIndex<16 && !course->nativeAddonFlags) || (row.mirror && !course->nativeAddonFlags))continue;
+        const auto index=static_cast<std::size_t>(course->courseIndex)+row.mirror*MirrorCourseOffset;
+        Require((index+1)*450<=total_.size() && (index+1)*50<=lap_.size(),"Loaded additional high-score bank is outside its owner");
+        std::copy(row.total.begin(),row.total.end(),total_.begin()+index*450);
+        std::copy(row.lap.begin(),row.lap.end(),lap_.begin()+index*50);
+    }
+    retainedAdditionalRecords_=std::move(records);
+}
+
+void HighScoreTable::ImportLegacyAdditionalRecords()
+{
+    // Before the keyed v4 extension, the only shipped optional course was
+    // Fall Winds71 in legacy bank15. Do not apply it to a different addon
+    // merely because that addon now occupies the sixteenth live bank.
+    AdditionalCourseRecords legacy;legacy.baseNumber=71;
+    std::copy_n(total_.begin()+15u*450u,450,legacy.total.begin());
+    std::copy_n(lap_.begin()+15u*50u,50,legacy.lap.begin());
+    const auto hasTime=[](const auto& rows){return std::any_of(rows.begin(),rows.end(),[](const auto& row) {
+        return row.ticks!=std::numeric_limits<std::int32_t>::max();
+    });};
+    std::vector<AdditionalCourseRecords> records;
+    if(hasTime(legacy.total) || hasTime(legacy.lap))records.push_back(std::move(legacy));
+    ImportAdditionalRecords(std::move(records));
 }
 
 std::int32_t HighScoreTable::GetUniqueLapIndex(std::int32_t laps) const
@@ -383,7 +502,10 @@ std::int32_t HighScoreTable::GetTotalTimesIndex(std::int32_t scenario,std::int32
 {
     const auto course=raceProfileCourseIndex(&lapView_,scenario);
     const auto lap=GetUniqueLapIndex(laps);
-    return course*450+lap*5+(reverse!=0 ? 45 : 0)+vehicleClass*90;
+    const auto* definition=trackScenarioFind(lapView_.catalog,scenario);
+    const bool imported=definition && definition->nativeAddonFlags;
+    const auto mirror=imported && (reverse&2) ? static_cast<std::int32_t>(MirrorCourseOffset):0;
+    return (course+mirror)*450+lap*5+(imported?(reverse&1):(reverse!=0))*45+vehicleClass*90;
 }
 
 RaceProfileBestTime* FrontendPlayerManager::GetBestTotalTimesTable(std::int32_t scenario,
@@ -406,9 +528,10 @@ void FrontendPlayerManager::SetRecordTimesToBeat(std::int32_t seat,
     const auto* selected=players[static_cast<std::size_t>(seat)]->GetSelectedRideInfo(gameType);
     const auto vehicleClass=bindings.cars->Car(static_cast<std::size_t>(selected->appearance.modelCode)).routeVehicleClass;
     auto& output=bindings.runtimeSettings->players[static_cast<std::size_t>(seat)];
+    const auto recordDirection=(race.reverse&1)|((race.nativeImportedMirror&1)<<1);
     if (race.totalLaps)output.bestTotalTimeTicks=GetBestTotalTimesTable(
-        race.selectedScenario,vehicleClass,race.reverse,race.totalLaps)->ticks;
-    const auto* lap=raceProfileFindBestTime(&highScores->LapView(),race.selectedScenario,vehicleClass,race.reverse);
+        race.selectedScenario,vehicleClass,recordDirection,race.totalLaps)->ticks;
+    const auto* lap=raceProfileFindBestTime(&highScores->LapView(),race.selectedScenario,vehicleClass,recordDirection);
     Require(lap,"Lap-time index is outside the actual profile bank");
     output.bestLapTimeTicks=lap->ticks;
 }
@@ -605,6 +728,28 @@ void FrontendPlayerManager::SetupCarsForRace(const FrontendRaceSetupBindings& bi
             std::memcpy(&ride.skinNumber,&skin,1);
             if (ride.skinNumber<0)ride.skinNumber=static_cast<std::int8_t>(PickRandomSkinOfUniqueColour(race,cars,language,ride.modelCode));
             behavior=static_cast<std::int32_t>((bits>>16)&255u);
+            // PC added-content admission preserves the authored roster when
+            // its ordinary weighted draw selects a stock car. Only loaded
+            // additions of this opponent's actual performance class may
+            // replace it; replay/demo and explicit overrides keep source RNG.
+            if(freshRoster && bindings.applicationOptions->forcedOpponentModel==-1) {
+                const auto vehicleClass=cars.Car(static_cast<std::size_t>(ride.modelCode)).routeVehicleClass;
+                bool hasAdditionalRacer=false;
+                for(std::size_t model=CarInfoResource::CarCount;model<cars.Count();++model) {
+                    const auto& added=cars.Car(model);
+                    if(added.originalModelCode>=0 && added.bodyCategory==0 && cars.IsAvailable(model) &&
+                       added.routeVehicleClass==vehicleClass && (!added.pursuitConfiguration || includeNfs) &&
+                       cars.AvailableSkinCount(model)>0) {hasAdditionalRacer=true;break;}
+                }
+                // In particular, an unextended or ineligible catalogue must
+                // not consume an extra random draw in the original path.
+                if(hasAdditionalRacer) {
+                    CarAppearanceSelection candidate{};candidate.modelCode=-1;
+                    if(cars.WeightedPickRide(candidate,0,vehicleClass,race,language,includeNfs) &&
+                       cars.Car(static_cast<std::size_t>(candidate.modelCode)).originalModelCode>=0 &&
+                       !AreThereTooManyUniqueCarGeometries(race,candidate,cars))ride=candidate;
+                }
+            }
         } else {
             const auto draw=vectorDefaultRandomFloat(1.0f);
             Require(race.opponentDifficulty>=0 && race.opponentDifficulty<3,"Opponent difficulty is outside the authored three CDFs");
@@ -644,7 +789,14 @@ void FrontendPlayerManager::SetupCarsForRace(const FrontendRaceSetupBindings& bi
         if (!eliminate(number))++activeOpponents;
     }
     race.opponentCount=activeOpponents;
-    const auto trafficCount=std::fabs(race.trafficDensity)<=0.001f ? 0 : 6;
+    // PC race_grid_configuration keeps four traffic entities when its
+    // source traffic rule is enabled. Imported tracks use that original
+    // population independently of the PS2 traffic-density menu; an old
+    // recording retains its captured roster, rather than being regenerated.
+    const auto* trafficTrack=bindings.tracks->Find(race.selectedScenario);
+    const bool pcTrafficRoster=freshRoster && REPLAY_NATIVE_STATE_VERSION>=34 &&
+        trafficTrack && trafficTrack->nativeAddonFlags!=0;
+    const auto trafficCount=pcTrafficRoster?4:std::fabs(race.trafficDensity)<=0.001f?0:6;
     const bool restoreCutTraffic=applicationNativeGameplay.restoreCutTraffic && freshRoster;
     for (std::int32_t index=0;index<trafficCount;++index) {
         CarAppearanceSelection ride{};ride.modelCode=-1;
@@ -670,13 +822,29 @@ void FrontendPlayerManager::SetupCarsForRace(const FrontendRaceSetupBindings& bi
                 selected=static_cast<std::int32_t>(model);selectedClass=car.routeVehicleClass;
             }
         }
-        const auto policeSkin=applicationNativeGameplay.restoredCarContent ?
+        std::vector<std::int32_t> additionalPolice;
+        for(std::size_t model=CarInfoResource::CarCount;model<cars.Count();++model) {
+            const auto& car=cars.Car(model);
+            if(car.bodyCategory==1 && cars.IsAvailable(model) &&
+                std::abs(roadClass-car.routeVehicleClass)<=std::abs(roadClass-selectedClass))
+                additionalPolice.push_back(static_cast<std::int32_t>(model));
+        }
+        if(!additionalPolice.empty()) {
+            const auto choice=vectorDefaultRandomBounded(static_cast<std::uint32_t>(additionalPolice.size()+1));
+            if(choice)selected=additionalPolice[choice-1];
+        }
+        const auto policeSkin=(applicationNativeGameplay.restoredCarContent || selected>=static_cast<std::int32_t>(CarInfoResource::CarCount)) ?
             cars.RandomSkin(static_cast<std::size_t>(selected),language.currentLanguage!=0):1;
         CarAppearanceSelection ride{};InitializeRideInfo(ride,selected,policeSkin,0,0);
         RaceDriverInfo driver{};
         InitializeDriverInfo(driver,index+10,4,ride,character,-1,0,characters);AddDriverInfo(race,driver,cars);
     }
     CalculateStartingPositions(bindings);
+    // Run after the complete PAL ride/personality/name/grid selection. The
+    // extra PC profile draws cannot alter those independently retained data.
+    const auto* navigationTrack=bindings.tracks->Find(race.selectedScenario);
+    if(REPLAY_NATIVE_STATE_VERSION>=59u && freshRoster && navigationTrack && navigationTrack->nativeAddonFlags)
+        raceParametersAssignPCNavigationProfiles(&race);
 }
 
 void FrontendPlayerManager::StartRace(const FrontendRaceSetupBindings& bindings)
@@ -757,6 +925,46 @@ void FrontendPlayerManager::StartRace(const FrontendRaceSetupBindings& bindings)
         Require(track,"StartRace has no actual selected track record");
         if (track->routeKind)race.pointToPoint=1;
     }
+    const auto* selectedTrack=bindings.tracks->Find(race.selectedScenario);
+    Require(selectedTrack,"Race setup has no selected track catalogue owner");
+    if(selectedTrack->nativeAddonFlags) {
+        // Imported resources each own an encoded forward/reverse layout.
+        // Direct FRED starts can bypass SelectTrack's setup. Derive these
+        // native fields from that owner before recorded restore below.
+        race.reverse=(selectedTrack->nativeAddonFlags&32u)!=0;
+        race.pointToPoint=selectedTrack->routeKind!=0;
+    }
+    // The live selection is also used by challenge/programmatic starts
+    // which do not enter SelectTrackScreen::StartRace. Do not inherit a
+    // previous course's mirror choice or assign a mirror bit to EventTrack.
+    // A recorded replay restores its independent choice later in this method.
+    race.nativeImportedMirror=0;
+    race.nativeImportedTrafficFrame=3;
+    race.nativeImportedGroundDensity=1;
+    race.nativeImportedPreparedPaths=1;
+    if(selectedTrack->nativeAddonFlags && !IsEventGame() &&
+        trackSelection.baseTrackNumber==selectedTrack->baseNumber) {
+        Require(trackSelection.direction>=0 && trackSelection.direction<4,
+            "Imported track direction exceeds its original four-mode domain");
+        race.nativeImportedMirror=(trackSelection.direction>>1)&1;
+    }
+    Require(race.nativeImportedMirror==0 || race.nativeImportedMirror==1,
+        "Imported track mirror choice is outside the original four-mode domain");
+    if(const auto capabilities=selectedTrack->nativeAddonFlags) {
+        Require(!(capabilities&32u) || race.reverse!=0,
+            "An authored reverse track cannot be used as a forward layout");
+        Require(!(capabilities&2u) || race.reverse==0,
+            "This imported track has no reverse route provider");
+        Require(!race.policeDriverCount || (capabilities&4u),
+            "This imported track has no ground pursuit provider");
+        // These are declared track-provider capabilities, not replacements
+        // for the native pursuit/road-block/helicopter implementations.
+        // Challenge setup asks for all three when cops are enabled; retain
+        // only features supplied by this particular imported course.
+        if(!(capabilities&8u)) {race.roadBlocksEnabled=0;race.initialRoadBlockRequests=0;}
+        if(!(capabilities&16u)) {race.chopperEnabled=0;race.initialChopperRequests=0;}
+    }
+    race.nativeTrackWeightPlusOne=selectedTrack->nativeAddonFlags ? selectedTrack->nativeVehicleWeightColumn+1 : 0;
     SetupCarsForRace(bindings);
     runtime.display=displaySettings;
     runtime.players[0]=players[0]->settings;
@@ -833,6 +1041,7 @@ std::int32_t PickCopCharacterNumber(const RaceParameters& parameters,
 void FrontendPlayerInfo::RefreshAdditionalCars(bool policeOnly,bool eventWhitelist)
 {
     Require(cars,"Additional car selection has no catalogue");
+    availability.resize(cars->Count());
     // Migrate only the rejected 17..25 paint-bank IDs from earlier test builds.
     // Normal release choices, availability status and earned progress stay put.
     for(std::size_t model=0;model<CarInfoResource::CarCount;++model) {
@@ -848,6 +1057,7 @@ void FrontendPlayerInfo::RefreshAdditionalCars(bool policeOnly,bool eventWhiteli
         if(model>=cars->Count() || !cars->IsAvailable(model))continue;
         const auto& car=cars->Car(model);
         if(policeOnly && car.bodyCategory!=1)continue;
+        if(car.bodyCategory==2 && !applicationNativeGameplay.trafficVehicles)continue;
         if(eventWhitelist && availability[static_cast<std::size_t>(car.originalModelCode)].status==3)continue;
         SetCarAvailability(0,static_cast<std::int32_t>(model),-1,false);
     }
@@ -1022,7 +1232,10 @@ int32_t raceProfileCourseIndex(const RaceProfileTimes* profile, int32_t scenario
 int32_t raceProfileTimeIndex(const RaceProfileTimes* profile, int32_t scenario,
                              int32_t vehicleClass, int32_t reverse)
 {
-    return raceProfileCourseIndex(profile, scenario) * 50 + vehicleClass * 10 + (reverse != 0) * 5;
+    const auto* definition=trackScenarioFind(profile->catalog,scenario);
+    const bool imported=definition && definition->nativeAddonFlags;
+    const auto mirror=imported && (reverse&2) ? static_cast<int32_t>(hp2::frontend::HighScoreTable::MirrorCourseOffset):0;
+    return (raceProfileCourseIndex(profile, scenario)+mirror)*50+vehicleClass*10+(imported?(reverse&1):(reverse!=0))*5;
 }
 
 RaceProfileBestTime* raceProfileFindBestTime(const RaceProfileTimes* profile, int32_t scenario,
@@ -1073,9 +1286,10 @@ std::int32_t HighScoreTable::MaybeRecordHighScore(FrontendPlayerManager& fronten
         entry.car->Movement()->bindings.info,"High-score writer has no actual Player/CarInfo");
     player->recordLapTime=nullptr;player->recordTotalTime=nullptr;
     const auto vehicleClass=entry.car->Movement()->bindings.info->routeVehicleClass;
+    const auto recordDirection=(parameters.reverse&1)|((parameters.nativeImportedMirror&1)<<1);
     const auto totalIndex=GetTotalTimesIndex(parameters.selectedScenario,vehicleClass,
-        parameters.reverse,parameters.totalLaps);
-    const auto lapIndex=raceProfileTimeIndex(&lapView_,parameters.selectedScenario,vehicleClass,parameters.reverse);
+        recordDirection,parameters.totalLaps);
+    const auto lapIndex=raceProfileTimeIndex(&lapView_,parameters.selectedScenario,vehicleClass,recordDirection);
     Require(totalIndex>=0 && static_cast<std::size_t>(totalIndex)+5<=total_.size() &&
         lapIndex>=0 && static_cast<std::size_t>(lapIndex)+5<=lap_.size(),
         "High-score insertion exceeds the actual five-row profile tables");
@@ -1308,7 +1522,9 @@ static uint32_t checksumProfileWords(const uint8_t* data,size_t checksumOffset)
     return sum;
 }
 
-static constexpr std::size_t ExtendedProfileSize=std::tuple_size_v<hp2::frontend::FrontendPlayerManager::NativeProfileImage>;
+static constexpr std::size_t LegacyExtendedProfileSize=hp2::frontend::FrontendPlayerManager::LegacyExtendedProfileSize;
+static constexpr std::size_t LegacyCourseProfileSize=hp2::frontend::FrontendPlayerManager::LegacyCourseProfileSize;
+static constexpr std::size_t ExtendedProfileSize=hp2::frontend::FrontendPlayerManager::NativeProfileCapacity;
 static_assert(ExtendedProfileSize%4==0);
 
 uint32_t saveGameCalculateChecksum(const uint8_t* data)
@@ -1318,13 +1534,13 @@ uint32_t saveGameCalculateChecksum(const uint8_t* data)
 
 int saveGameIsValid(const uint8_t* data, size_t size)
 {
-    return data != NULL && (size == GAME_SAVE_SIZE || size == ExtendedProfileSize) &&
+    return data != NULL && (size == GAME_SAVE_SIZE || size == LegacyExtendedProfileSize || size == LegacyCourseProfileSize || size == ExtendedProfileSize) &&
            loadWord(data + size - 4) == checksumProfileWords(data,size-4);
 }
 
 int saveGameFinalize(uint8_t* data, size_t size)
 {
-    if (data == NULL || (size != GAME_SAVE_SIZE && size != ExtendedProfileSize)) return 0;
+    if (data == NULL || (size != GAME_SAVE_SIZE && size != LegacyExtendedProfileSize && size != LegacyCourseProfileSize && size != ExtendedProfileSize)) return 0;
     storeWord(data + size - 4,checksumProfileWords(data,size-4));
     return 1;
 }
@@ -1353,9 +1569,9 @@ struct ProfileJsonValue {
 };
 class ProfileJsonParser final {
 public:
-    static constexpr std::size_t MaximumBytes=4u*1024u*1024u;
+    static constexpr std::size_t MaximumBytes=16u*1024u*1024u;
     ProfileJsonParser(const void* data,std::size_t bytes):text_(static_cast<const char*>(data)),bytes_(bytes) {
-        ProfileCheck(data && bytes && bytes<=MaximumBytes,"Profile JSON must contain 1..4194304 UTF-8 bytes");
+        ProfileCheck(data && bytes && bytes<=MaximumBytes,"Profile JSON must contain 1..16777216 UTF-8 bytes");
         if(bytes>=3 && static_cast<unsigned char>(text_[0])==0xef &&
            static_cast<unsigned char>(text_[1])==0xbb && static_cast<unsigned char>(text_[2])==0xbf)at_=3;
     }
@@ -1438,7 +1654,7 @@ private:
         return result;
     }
     ProfileJsonValue Value(unsigned depth) {
-        ProfileCheck(depth<=20 && ++nodes_<=100000,"Profile JSON exceeds its nesting or value limit");Space();
+        ProfileCheck(depth<=20 && ++nodes_<=400000,"Profile JSON exceeds its nesting or value limit");Space();
         ProfileCheck(at_<bytes_,"Profile JSON ends before a required value");ProfileJsonValue value;
         const char c=text_[at_];
         if(c=='{' || c=='[') {
@@ -1515,7 +1731,7 @@ public:
     std::uint32_t Header(std::uint32_t outputVersion=2) {
         BeginObject(nullptr);const auto format=String("format","NFSHP2 profile");
         const auto version=Scalar("version",outputVersion);const auto encoding=String("name_encoding","ISO-8859-1");
-        ProfileCheck(format=="NFSHP2 profile" && (version==1 || version==2 || version==3) && encoding=="ISO-8859-1",
+        ProfileCheck(format=="NFSHP2 profile" && version>=1 && version<=5 && encoding=="ISO-8859-1",
             "Unsupported native text profile format, version or name encoding");
         return version;
     }
@@ -1599,8 +1815,11 @@ struct FrontendProfileStream {
     bool checkEventBindings{true};
     bool extendedNames{};
     bool extendedMusic{false};
+    bool extendedCourses{};
+    bool mirroredCourses{};
     std::string* primaryName{};
     std::array<std::array<std::unique_ptr<EventStateSnapshot>,256>,2> preparedEvents{};
+    std::vector<HighScoreTable::AdditionalCourseRecords> preparedCourseRecords;
     bool Reading() const noexcept {return mode!=Mode::Save && mode!=Mode::ExportText;}
     bool Applying() const noexcept {return mode==Mode::Commit;}
     bool WritingBinary() const noexcept {return mode==Mode::Save || mode==Mode::ImportText;}
@@ -1687,7 +1906,9 @@ struct FrontendProfileStream {
             Object(nullptr);
             // Released GLOBALB contains status4 for several car variants.
             const auto status=Scalar("status",entry.status);ProfileCheck(status>=0 && status<=4,"Saved car availability status is invalid");
-            Scalars("skins",entry.skinNumbers);const auto count=Scalar("skin_count",entry.skinCount);
+            std::array<std::uint8_t,10> originalSkins{};std::copy_n(entry.skinNumbers.begin(),10,originalSkins.begin());
+            Scalars("skins",originalSkins);if(Applying())std::copy(originalSkins.begin(),originalSkins.end(),entry.skinNumbers.begin());
+            const auto count=Scalar("skin_count",entry.skinCount);
             ProfileCheck(count>=0 && count<=10,"Saved car skin count exceeds the original bank");
             Scalar("dashboard_textures",entry.allowDashboardTextures);End();
         }
@@ -1749,13 +1970,40 @@ struct FrontendProfileStream {
     }
     void Records(HighScoreTable& table) {
         Object("records");
-        auto visit=[&](const char* name,auto& entries) {
-            Array(name,entries.size());for(auto& record:entries) {
+        auto visit=[&](const char* name,auto& entries,std::size_t count) {
+            ProfileCheck(entries.size()>=count,"Profile record owner is shorter than its legacy bank");
+            Array(name,count);for(std::size_t i=0;i<count;++i) {auto& record=entries[i];
                 Object(nullptr);Scalar("ticks",record.ticks);const auto player=Scalar("player_name",record.playerNameIndex);Scalar("model",record.modelCode);
                 ProfileCheck(player>=-1 && player<128,"Saved high score refers outside the retained player-name bank");End();
             }End();
         };
-        visit("total",table.TotalRecords());visit("lap",table.LapRecords());End();
+        visit("total",table.TotalRecords(),HighScoreTable::TotalRecordCount);
+        visit("lap",table.LapRecords(),HighScoreTable::LapRecordCount);End();
+    }
+    void AdditionalRecords(HighScoreTable& table) {
+        Object("additional_course_records");
+        std::vector<HighScoreTable::AdditionalCourseRecords> outgoing;
+        if(!Reading())outgoing=table.ExportAdditionalRecords();
+        std::uint32_t count=static_cast<std::uint32_t>(outgoing.size());count=Scalar("course_count",count);
+        ProfileCheck(count<=HighScoreTable::CourseCapacity*(mirroredCourses?2u:1u),"Saved additional course bank exceeds the native scenario catalogue");
+        auto& records=Applying()?validated->preparedCourseRecords:Reading()?preparedCourseRecords:outgoing;
+        if(!Applying())records.resize(count);
+        ProfileCheck(records.size()==count,"Validated additional course bank changed before commit");
+        Array("courses",count);std::array<std::array<bool,128>,2> seen{};
+        for(auto& course:records) {
+            Object(nullptr);const auto number=Scalar("base_number",course.baseNumber);
+            const auto mirror=mirroredCourses?Scalar("mirror",course.mirror):0u;
+            ProfileCheck(number>0 && number<seen[0].size() && mirror<=1 && !seen[mirror][number],"Saved additional courses repeat or exceed native IDs/directions");seen[mirror][number]=true;
+            const auto visit=[&](const char* name,auto& values) {
+                Array(name,values.size());for(auto& record:values) {
+                    Object(nullptr);Scalar("ticks",record.ticks);const auto player=Scalar("player_name",record.playerNameIndex);Scalar("model",record.modelCode);
+                    ProfileCheck(player>=-1 && player<128,"Saved additional score refers outside the retained player-name bank");End();
+                }End();
+            };
+            visit("total",course.total);visit("lap",course.lap);End();
+        }
+        End();End();
+        if(Applying())table.ImportAdditionalRecords(std::move(records));
     }
     void Run(FrontendPlayerManager& f) {
         ProfileCheck(f.players[0] && f.players[1] && f.highScores,"Profile I/O requires the actual two players and high-score owner");
@@ -1825,21 +2073,25 @@ struct FrontendProfileStream {
         fullscreen=Scalar("fullscreen",fullscreen);vsync=Scalar("vsync",vsync);
         ProfileCheck(fullscreen<=1 && vsync<=1,"Saved presentation flags are invalid");
         if(Applying()){f.nativeDisplay.fullscreen=fullscreen!=0;f.nativeDisplay.vsync=vsync!=0;}End();
-        constexpr std::uint32_t RaceSetupTag=0x33505552u,JoystickTag=0x33594f4au,MusicNavigationTag=0x3453554Du;
+        constexpr std::uint32_t RaceSetupTag=0x33505552u,JoystickTag=0x33594f4au,MusicNavigationTag=0x3453554Du,CourseRecordsTag=0x34524353u;
         if(!Reading() || mode==Mode::ImportText) {
             auto tag=RaceSetupTag;Scalar(nullptr,tag,true);RaceSetup(f);
             tag=JoystickTag;Scalar(nullptr,tag,true);Joysticks(f);
             tag=MusicNavigationTag;Scalar(nullptr,tag,true);MusicNavigation(f);
+            if(extendedCourses){tag=CourseRecordsTag;Scalar(nullptr,tag,true);AdditionalRecords(*f.highScores);}
         } else {
-            bool raceSeen=false,joystickSeen=false,musicSeen=false;
+            bool raceSeen=false,joystickSeen=false,musicSeen=false,coursesSeen=false;
             while(position<limit) {
                 std::uint32_t tag=0;tag=Scalar(nullptr,tag,true);
                 if(tag==RaceSetupTag) {ProfileCheck(!raceSeen,"Duplicate native RaceSetup profile extension");raceSeen=true;RaceSetup(f);}
                 else if(tag==JoystickTag) {ProfileCheck(!joystickSeen,"Duplicate native joystick profile extension");joystickSeen=true;Joysticks(f);}
                 else if(tag==MusicNavigationTag) {ProfileCheck(!musicSeen,"Duplicate native music navigation profile extension");musicSeen=true;MusicNavigation(f);}
+                else if(tag==CourseRecordsTag) {ProfileCheck(extendedCourses && !coursesSeen,"Unsupported or duplicate native course-record extension");coursesSeen=true;AdditionalRecords(*f.highScores);}
                 else ProfileCheck(false,"Unknown native profile extension");
             }
+            ProfileCheck(!extendedCourses || coursesSeen,"Saved native profile omits its additional course records");
             if(Applying()) {
+                if(!coursesSeen)f.highScores->ImportLegacyAdditionalRecords();
                 if(!raceSeen){f.challengeSetup={};f.challengeModeSetup={};}
                 if(!joystickSeen)f.joystickConfigurations.fill(0);
                 if(!musicSeen){f.musicSettings.menuState={{0,5,0}};f.musicSettings.menuMode=0;}
@@ -1898,39 +2150,40 @@ std::size_t ValidateProfileEnvelope(const void* data,std::size_t bytes)
     ProfileCheck(saveGameIsValid(image,bytes)!=0,"Native profile size/checksum does not match its stored image");
     const auto version=loadWord(image+12);
     ProfileCheck(loadWord(image)==bytes && !std::memcmp(image+4,"NFRED57",8) &&
-        ((version==1 && bytes==GAME_SAVE_SIZE) || ((version==2 || version==3) && bytes==ExtendedProfileSize)),
+        ((version==1 && bytes==GAME_SAVE_SIZE) || ((version==2 || version==3) && bytes==LegacyExtendedProfileSize) ||
+         (version==4 && bytes==LegacyCourseProfileSize) || (version==5 && bytes==ExtendedProfileSize)),
         "Unsupported native profile version; raw PS2 memory images are not this native format");
     const auto checksumOffset=bytes-4;
     const auto end=loadWord(image+16);ProfileCheck(end>=20 && end<=checksumOffset,"Saved payload length is invalid");
     for(std::size_t i=end;i<checksumOffset;++i)ProfileCheck(image[i]==0,"Native profile reserved bytes are not zero");
     return end;
 }
-void ProfileEnvelope(FrontendPlayerManager::NativeProfileImage& image,std::size_t end,bool extendedNames,bool extendedMusic)
+void ProfileEnvelope(FrontendPlayerManager::NativeProfileImage& image,std::size_t end,bool extendedNames,bool extendedMusic,bool extendedCourses=false,bool mirroredCourses=false)
 {
-    const auto size=extendedNames?image.size():GAME_SAVE_SIZE;
+    const auto size=mirroredCourses?ExtendedProfileSize:extendedCourses?LegacyCourseProfileSize:extendedNames?LegacyExtendedProfileSize:GAME_SAVE_SIZE;
     storeWord(image.data(),static_cast<std::uint32_t>(size));
-    std::memcpy(image.data()+4,"NFRED57",8);storeWord(image.data()+12,extendedMusic?3u:extendedNames?2u:1u);
+    std::memcpy(image.data()+4,"NFRED57",8);storeWord(image.data()+12,mirroredCourses?5u:extendedCourses?4u:extendedMusic?3u:extendedNames?2u:1u);
     storeWord(image.data()+16,static_cast<std::uint32_t>(end));
     ProfileCheck(saveGameFinalize(image.data(),size)!=0,"Native profile checksum finalization failed");
 }
 FrontendPlayerManager::NativeProfileImage ParseTextProfile(const void* data,std::size_t bytes,FrontendPlayerManager& owner,bool checkEventBindings=true)
 {
-    FrontendProfileJson json(data,bytes);const auto version=json.Header();FrontendPlayerManager::NativeProfileImage image{};
+    FrontendProfileJson json(data,bytes);const auto version=json.Header();FrontendPlayerManager::NativeProfileImage image(ExtendedProfileSize);
     FrontendProfileStream stream{FrontendProfileStream::Mode::ImportText,image.data(),nullptr};stream.json=&json;stream.checkEventBindings=checkEventBindings;
-    stream.extendedNames=version>=2;stream.extendedMusic=version>=3;
-    if(stream.extendedNames)stream.limit=ExtendedProfileSize-4;
+    stream.extendedNames=version>=2;stream.extendedMusic=version>=3;stream.extendedCourses=version>=4;stream.mirroredCourses=version>=5;
+    if(stream.extendedNames)stream.limit=(stream.mirroredCourses?ExtendedProfileSize:stream.extendedCourses?LegacyCourseProfileSize:LegacyExtendedProfileSize)-4;
     stream.Run(owner);json.End();
-    ProfileEnvelope(image,stream.position,stream.extendedNames,stream.extendedMusic);return image;
+    ProfileEnvelope(image,stream.position,stream.extendedNames,stream.extendedMusic,stream.extendedCourses,stream.mirroredCourses);return image;
 }
 }
 
 FrontendPlayerManager::NativeProfileImage FrontendPlayerManager::SerializeNativeProfile() const
 {
-    NativeProfileImage image{};
+    NativeProfileImage image(ExtendedProfileSize);
     FrontendProfileStream stream{FrontendProfileStream::Mode::Save,image.data(),nullptr};
-    stream.extendedNames=true;stream.limit=ExtendedProfileSize-4;
+    stream.extendedNames=true;stream.extendedMusic=true;stream.extendedCourses=true;stream.mirroredCourses=true;stream.limit=ExtendedProfileSize-4;
     stream.Run(const_cast<FrontendPlayerManager&>(*this));
-    ProfileEnvelope(image,stream.position,true,true);return image;
+    ProfileEnvelope(image,stream.position,true,true,true,true);return image;
 }
 
 bool FrontendPlayerManager::DeserializeNativeProfile(const void* data,std::size_t bytes,std::string& error)
@@ -1939,21 +2192,23 @@ bool FrontendPlayerManager::DeserializeNativeProfile(const void* data,std::size_
     try {
         const auto end=ValidateProfileEnvelope(data,bytes);const auto* image=static_cast<const std::uint8_t*>(data);
         FrontendProfileStream validate{FrontendProfileStream::Mode::Validate,nullptr,image,20,end};
-        validate.extendedNames=loadWord(image+12)>=2;validate.extendedMusic=loadWord(image+12)>=3;validate.Run(*this);
+        validate.extendedNames=loadWord(image+12)>=2;validate.extendedMusic=loadWord(image+12)>=3;
+        validate.extendedCourses=loadWord(image+12)>=4;validate.mirroredCourses=loadWord(image+12)>=5;validate.Run(*this);
         ProfileCheck(validate.position==end,"Saved native profile has trailing fields from a different schema");
         // Every absent typed event cell is allocated during validation. The
         // final traversal only assigns scalars and moves prepared owners;
         // failures cannot leave half a loaded profile or invalidate borrowers.
         FrontendProfileStream commit{FrontendProfileStream::Mode::Commit,nullptr,image,20,end};
-        commit.validated=&validate;commit.extendedNames=validate.extendedNames;commit.extendedMusic=validate.extendedMusic;commit.Run(*this);
+        commit.validated=&validate;commit.extendedNames=validate.extendedNames;commit.extendedMusic=validate.extendedMusic;
+        commit.extendedCourses=validate.extendedCourses;commit.mirroredCourses=validate.mirroredCourses;commit.Run(*this);
         return true;
     } catch(const std::exception& e) {error=e.what();return false;}
 }
 
 std::string FrontendPlayerManager::SerializeNativeProfileText() const
 {
-    FrontendProfileJson json(false);json.Header();FrontendProfileStream stream{FrontendProfileStream::Mode::ExportText};stream.json=&json;
-    stream.extendedNames=true;stream.limit=ExtendedProfileSize-4;
+    FrontendProfileJson json(false);json.Header(5);FrontendProfileStream stream{FrontendProfileStream::Mode::ExportText};stream.json=&json;
+    stream.extendedNames=true;stream.extendedMusic=true;stream.extendedCourses=true;stream.mirroredCourses=true;stream.limit=ExtendedProfileSize-4;
     stream.Run(const_cast<FrontendPlayerManager&>(*this));json.End();return json.Finish();
 }
 
@@ -1964,7 +2219,8 @@ bool FrontendPlayerManager::ValidateNativeProfileText(const void* data,std::size
         auto& owner=const_cast<FrontendPlayerManager&>(*this);const auto image=ParseTextProfile(data,bytes,owner,false);
         const auto end=ValidateProfileEnvelope(image.data(),loadWord(image.data()));
         FrontendProfileStream validate{FrontendProfileStream::Mode::Validate,nullptr,image.data(),20,end};
-        validate.checkEventBindings=false;validate.primaryName=playerName;validate.extendedNames=loadWord(image.data()+12)>=2;validate.extendedMusic=loadWord(image.data()+12)>=3;validate.Run(owner);
+        validate.checkEventBindings=false;validate.primaryName=playerName;validate.extendedNames=loadWord(image.data()+12)>=2;
+        validate.extendedMusic=loadWord(image.data()+12)>=3;validate.extendedCourses=loadWord(image.data()+12)>=4;validate.mirroredCourses=loadWord(image.data()+12)>=5;validate.Run(owner);
         ProfileCheck(validate.position==end,"Saved text profile has an incomplete logical payload");return true;
     } catch(const std::exception& e){error=e.what();return false;}
 }
@@ -1983,11 +2239,13 @@ bool FrontendPlayerManager::ConvertLegacyProfileToText(const void* data,std::siz
         const auto end=ValidateProfileEnvelope(data,bytes);const auto* image=static_cast<const std::uint8_t*>(data);
         auto& owner=const_cast<FrontendPlayerManager&>(*this);
         FrontendProfileStream validate{FrontendProfileStream::Mode::Validate,nullptr,image,20,end};
-        validate.extendedNames=loadWord(image+12)>=2;validate.extendedMusic=loadWord(image+12)>=3;validate.Run(owner);
+        validate.extendedNames=loadWord(image+12)>=2;validate.extendedMusic=loadWord(image+12)>=3;
+        validate.extendedCourses=loadWord(image+12)>=4;validate.mirroredCourses=loadWord(image+12)>=5;validate.Run(owner);
         ProfileCheck(validate.position==end,"Legacy profile has trailing fields from a different schema");
-        FrontendProfileJson json(false);json.Header(validate.extendedMusic?3u:validate.extendedNames?2u:1u);
+        FrontendProfileJson json(false);json.Header(validate.mirroredCourses?5u:validate.extendedCourses?4u:validate.extendedMusic?3u:validate.extendedNames?2u:1u);
         FrontendProfileStream stream{FrontendProfileStream::Mode::ExportLegacyText,nullptr,image,20,end};
-        stream.json=&json;stream.extendedNames=validate.extendedNames;stream.extendedMusic=validate.extendedMusic;stream.Run(owner);json.End();
+        stream.json=&json;stream.extendedNames=validate.extendedNames;stream.extendedMusic=validate.extendedMusic;
+        stream.extendedCourses=validate.extendedCourses;stream.mirroredCourses=validate.mirroredCourses;stream.Run(owner);json.End();
         text=json.Finish();return true;
     } catch(const std::exception& e){error=e.what();return false;}
 }

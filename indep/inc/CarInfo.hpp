@@ -110,7 +110,15 @@ struct CarDefinition {
     // Optional native content owns different meshes/UVs/keys. Its production
     // physics donor is explicit; the original 64 definitions are never edited.
     std::int32_t originalModelCode{-1};
+    bool pcVehicle{};
+    std::array<float,4> pcDisplaySpecifications{}; // Source 0–60, MPH, KMH, BHP.
+    std::array<float,4> pcShadowBounds{}; // Original shadow.o, native XY.
+    float pcShadowScale{};
     std::string nativeDisplayName;
+    // PC presentation text retains the original localized compact name plus
+    // its platform marker. Each locale's returned text has catalogue lifetime.
+    mutable std::array<std::string,6> pcCompactDisplayNames;
+    mutable std::array<std::string,6> pcFullDisplayNames;
     std::string presentationName; // Gauge artwork belongs to the production car, not the mod namespace.
     std::array<CarWheel,4> nativeVisualWheels{};
     std::string name;
@@ -196,7 +204,7 @@ struct CarSkin {
 };
 
 struct CarSkinChoices {
-    std::array<std::int8_t, 10> numbers{};
+    std::array<std::int8_t, 16> numbers{};
     std::uint8_t count = 0;
 };
 
@@ -206,7 +214,7 @@ struct CarSkinChoices {
 class CarInfoResource final {
 public:
     static constexpr std::size_t CarCount = 64;
-    static constexpr std::size_t NativeCarCapacity = 68;
+    static constexpr std::size_t NativeCarCapacity = 4096;
     static constexpr std::uint32_t CarChunk = 0x34600;
     static constexpr std::uint32_t SkinChunk = 0x34601;
 
@@ -271,7 +279,7 @@ private:
 
     std::vector<CarDefinition> cars_;
     std::array<CarLanguageInfo,50> languageInfo_{};
-    std::array<Appearance, NativeCarCapacity> appearance_{};
+    std::vector<Appearance> appearance_;
     std::vector<CarSkin> skins_;
     bool carsLoaded_ = false;
     bool skinsLoaded_ = false;
@@ -327,16 +335,17 @@ namespace hp2 {
 struct CarEffectPosition {
     std::array<float,3> value{};
 };
-// InitCarEffects11DB90 / CloseCarEffects11DC50: one World owns the350
-// position slots and26 final effect-name keys shared by every live Car.
-// The World releases its cars before this owner; slots are never per-car pools.
+// InitCarEffects11DB90 / CloseCarEffects11DC50: one World owns the final
+//26 effect-name keys. Native storage retains350 positions per stable chunk
+// and grows at car construction for larger imported marker sets. The World
+// releases every Car before this shared owner; published slots never move.
 class CarEffectsResources final {
 public:
     CarEffectsResources();
     ~CarEffectsResources();
     CarEffectsResources(const CarEffectsResources&)=delete;
     CarEffectsResources& operator=(const CarEffectsResources&)=delete;
-    static constexpr std::size_t Capacity=350;
+    static constexpr std::size_t Capacity=350; // Original pool extent, now the native chunk size.
     std::size_t UsedPositions() const noexcept;
     std::uint32_t EffectKey(std::size_t effect) const;
     const std::array<float,16>& Identity() const noexcept;

@@ -2,11 +2,14 @@
 #include "indep/inc/AcidFX.hpp"
 #include "indep/inc/Car.hpp"
 #include "bware/inc/bMath.hpp"
+#include "bware/inc/bWare.hpp"
 #include "indep/inc/eMath.hpp"
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -133,6 +136,78 @@ uint16_t particleAngle(float degrees)
     return static_cast<uint16_t>(scaled / 360);
 }
 
+constexpr float sourceParticleStep=0.0333333350718021392822265625f;
+constexpr size_t sourcePrewarmReserve=256;
+constexpr uint32_t sourcePrewarmBudget=16;
+
+float sourceWaterfallFarDistance(const WorldParticleSourceDefinition& source)
+{
+    // Native PC presentation: prepare and reveal the distant waterfall before
+    // the cliff fills the image. Keep the original close-range appearance.
+    return std::max(source.farFadeIn,source.farFadeOut)*2;
+}
+
+double sourceWaterfallMotionRadius(const WorldParticleSourceDefinition& source)
+{
+    const double life=source.lifetimeMaximum;
+    double acceleration=0;
+    for(const auto value:source.acceleration)acceleration+=double(value)*value;
+    return std::max(std::fabs(source.spawnRadius[0]),std::fabs(source.spawnRadius[1]))+
+        std::max(std::fabs(source.initialSpeed[0]),std::fabs(source.initialSpeed[1]))*life+
+        std::sqrt(acceleration)*life*(life+sourceParticleStep)*.5;
+}
+
+uint32_t sourcePrewarmTicks(const ChopperEffectInstance& emitter)
+{
+    const auto ticks=std::ceil(double(emitter.particleDefinition->source->lifetimeMaximum)/sourceParticleStep);
+    hp2::Require(std::isfinite(ticks) && ticks>0 && ticks<=UINT32_MAX,"Waterfall prewarm lifetime exceeds its bounded clock");
+    return static_cast<uint32_t>(ticks);
+}
+
+bool hiddenSourceWarm(const WorldParticleGroup& group)
+{
+    return group.definition && group.definition->source && group.definition->source->waterfallPrewarm &&
+        group.emitter && group.emitter->sourceOwnerInactive && group.emitter->sourceWarmAllowed;
+}
+
+double sourceWarmDistance(const WorldParticleSystem& system,const ChopperEffectInstance& emitter)
+{
+    double distance=std::numeric_limits<double>::infinity();
+    for(unsigned screen=1;screen<=2;++screen)if(system.cameras->screens[screen].enabled)
+        if(const auto* view=system.cameras->screens[screen].view) {
+        double squared=0;for(unsigned a=0;a<3;++a){const double d=double(emitter.frame[12+a])-view->current.eye[a];squared+=d*d;}
+        distance=std::min(distance,squared);
+    }
+    return distance;
+}
+
+bool reclaimHiddenSourceWarm(WorldParticleSystem& system,const WorldParticleGroup* protectedGroup=nullptr)
+{
+    WorldParticleSystem* owner=nullptr;WorldParticleGroup* selected=nullptr;double farthest=-1;
+    for(auto* candidateOwner:{&system,system.sharedPoolPeer})if(candidateOwner)
+        for(auto* group=candidateOwner->firstGroup;group;group=group->next)
+            if(group!=protectedGroup && hiddenSourceWarm(*group)) {
+                const double distance=sourceWarmDistance(*candidateOwner,*group->emitter);
+                if(!selected || distance>farthest){owner=candidateOwner;selected=group;farthest=distance;}
+            }
+    if(!selected)return false;
+    auto* emitter=selected->emitter;
+    worldParticlesDisposeGroup(owner,selected);
+    emitter->sourcePrewarmRemaining=sourcePrewarmTicks(*emitter);
+    ++owner->sourcePrewarmReclaims;
+    return true;
+}
+
+bool sourceWarmRoom(const WorldParticleSystem& system,const ChopperEffectInstance& emitter)
+{
+    const auto used=size_t(system.particleCount)+(system.sharedPoolPeer?system.sharedPoolPeer->particleCount:0);
+    const auto& source=*emitter.particleDefinition->source;
+    const double births=std::floor((double(emitter.emissionRemainder)+sourceParticleStep)/source.period)+1;
+    const auto groups=size_t(system.groupCount)+(system.sharedPoolPeer?system.sharedPoolPeer->groupCount:0);
+    return (emitter.particleGroup || groups<system.groupCapacity) && births>=0 &&
+        double(used)+double(sourcePrewarmReserve)+births<=double(system.particleCapacity);
+}
+
 WorldParticleGroup* acquireParticleGroup(WorldParticleSystem& system,
     ChopperEffectInstance& emitter, CarMovement* car)
 {
@@ -140,8 +215,11 @@ WorldParticleGroup* acquireParticleGroup(WorldParticleSystem& system,
     if (group && group->occupied && group->generation == emitter.particleGroupGeneration &&
         group->emitter == &emitter && group->car == car) return group;
     size_t slot = system.nextGroupSlot;
-    const size_t used = size_t(system.groupCount) +
+    size_t used = size_t(system.groupCount) +
         (system.sharedPoolPeer ? system.sharedPoolPeer->groupCount : 0);
+    if(!emitter.sourceOwnerInactive || !emitter.sourceWarmAllowed)
+        while(used>=system.groupCapacity && reclaimHiddenSourceWarm(system))
+            used=size_t(system.groupCount)+(system.sharedPoolPeer?system.sharedPoolPeer->groupCount:0);
     for (size_t scanned = 0; used < system.groupCapacity && scanned < system.groupCapacity; ++scanned) {
         if (slot == system.groupCapacity) slot = 0;
         group = &system.groupStorage[slot];
@@ -181,8 +259,10 @@ WorldParticleGroup* acquireParticleGroup(WorldParticleSystem& system,
 WorldParticle* acquireParticle(WorldParticleSystem& system, WorldParticleGroup& group)
 {
     size_t slot = system.nextParticleSlot;
-    const size_t used = size_t(system.particleCount) +
+    size_t used = size_t(system.particleCount) +
         (system.sharedPoolPeer ? system.sharedPoolPeer->particleCount : 0);
+    if(!hiddenSourceWarm(group))while(used>=system.particleCapacity && reclaimHiddenSourceWarm(system,&group))
+        used=size_t(system.particleCount)+(system.sharedPoolPeer?system.sharedPoolPeer->particleCount:0);
     for (size_t scanned = 0; used < system.particleCapacity && scanned < system.particleCapacity; ++scanned) {
         if (slot == system.particleCapacity) slot = 0;
         WorldParticle* particle = &system.particleStorage[slot];
@@ -238,6 +318,125 @@ void particleDirection(float output[4], ChopperEffectInstance& emitter,
     }
 }
 
+float sourceParticleUnit(ChopperEffectInstance& emitter)
+{
+    // Same native World RNG owner, original MPB low16-bit fraction domain.
+    particleRandomUnit(emitter.randomState);
+    return static_cast<float>(emitter.randomState&65535u)*0.0000152587890625f;
+}
+float sourceParticleRange(ChopperEffectInstance& emitter,float low,float high)
+{return low+sourceParticleUnit(emitter)*(high-low);}
+
+void sourceParticleDirection(float output[3],ChopperEffectInstance& emitter,
+    const WorldParticleSourceDefinition& definition)
+{
+    const auto* d=definition.direction;float perpendicular[3];
+    if(std::fabs(d[0])<0.002f){perpendicular[0]=1;perpendicular[1]=perpendicular[2]=0;}
+    else {const auto length=std::sqrt(d[0]*d[0]+d[1]*d[1]);perpendicular[0]=d[1]/length;perpendicular[1]=-d[0]/length;perpendicular[2]=0;}
+    float cross[3]{d[1]*perpendicular[2]-d[2]*perpendicular[1],d[2]*perpendicular[0]-d[0]*perpendicular[2],d[0]*perpendicular[1]-d[1]*perpendicular[0]};
+    const auto length=std::sqrt(cross[0]*cross[0]+cross[1]*cross[1]+cross[2]*cross[2]);for(auto& v:cross)v/=length;
+    const auto angle=sourceParticleUnit(emitter)*6.283185482025146484375f;
+    const float sine=std::sin(angle),cosine=std::cos(angle);
+    const auto longitudinal=1.0f-sourceParticleUnit(emitter)*definition.coneRange;
+    const auto transverse=std::sqrt(1.0f-longitudinal*longitudinal);
+    for(int axis=0;axis<3;++axis)output[axis]=d[axis]*longitudinal+(perpendicular[axis]*cosine+cross[axis]*sine)*transverse;
+}
+
+void emitSourceParticle(WorldParticleSystem& system,ChopperEffectInstance& emitter,float age)
+{
+    const auto& definition=*emitter.particleDefinition->source;
+    const auto lifetime=sourceParticleRange(emitter,definition.lifetimeMinimum,definition.lifetimeMaximum);
+    if(!(age<lifetime))return;
+    auto* group=acquireParticleGroup(system,emitter,nullptr);if(!group)return;
+    auto* particle=acquireParticle(system,*group);if(!particle)return;
+    particle->sourceAge=age;particle->sourceLifetime=lifetime;
+    float direction[3];sourceParticleDirection(direction,emitter,definition);
+    const auto speed=sourceParticleRange(emitter,definition.initialSpeed[0],definition.initialSpeed[1]);
+    const auto radius=sourceParticleRange(emitter,definition.spawnRadius[0],definition.spawnRadius[1]);
+    const float canonicalDirection[]{direction[2],-direction[0],direction[1]};float nativeDirection[3];
+    for(int axis=0;axis<3;++axis)nativeDirection[axis]=emitter.frame[axis]*canonicalDirection[0]+
+        emitter.frame[4+axis]*canonicalDirection[1]+emitter.frame[8+axis]*canonicalDirection[2];
+    for(int axis=0;axis<3;++axis){particle->sourceVelocity[axis]=nativeDirection[axis]*speed;particle->position[axis]=emitter.frame[12+axis]+nativeDirection[axis]*radius+particle->sourceVelocity[axis]*age;}
+    particle->sourceRotation=sourceParticleRange(emitter,definition.rotation[0],definition.rotation[1]);
+    particle->sourceAngularVelocity=sourceParticleRange(emitter,definition.rotationRate[0],definition.rotationRate[1]);
+    const auto initialScale=sourceParticleRange(emitter,definition.initialScale[0],definition.initialScale[1]);
+    particle->sourceWidth=sourceParticleRange(emitter,definition.width[0],definition.width[1])*initialScale;
+    particle->sourceHeight=sourceParticleRange(emitter,definition.height[0],definition.height[1])*initialScale;
+    const auto finalScale=sourceParticleRange(emitter,definition.finalScale[0],definition.finalScale[1]);
+    particle->sourceWidthDelta=particle->sourceWidth*(finalScale-initialScale);
+    particle->sourceHeightDelta=particle->sourceHeight*(finalScale-initialScale);
+    particle->remainingTicks=wrapHalf(convertFloatToInt32((lifetime-age)*1024.0f));
+}
+
+void advanceSourceEmitter(WorldParticleSystem& system,ChopperEffectInstance& emitter)
+{
+    if((emitter.sourceOwnerInactive && !emitter.sourceWarmAllowed) || emitter.suppressParticles || emitter.emissionState!=1)return;
+    const auto& d=*emitter.particleDefinition->source;
+    if(d.cycleMode==1 || d.cycleMode==2) {
+        emitter.sourceCycleElapsed+=sourceParticleStep;
+        if(emitter.sourceCycleElapsed>=emitter.cycleRemaining) {
+            if(d.cycleMode==1){emitter.sourceCycleActive=0;return;}
+            emitter.sourceCycleElapsed-=emitter.cycleRemaining;emitter.sourceCycleActive=!emitter.sourceCycleActive;
+            emitter.cycleRemaining=emitter.sourceCycleActive?sourceParticleRange(emitter,d.onMinimum,d.onMaximum):sourceParticleRange(emitter,d.offMinimum,d.offMaximum);
+        }
+        if(!emitter.sourceCycleActive)return;
+    }
+    emitter.emissionRemainder+=sourceParticleStep;
+    // The source comparisons are strictly greater, including clock residue.
+    if(!(emitter.emissionRemainder>d.period))return;
+    do{emitter.emissionRemainder-=d.period;emitSourceParticle(system,emitter,emitter.emissionRemainder);}while(d.period<emitter.emissionRemainder);
+}
+
+void advanceSourceGroup(WorldParticleSystem& system,WorldParticleGroup& group)
+{
+        const auto* source=group.definition?group.definition->source:nullptr;if(!source)return;
+        for(auto* particle=group.first;particle;) {
+            auto* next=particle->next;particle->sourceAge+=sourceParticleStep;
+            if(particle->sourceAge/particle->sourceLifetime>=1.0f)removeParticle(system,group,*particle);
+            else {
+                for(int axis=0;axis<3;++axis){particle->position[axis]+=particle->sourceVelocity[axis]*sourceParticleStep;particle->sourceVelocity[axis]=particle->sourceVelocity[axis]*source->damping+source->acceleration[axis]*sourceParticleStep;}
+                particle->sourceRotation+=sourceParticleStep*particle->sourceAngularVelocity;
+                particle->remainingTicks=wrapHalf(convertFloatToInt32((particle->sourceLifetime-particle->sourceAge)*1024.0f));
+            }particle=next;
+        }
+}
+
+void advanceSourceParticles(WorldParticleSystem& system)
+{
+    for(auto* emitter=system.firstEmitter;emitter;emitter=emitter->autoNext)
+        if(emitter->particleDefinition && emitter->particleDefinition->source) {
+            if(emitter->particleDefinition->source->waterfallPrewarm && !emitter->sourceOwnerInactive)
+                emitter->sourceVisibilityOpacity=std::min(1.f,emitter->sourceVisibilityOpacity+sourceParticleStep/.75f);
+            if(emitter->sourceOwnerInactive && emitter->sourceWarmAllowed && !sourceWarmRoom(system,*emitter)) {
+                emitter->sourcePrewarmRemaining=sourcePrewarmTicks(*emitter);++system.sourcePrewarmDeferred;continue;
+            }
+            advanceSourceEmitter(system,*emitter);
+        }
+    for(auto* group=system.firstGroup;group;group=group->next)advanceSourceGroup(system,*group);
+}
+
+void prewarmSourceParticles(WorldParticleSystem& system)
+{
+    system.sourcePrewarmLastSteps=0;
+    for(uint32_t step=0;step<sourcePrewarmBudget;++step) {
+        ChopperEffectInstance* selected=nullptr;double nearest=std::numeric_limits<double>::infinity();
+        for(auto* emitter=system.firstEmitter;emitter;emitter=emitter->autoNext)
+            if(emitter->sourceWarmAllowed && emitter->sourcePrewarmRemaining && !emitter->suppressParticles && emitter->emissionState==1) {
+                if(!sourceWarmRoom(system,*emitter))continue;
+                const double distance=sourceWarmDistance(system,*emitter);
+                if(!selected || emitter->sourceOwnerInactive<selected->sourceOwnerInactive ||
+                    (emitter->sourceOwnerInactive==selected->sourceOwnerInactive && distance<nearest)) {
+                    selected=emitter;nearest=distance;
+                }
+            }
+        if(!selected)break;
+        advanceSourceEmitter(system,*selected);
+        if(selected->particleGroup)advanceSourceGroup(system,*selected->particleGroup);
+        --selected->sourcePrewarmRemaining;++system.sourcePrewarmLastSteps;++system.sourcePrewarmSteps;
+    }
+    system.sourcePrewarmPeakSteps=std::max(system.sourcePrewarmPeakSteps,system.sourcePrewarmLastSteps);
+}
+
 } // namespace
 
 WorldServicesResult worldParticlesTriggerEmitter(WorldParticleSystem* system,
@@ -259,6 +458,7 @@ WorldServicesResult worldParticlesTriggerEmitter(WorldParticleSystem* system,
     if (emitter->randomState == 0)
         emitter->randomState = static_cast<uint32_t>(convertFloatToInt32(
             particleRandomUnit(*system->randomState) * 2147483648.0f));
+    if (definition->source) return WORLD_SERVICES_INVALID_BINDING;
     if (!interested) {
         ++system->outOfInterestEmissions;
         return WORLD_SERVICES_OK;
@@ -387,6 +587,14 @@ WorldServicesResult worldParticlesAddEmitter(WorldParticleSystem* system, Choppe
     if (emitter->randomState == 0)
         emitter->randomState = static_cast<uint32_t>(convertFloatToInt32(
             particleRandomUnit(*system->randomState) * 2147483648.0f));
+    if (emitter->particleDefinition && emitter->particleDefinition->source) {
+        const auto& definition=*emitter->particleDefinition->source;
+        emitter->sourceCycleElapsed=0;emitter->sourceCycleActive=1;emitter->emissionRemainder=0;
+        emitter->cycleRemaining=sourceParticleRange(*emitter,definition.onMinimum,definition.onMaximum);
+        appendEmitter(*system,*emitter,true);
+        ++system->sourceEmitterCount;
+        return system->result=WORLD_SERVICES_OK;
+    }
     if (!emitter->particleDefinition || emitter->emissionState == 2) {
         emitter->emissionState = 2;
         appendEmitter(*system, *emitter, false);
@@ -406,6 +614,7 @@ WorldServicesResult worldParticlesAddEmitter(WorldParticleSystem* system, Choppe
 void worldParticlesRemoveEmitter(WorldParticleSystem* system, ChopperEffectInstance* emitter)
 {
     if (!system || !emitter || emitter->particleSystem != system) return;
+    if(emitter->particleDefinition && emitter->particleDefinition->source)--system->sourceEmitterCount;
     if (emitter->autoPrevious) emitter->autoPrevious->autoNext = emitter->autoNext;
     else system->firstEmitter = emitter->autoNext;
     if (emitter->autoNext) emitter->autoNext->autoPrevious = emitter->autoPrevious;
@@ -448,12 +657,99 @@ void worldParticlesDisposeGroup(WorldParticleSystem* system, WorldParticleGroup*
     --system->groupCount;
 }
 
+void worldParticlesUpdateSourceOwners(WorldParticleSystem* system,
+    const TerrainSurface* const* owners,size_t count)
+{
+    if(!system || !system->sourceEmitterCount)return;
+    uint64_t active=0,warm=0,selected=0;
+    for(size_t player=0;player<count;++player) {
+        const auto* surface=owners[player];
+        const auto* topology=surface?surface->topology:nullptr;
+        if(!topology || !topology->importedBoundaryOrderCount ||
+            surface->importedBoundaryOrdinal<0 ||
+            size_t(surface->importedBoundaryOrdinal)>=topology->importedBoundaryOrderCount)continue;
+        const auto total=topology->importedBoundaryOrderCount;
+        const auto current=size_t(surface->importedBoundaryOrdinal);
+        for(size_t ordinal=0;ordinal<total;++ordinal) {
+            const auto compartment=topology->importedBoundaryOrder[ordinal];
+            hp2::Require(compartment<64,"Selected particle owner leaves its source bitset");
+            selected|=uint64_t{1}<<compartment;
+        }
+        const size_t window[]{current,(current+total-1)%total,(current+1)%total};
+        for(const auto ordinal:window) {
+            const auto compartment=topology->importedBoundaryOrder[ordinal];
+            hp2::Require(compartment<64,"PC particle compartment leaves its source window bitset");
+            active|=uint64_t{1}<<compartment;
+        }
+        // A bounded route look-ahead also covers reversing and split screen.
+        // Preparation remains separate from the original visible triple.
+        for(int offset=-2;offset<=2;++offset) {
+            const auto ordinal=static_cast<size_t>((int64_t(current)+offset+int64_t(total)*2)%int64_t(total));
+            const auto compartment=topology->importedBoundaryOrder[ordinal];
+            hp2::Require(compartment<64,"Waterfall prewarm owner leaves its source window bitset");
+            warm|=uint64_t{1}<<compartment;
+        }
+    }
+    // An ordered window alone is too late at switchbacks and crossings.
+    // Preload only waterfalls belonging to this selected PCW layout, using
+    // their authored motion envelope plus a256m preparation lead. Actual
+    // drawing still follows the original geometry owner; other layouts never
+    // participate and no distant compartment geometry is activated here.
+    for(auto* emitter=system->firstEmitter;emitter;emitter=emitter->autoNext) {
+        const auto* source=emitter->particleDefinition?emitter->particleDefinition->source:nullptr;
+        if(!source || !source->waterfallPrewarm || !(selected&(uint64_t{1}<<source->sourceCompartment)))continue;
+        const double radius=sourceWaterfallFarDistance(*source)+sourceWaterfallMotionRadius(*source)+256;
+        if(sourceWarmDistance(*system,*emitter)<=radius*radius)warm|=uint64_t{1}<<source->sourceCompartment;
+    }
+    // The original compartment destructor destroys each emitter/type bucket,
+    // including live particles. A distance/draw-only filter would leave those
+    // invisible particles consuming the shared pool after the owner unloaded.
+    for(auto* group=system->firstGroup;group;) {
+        auto* next=group->next;
+        const auto* source=group->definition?group->definition->source:nullptr;
+        if(source && !(active&(uint64_t{1}<<source->sourceCompartment)) &&
+            !(source->waterfallPrewarm && (warm&(uint64_t{1}<<source->sourceCompartment))))
+            worldParticlesDisposeGroup(system,group);
+        group=next;
+    }
+    for(auto* emitter=system->firstEmitter;emitter;emitter=emitter->autoNext) {
+        const auto* source=emitter->particleDefinition?emitter->particleDefinition->source:nullptr;
+        if(!source)continue;
+        const int32_t inactive=!(active&(uint64_t{1}<<source->sourceCompartment));
+        const int32_t allowed=source->waterfallPrewarm && (warm&(uint64_t{1}<<source->sourceCompartment));
+        const bool wasResident=!emitter->sourceOwnerInactive || emitter->sourceWarmAllowed;
+        const bool resident=!inactive || allowed;
+        const bool reset=source->waterfallPrewarm?resident && !wasResident:
+            !inactive && emitter->sourceOwnerInactive;
+        emitter->sourceOwnerInactive=inactive;
+        if(inactive)emitter->sourceVisibilityOpacity=0;
+        emitter->sourceWarmAllowed=allowed;
+        if(!resident)emitter->sourcePrewarmRemaining=0;
+        if(reset) {
+            emitter->sourceCycleElapsed=0;emitter->sourceCycleActive=1;emitter->emissionRemainder=0;
+            emitter->cycleRemaining=sourceParticleRange(*emitter,source->onMinimum,source->onMaximum);
+            emitter->sourcePrewarmRemaining=allowed?sourcePrewarmTicks(*emitter):0;
+        }
+    }
+}
+
 void worldParticlesKillAllActiveEffects(WorldParticleSystem* system)
 {
     // The source list is the active-group list at AcidEffectSystem+0.
     // Auto emitters form a different list and survive this operation.
     while (system->firstGroup)
         worldParticlesDisposeGroup(system, system->firstGroup);
+    // Ambient particles have no replay snapshot, just like the original
+    // active AFX lists. Restart their source clock when that owner is cleared.
+    system->sourceStepRemainder=0;
+    for (auto* emitter=system->firstEmitter;emitter;emitter=emitter->autoNext)
+        if (emitter->particleDefinition && emitter->particleDefinition->source) {
+            emitter->sourceCycleElapsed=0;emitter->sourceCycleActive=1;emitter->emissionRemainder=0;
+            const auto& definition=*emitter->particleDefinition->source;
+            emitter->cycleRemaining=sourceParticleRange(*emitter,definition.onMinimum,definition.onMaximum);
+            emitter->sourcePrewarmRemaining=emitter->sourceWarmAllowed?sourcePrewarmTicks(*emitter):0;
+            emitter->sourceVisibilityOpacity=0;
+        }
 }
 
 WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float elapsed)
@@ -462,10 +758,17 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
         return WORLD_SERVICES_INVALID_BINDING;
     const auto started = std::chrono::steady_clock::now();
     const int32_t ticks = convertFloatToInt32(elapsed * 1024.0f);
+    system->sourcePrewarmLastSteps=0;
     worldParticlesUpdateInterestPoints(system);
+    if(system->sourceEmitterCount) {
+        system->sourceStepRemainder+=elapsed;
+        while(system->sourceStepRemainder>=sourceParticleStep){system->sourceStepRemainder-=sourceParticleStep;advanceSourceParticles(*system);}
+        if(elapsed>0)prewarmSourceParticles(*system);
+    }
     ChopperEffectInstance* emitter = system->firstEmitter;
     while (emitter) {
         ChopperEffectInstance* next = emitter->autoNext;
+        if(emitter->particleDefinition && emitter->particleDefinition->source){emitter=next;continue;}
         const int32_t state = emitter->emissionState;
         if (state == 1) {
             const auto result = worldParticlesTriggerEmitter(system, emitter, elapsed, nullptr);
@@ -493,6 +796,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
     for (auto* definition = system->definitions && system->gameFlowState &&
             *system->gameFlowState==3 ? *system->definitions : nullptr;
             definition; definition=definition->nextDefinition) {
+        if(definition->source)continue;
         float knots[4], sizeRotation[16]{};
         for (size_t lane = 0; lane < 4; ++lane) {
             knots[lane] = definition->controlKnots[lane] * 0.3333333432674408f;
@@ -509,6 +813,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
         WorldParticle* particle = group->first;
         while (particle) {
             WorldParticle* following = particle->next;
+            if(group->definition->source){particle=following;continue;}
             if (static_cast<int32_t>(particle->remainingTicks) - ticks <= 0)
                 removeParticle(*system, *group, *particle);
             else advanceParticle(*particle, *group->definition, group->car, elapsed, ticks);
@@ -587,14 +892,16 @@ float real(const std::uint8_t* data)
 } // namespace
 
 ChopperEffectData::ChopperEffectData(const std::vector<std::uint8_t>& global,
-    const ChopperEffectData* sharedDefinitions)
+    const ChopperEffectData* sharedDefinitions,const NativeTrackWorldFrame& worldFrame)
 {
-    std::vector<Chunk> definitionChunks, instanceChunks;
+    std::vector<Chunk> definitionChunks, instanceChunks, sourceChunks, sourceAudioChunks;
     const auto visit = [&](const auto& self, std::size_t begin, std::size_t size, unsigned depth) -> void {
         Require(depth <= 32, "Chopper effect nesting exceeds 32 levels");
         for (const auto& chunk : ReadChunks(global, begin, size)) {
             if (chunk.id == 0x35021u) definitionChunks.push_back(chunk);
             else if (chunk.id == 0x35020u) instanceChunks.push_back(chunk);
+            else if (chunk.id == 0x35022u) sourceChunks.push_back(chunk);
+            else if (chunk.id == 0x38040u) sourceAudioChunks.push_back(chunk);
             else if (chunk.IsContainer()) self(self, chunk.payloadOffset, chunk.size, depth + 1);
         }
     };
@@ -685,6 +992,17 @@ ChopperEffectData::ChopperEffectData(const std::vector<std::uint8_t>& global,
             "Chopper effect instance array is incomplete");
         instanceCount += count;
     }
+    for (const auto& chunk:sourceChunks) {
+        Require(chunk.size>=48,"PC particle resource header is truncated");
+        const auto* header=global.data()+chunk.payloadOffset;
+        Require(ReadU32(header)==0x31504350u && (ReadU32(header+4)==1 || ReadU32(header+4)==2) && ReadU32(header+8)==256,
+            "Unsupported explicit PC particle resource layout");
+        const auto count=ReadU32(header+12);
+        Require(count<=(chunk.size-48)/256 && 48+static_cast<std::size_t>(count)*256==chunk.size,
+            "PC particle resource record extent is invalid");
+        Require(count<=SIZE_MAX-instanceCount,"PC particle owner count overflows native storage");
+        instanceCount+=count;
+    }
     templates_.reserve(instanceCount);
     authoredEmitters_.reserve(instanceCount);
     for (const auto& chunk : instanceChunks) {
@@ -705,6 +1023,7 @@ ChopperEffectData::ChopperEffectData(const std::vector<std::uint8_t>& global,
             instance.renderKey = definition->textureKey;
             instance.groupKey = definition->groupKey;
             for (int lane = 0; lane < 16; ++lane) instance.frame[lane] = real(bytes + 48 + lane * 4);
+            worldFrame.Matrix(instance.frame);
             templates_.push_back(instance);
             members_[instance.groupKey].push_back(&templates_.back());
             ChopperEffectInstance emitter{};
@@ -715,7 +1034,125 @@ ChopperEffectData::ChopperEffectData(const std::vector<std::uint8_t>& global,
             emitter.cycleRemaining=real(bytes+0x14);emitter.emissionRemainder=real(bytes+0x18);
             const auto suppressed=ReadU32(bytes+0x28);std::memcpy(&emitter.suppressParticles,&suppressed,4);
             for (std::size_t lane=0;lane<3;++lane)emitter.carVelocity[lane]=real(bytes+0x70+lane*4);
+            worldFrame.Vector(emitter.carVelocity);
             emitter.occupied=1;
+            authoredEmitters_.push_back(emitter);
+        }
+    }
+    for (const auto& chunk:sourceChunks) {
+        const auto* header=global.data()+chunk.payloadOffset;
+        const auto sourceVersion=ReadU32(header+4);
+        const auto sourcePrefix=sourceVersion==2 ? text(header+36,12):std::string("PAP");
+        Require(!sourcePrefix.empty() && std::all_of(sourcePrefix.begin(),sourcePrefix.end(),[](char c){
+            return (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_';}),
+            "PC particle family owner prefix is invalid");
+        const float periodFactor=real(header+16),lifeFactor=real(header+20),scaleFactor=real(header+24);
+        const float farIn=real(header+28),farOut=real(header+32);
+        Require(periodFactor>0 && lifeFactor>0 && scaleFactor>0 && farIn>0 && farOut>=farIn,
+            "PC particle quality controls have an invalid source domain");
+        for (std::uint32_t i=0;i<ReadU32(header+12);++i) {
+            const auto* row=header+48+static_cast<std::size_t>(i)*256;
+            const auto* type=row+20;const auto* owner=row+144;
+            const auto key=ReadU32(row),textureKey=ReadU32(row+4);
+            const auto lifeMode=ReadU32(type),cycleMode=ReadU32(type+16);
+            Require((lifeMode==1 || lifeMode==2) && cycleMode<=2 && ReadU32(owner+44)==0 &&
+                ReadU32(owner+96)==1 && ReadU32(owner+100)==0 && real(type+84)==0,
+                "PC particle type/owner requires an unsupported authored emission mode");
+            if(sourceVersion==1) {
+                for (int byte=84;byte<96;++byte)Require(owner[byte]==0,
+                    "PC particle emitter has an unbound authored sound");
+            } else {
+                // Explicit converted-source binding: a missing original name
+                // lookup is silent; a resolved name must retain the existing
+                // SoundScape point/PCM owner in this same track bundle.
+                const auto soundName=text(owner+84,12);
+                const auto resolution=ReadU32(row+248),serial=ReadU32(row+252);
+                Require(resolution<=2 && (soundName.empty() ? resolution==0 && serial==0:
+                    resolution==1 ? serial==0:resolution==2 && serial!=0),
+                    "PC particle authored sound has no explicit source resolution");
+                if(resolution==2) {
+                    std::size_t matches=0;
+                    for(const auto& audio:sourceAudioChunks) {
+                        Require(audio.size>=80,"PC particle sound point header is truncated");
+                        const auto* data=global.data()+audio.payloadOffset;const auto count=ReadU32(data+12);
+                        Require(ReadU32(data)==0x31414350u && (ReadU32(data+4)==1 || ReadU32(data+4)==2) &&
+                            ReadU32(data+8)==64 && count<=(audio.size-80)/64 && 80+std::size_t(count)*64==audio.size,
+                            "PC particle sound owner has an invalid native point table");
+                        for(std::uint32_t point=0;point<count;++point) {
+                            const auto* binding=data+80+std::size_t(point)*64;
+                            if(ReadU32(binding+28)!=serial)continue;
+                            Require(real(binding+32)==real(owner+40) && real(binding+36)==-real(owner+32) &&
+                                real(binding+40)==real(owner+36) && !ReadU32(binding+8),
+                                "PC particle sound point does not match its original emitter position/loop");
+                            ++matches;
+                        }
+                    }
+                    Require(matches==1,"PC particle authored sound lost its unique native SoundScape owner");
+                }
+            }
+            WorldParticleSourceDefinition source{};source.cycleMode=static_cast<int32_t>(cycleMode);
+            source.sourceCompartment=ReadU32(row+8);
+            auto emitterName=text(owner,32);
+            for(auto& c:emitterName)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');
+            source.waterfallPrewarm=emitterName.find("waterfall")!=std::string::npos;
+            Require(source.sourceCompartment<64,"PC particle owner leaves the source compartment domain");
+            const auto lifeSpread=lifeMode==2?real(type+8)*.5f:0.0f;
+            source.lifetimeMinimum=(real(type+4)-lifeSpread)*lifeFactor;
+            source.lifetimeMaximum=(real(type+4)+lifeSpread)*lifeFactor;
+            Require(source.lifetimeMinimum>0 && source.lifetimeMaximum>=source.lifetimeMinimum,
+                "PC particle lifetime range is invalid");
+            source.onMinimum=real(type+20);source.onMaximum=real(type+24);
+            source.offMinimum=real(type+28);source.offMaximum=real(type+32);
+            Require(std::min(source.onMinimum,source.onMaximum)>=0 &&
+                std::min(source.offMinimum,source.offMaximum)>=0,"PC particle cycle time is negative");
+            const auto frequency=real(owner+48);Require(frequency>0,"PC particle frequency is not positive");
+            source.period=periodFactor/frequency;Require(std::isfinite(source.period) && source.period>0,
+                "PC particle period exceeds its native float domain");
+            for (int lane=0;lane<2;++lane) {
+                source.width[lane]=real(type+36+lane*4)*.5f*scaleFactor;
+                source.height[lane]=real(type+44+lane*4)*.5f*scaleFactor;
+                source.initialScale[lane]=real(type+52+lane*4);source.finalScale[lane]=real(type+60+lane*4);
+                source.rotation[lane]=real(type+68+lane*4)*(1.0f/360.0f);
+                source.rotationRate[lane]=real(type+76+lane*4)*(1.0f/360.0f);
+                source.spawnRadius[lane]=real(owner+52+lane*4);
+            }
+            float length=0;for(int lane=0;lane<3;++lane){source.direction[lane]=real(owner+60+lane*4);length+=source.direction[lane]*source.direction[lane];}
+            Require(std::isfinite(length) && length>0,"PC particle cone has no finite authored direction");
+            for(auto& value:source.direction)value/=std::sqrt(length);
+            source.coneRange=1.0f-std::cos(real(owner+72)*.25f*6.283185482025146484375f);
+            source.initialSpeed[0]=real(owner+76)-real(owner+80)*.5f;
+            source.initialSpeed[1]=real(owner+76)+real(owner+80)*.5f;
+            source.acceleration[0]=real(type+108);source.acceleration[1]=-real(type+100);source.acceleration[2]=real(type+104);
+            worldFrame.Vector(source.acceleration);
+            source.damping=std::exp(-sourceParticleStep*real(type+112));
+            Require(std::isfinite(source.damping),"PC particle damping is nonfinite");
+            for(int color=0;color<3;++color){const auto* argb=type+88+color*4;source.colors[color][0]=argb[1];source.colors[color][1]=argb[2];source.colors[color][2]=argb[3];source.colors[color][3]=argb[0];}
+            source.farFadeIn=farIn;source.farFadeOut=farOut;
+            const auto inserted=sourceParticleDefinitions_.emplace(key,source);
+            Require(inserted.second,"Repeated PC particle definition");
+            WorldParticleDefinition definition{};definition.key=key;definition.textureKey=textureKey;
+            definition.groupKey=key;definition.source=&inserted.first->second;
+            definition.lifetime=source.lifetimeMaximum;definition.interestDistance=farOut;
+            const auto native=particleDefinitions_.emplace(key,definition);
+            Require(native.second,"PC particle key collides with another native definition");
+            auto* current=&native.first->second;
+            if(lastDefinition_)lastDefinition_->nextDefinition=current;else firstDefinition_=current;
+            lastDefinition_=current;
+            char name[40];std::snprintf(name,sizeof(name),"%s_C%02u_E%02u",sourcePrefix.c_str(),ReadU32(row+8),ReadU32(row+12));
+            Require(hashString(name)==key,"PC particle source owner name/key mismatch");
+            names_.push_back(std::make_unique<std::string>(name));
+            ChopperEffectTemplate instance{};instance.name=names_.back()->c_str();instance.key=key;
+            instance.definitionKey=key;instance.particleDefinition=current;instance.renderKey=textureKey;instance.groupKey=key;
+            rotationMatrixIdentity(instance.frame);instance.frame[12]=real(owner+40);
+            instance.frame[13]=-real(owner+32);instance.frame[14]=real(owner+36);
+            // Raw MPB cone coordinates remain canonical. This emitter frame
+            // maps that local native basis into the chosen track world, so
+            // reflect on the left only; its random cone is not resampled.
+            for(unsigned column=0;column<4;++column)worldFrame.Vector(instance.frame+column*4);
+            templates_.push_back(instance);members_[key].push_back(&templates_.back());
+            ChopperEffectInstance emitter{};emitter.resource=&templates_.back();emitter.particleDefinition=current;
+            std::memcpy(emitter.frame,instance.frame,sizeof(emitter.frame));emitter.emissionState=1;emitter.occupied=1;
+            emitter.sourceOwnerInactive=1;
             authoredEmitters_.push_back(emitter);
         }
     }
@@ -1528,11 +1965,12 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
             "Particle view has no calculated source/native focal scales");
         particlePixelScale=view.pixelScale/view.sourcePixelScale;
     }
-    const auto depthRange=ecstasyNativeDepthRange(view.matrices.clipToScreen,view.target->format);
+    const auto depthRange=ecstasyNativeDepthRange(view.matrices.clipToScreen,view.target->format,frame.SourceDepthDirect());
     const auto* projection=view.matrices.clipToScreen;
     Require(projection[0]!=0.0f && projection[5]!=0.0f,
         "Particle projection has no native pixel scale");
     const auto resolveGroup=[&](const WorldParticleGroup* group) -> const EditorMarkerTexture* {
+        if(group->definition && group->definition->source)return nullptr;
         ++result.groups;
         Require(group->occupied && group->definition,"Particle list contains a retired definition/group");
         if(!particleCarVisible(*group,view)) {++result.hiddenCarGroups;return nullptr;}
@@ -1692,5 +2130,106 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
     // average-depth alpha key is sorted with scenery and cars by the later
     // AttachAlphaPolys flush, without reordering this packet's own quads.
     return result;
+}
+
+WorldParticleRenderSummary RenderSourceWorldParticles(const WorldParticleSystem& system,
+    const ChopperEffectData& catalogue,const CarCinematicScreen& view,EcstasyFrame& frame)
+{
+    WorldParticleRenderSummary result;
+    if(!system.sourceEmitterCount)return result;
+    Require(view.view && view.target && view.matricesCalculated,
+        "PC source particle rendering has no calculated view owner");
+    struct Visible {const WorldParticle* particle;const WorldParticleDefinition* definition;
+        const TextureInfo* texture;float depth,opacity;int bucket;};
+    std::vector<Visible> visible;
+    for(const auto* group=system.firstGroup;group;group=group->next) {
+        if(!group->definition || !group->definition->source)continue;
+        if(group->emitter && group->emitter->sourceOwnerInactive)continue;
+        Require(group->occupied,"PC source particle group was retired before capture");++result.groups;
+        const auto& source=*group->definition->source;
+        const auto* descriptor=catalogue.Texture(*group->definition);
+        Require(descriptor,"PC source particle has no bound authored texture");
+        const auto* texture=textureInfoForDescriptor(descriptor);
+        Require(texture && texture->pixels.Data(),"PC source particle image owner expired");
+        for(const auto* particle=group->first;particle;particle=particle->next) {
+            ++result.particles;Require(particle->occupied && particle->sourceLifetime>0,
+                "PC source particle has no active finite lifetime");
+            float camera[4];const float point[]{particle->position[0],particle->position[1],particle->position[2],1};
+            eMulVector4(camera,view.matrices.worldToView,point);
+            const auto* eye=view.view->current.eye;double squared=0;
+            for(int a=0;a<3;++a){const double d=particle->position[a]-eye[a];squared+=d*d;}
+            // The PC max-LOD record is325/350, while its original hard cull
+            // at325 makes the later350 fade unreachable. For continuous
+            // waterfalls retain325m full opacity and fade out to700m, rather
+            // than appearing suddenly against an already visible cliff.
+            // Other source effects retain their released visibility formula.
+            const float farLimit=source.waterfallPrewarm?sourceWaterfallFarDistance(source):source.farFadeIn;
+            if(!(camera[2]>1 && camera[2]<farLimit) ||
+                squared>=double(farLimit)*farLimit){++result.distanceClipped;continue;}
+            float opacity=1;
+            if(source.waterfallPrewarm) {
+                const float start=std::min(source.farFadeIn,source.farFadeOut);
+                if(squared>double(start)*start && farLimit>start) {
+                    const float t=std::clamp((farLimit-static_cast<float>(std::sqrt(squared)))/(farLimit-start),0.f,1.f);
+                    opacity=t*t*(3-2*t);
+                }
+                if(camera[2]<1.5f)opacity*=std::clamp((camera[2]-1)*2,0.f,1.f);
+                if(group->emitter) {
+                    const float t=group->emitter->sourceVisibilityOpacity;
+                    opacity*=t*t*(3-2*t);
+                }
+            } else if(double(source.farFadeOut)*source.farFadeOut<squared)
+                opacity=(source.farFadeIn-static_cast<float>(std::sqrt(squared)))/(source.farFadeIn-source.farFadeOut);
+            else if(camera[2]<1.5f)opacity=(camera[2]-1)*2;
+            visible.push_back({particle,group->definition,texture,camera[2],opacity,
+                std::clamp(static_cast<int>(camera[2]*(1.0f/50.0f)),0,17)});
+        }
+    }
+    // The PC renderer has eighteen 50-metre alpha buckets. Stable ties keep
+    // the native pool traversal order; each packet owns at most eight quads.
+    std::stable_sort(visible.begin(),visible.end(),[](const auto& a,const auto& b){return a.bucket>b.bucket;});
+    EditorMarkerSolidGeometry::Strip strip;const TextureInfo* bound=nullptr;
+    const float identity[]{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    const auto flush=[&] {
+        if(strip.positions.empty())return;
+        strip.PrepareNativeTopology();strip.StampNativeVertexRevision();
+        frame.RenderSourceQuad(std::move(strip),*bound,identity,view);strip={};++result.drawnGroups;
+    };
+    for(const auto& value:visible) {
+        if(bound!=value.texture || strip.positions.size()==48)flush();
+        if(strip.positions.empty()) {
+            bound=value.texture;strip.flags=0x4000;strip.textureIndex=0;
+            strip.pcTrack=std::make_shared<EditorMarkerSolidGeometry::PcTrackStrip>();auto& state=*strip.pcTrack;
+            state.technique=1;state.uvCount=1;state.alphaCompare=5;state.alphaReference=0;
+            state.depthCompare=4;state.depthWrite=0;state.sourceBlend=5;state.destinationBlend=6;
+            state.textureEnabled=true;state.blendEnabled=true;state.sourceFogEnabled=false;
+            state.textureKeys[0]=value.definition->textureKey;state.textures[0]=bound->descriptor;
+            for(auto& sampler:state.samplers)sampler={1,1,2,2,2,0,1,0};
+        }
+        const auto& p=*value.particle;const auto& source=*value.definition->source;
+        const float age=p.sourceAge/p.sourceLifetime;
+        const float width=p.sourceWidth+age*p.sourceWidthDelta,height=p.sourceHeight+age*p.sourceHeightDelta;
+        const float angle=p.sourceRotation*6.283185482025146484375f,sine=std::sin(angle),cosine=std::cos(angle);
+        float horizontal[3],vertical[3];
+        for(int a=0;a<3;++a){const float right=view.matrices.worldToView[a*4],up=view.matrices.worldToView[a*4+1];
+            horizontal[a]=sine*height*up-cosine*height*right;
+            vertical[a]=sine*width*right+cosine*width*up;}
+        std::array<std::array<float,3>,4> corners{};
+        for(int a=0;a<3;++a){corners[0][a]=p.position[a]-horizontal[a]-vertical[a];
+            corners[1][a]=p.position[a]+horizontal[a]-vertical[a];corners[2][a]=p.position[a]+horizontal[a]+vertical[a];
+            corners[3][a]=p.position[a]-horizontal[a]+vertical[a];}
+        std::array<std::uint8_t,4> color{};
+        for(int lane=0;lane<4;++lane){const int first=age>.5f?1:0;const float t=age>.5f?age*2-1:age*2;
+            const float component=(source.colors[first][lane]+t*(float(source.colors[first+1][lane])-source.colors[first][lane]))*(lane==3?value.opacity:1);
+            Require(std::isfinite(component) && component>=0 && component<=255,"PC particle color escaped its source interpolation domain");
+            color[lane]=static_cast<std::uint8_t>(component);}
+        constexpr std::size_t order[]{0,1,2,2,0,3};
+        constexpr std::array<float,2> uv[]{{{0,0}},{{0,1}},{{1,1}},{{1,0}}};
+        for(std::size_t i=0;i<6;++i){const auto index=strip.positions.size();if(i%3<2)strip.drawDisableMask|=std::uint64_t{1}<<index;
+            strip.positions.push_back(corners[order[i]]);strip.textureCoordinates.push_back(uv[order[i]]);
+            strip.colors.push_back(0);strip.sourceColors.push_back(color);strip.pcTrack->extraUv.push_back({});}
+        ++result.drawnParticles;
+    }
+    flush();return result;
 }
 } // namespace hp2

@@ -1,7 +1,52 @@
 #include "indep/src/speech/mgr.hpp"
+#include "indep/src/speech/SEDWedge.hpp"
+#include "indep/inc/CarInfo.hpp"
 
 #include <cmath>
 #include <cstdint>
+
+namespace hp2::frontend {
+WorldSpeechResult worldSpeechDescribeSelectedCar(WorldSpeechManager* manager,
+    const CarInfoResource& cars,int32_t model)
+{
+    if(!manager || !manager->messages || !manager->messages->engine || model<0 ||
+       static_cast<std::size_t>(model)>=cars.Count())return WORLD_SPEECH_INVALID_BINDING;
+    const auto& car=cars.Car(static_cast<std::size_t>(model));
+    if(car.bodyCategory==2)return WORLD_SPEECH_SUPPRESSED;
+    auto* engine=manager->messages->engine;
+    int32_t source=cars.OriginalModel(static_cast<std::size_t>(model));
+    if(car.originalModelCode>=0)for(std::size_t i=0;i<CarInfoResource::CarCount;++i)
+        if(cars.Car(i).name==car.presentationName){source=static_cast<int32_t>(i);break;}
+    const auto description=static_cast<uint32_t>(worldSpeechConvertCarTypeToDescription(source));
+    if(!description)return WORLD_SPEECH_SUPPRESSED;
+    const auto hasDescription=[&](uint16_t id) {
+        const auto* bank=spchBankGet(&engine->banks,spchBankFind(&engine->banks,id));
+        if(!bank)return false;
+        for(uint32_t i=0;i<bank->bytes[5];++i) {
+            SpeechSample sample{};
+            if(spchUnpackSample(bank,static_cast<int32_t>(i),&sample) && sample.bytes &&
+               sample.parameterCount==1 && sample.parameters[0]<32 &&
+               (description&(uint32_t{1}<<sample.parameters[0])))return true;
+        }
+        return false;
+    };
+    // Authored English BAN identities: carDescript=0283, HP=02B8,
+    // CopCarDescript=0348. Matching includes the actual sample attribute.
+    const bool police=car.bodyCategory==1 && cars.Car(static_cast<std::size_t>(source)).bodyCategory==1;
+    if(police) {
+        if(!hasDescription(0x0348))return WORLD_SPEECH_SUPPRESSED;
+        (void)spchAddEventV(engine,0xd3,&description,1);
+    }else {
+        const bool nfs=car.pursuitConfiguration && hasDescription(0x02b8);
+        if(!nfs && !hasDescription(0x0283))return WORLD_SPEECH_SUPPRESSED;
+        // The PC Spider HP also uses the ordinary description (PC car53).
+        // Its release donor is Challenge Version; that is a different car.
+        const uint32_t parameters[]{nfs?1u:0u,description};
+        (void)spchAddEventV(engine,0x92,parameters,2);
+    }
+    return engine->operationResult==SPEECH_DATABASE_OK ? WORLD_SPEECH_OK:WORLD_SPEECH_INVALID_BINDING;
+}
+}
 
 // PAL223528..22358C. The result is an authored bit category, not a speed.
 int32_t worldSpeechConvertSpeed(float speed)

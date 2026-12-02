@@ -40,6 +40,16 @@ typedef struct CarRecoveryGroup {
     float minimumRouteDistance;
     float maximumRouteDistance;
     uint32_t laneProperties[21][11];
+    /* Immutable host view identity: native23 dense PC ground pose IDs.
+     * Not an original group flag or an extra serialized gameplay field. */
+    int32_t sourceDenseGround;
+    int32_t nativePreparedPaths;
+    /* Source activation eligibility for this complete traffic chain. Host-only;
+     * native spawn flags and recorded group/pose identities are unchanged. */
+    int32_t nativeTrafficPlacementEligible;
+    /* Explicit PC-map V4 profile table, admitted only for native30+ input.
+     * Immutable resource capability; lane choice stays in DrivingLocation. */
+    int32_t nativeAuthoredTrafficProfiles;
 } CarRecoveryGroup;
 
 typedef struct CarRecoveryConnection {
@@ -59,6 +69,9 @@ typedef struct CarRecoveryPointRegistry {
     int32_t reverse;
     CarRecoveryConnection* connections;
     size_t connectionCount;
+    /* Immutable source-node mapping owned by CarRecoveryData. */
+    const CarRecoveryPose* const* sourceAnchors;
+    size_t sourceAnchorCount;
 } CarRecoveryPointRegistry;
 
 typedef struct CarRecoverySelection {
@@ -73,6 +86,8 @@ int32_t carRecoveryGroupContainsRouteDistance(const CarRecoveryGroup* group, flo
 
 float carRecoveryDistance(const TrackRoute* route, const CarRecoveryPose* pose,
                            const float point[2], float routeDistance);
+// The caller supplies XYZ when selecting a layered road with this flag.
+enum { CAR_RECOVERY_USE_ELEVATION = 64u };
 const CarRecoveryPose* carRecoveryFindInGroup(const CarRecoveryPointRegistry* registry,
                                              const CarRecoveryGroup* group,
                                              const float point[2], float maximumDistance,
@@ -109,6 +124,11 @@ const CarRecoveryPose* carRecoveryAdjacentPose(const CarRecoveryGroup* group,
     const CarRecoveryPose* pose,int32_t forward);
 /* Native validation of route ownership; -1 for a stale/foreign point. */
 int32_t carRecoveryOwnedPoseIndex(const CarRecoveryGroup* group,const CarRecoveryPose* pose);
+/* Exact logical raw PCR alias in the selected resource-owned native view.
+ * Original source positions remain exact anchors; native subdivision adds
+ * intermediate points, so source/native ordinals can differ. */
+const CarRecoveryPose* carRecoverySourceAnchor(const CarRecoveryPointRegistry* registry,
+    int32_t groupId,int32_t sourceNode);
 /* -1 when a cached branch belongs to another or retired route table. */
 int32_t carRecoveryOwnedConnectionIndex(const CarRecoveryPointRegistry* registry,
                                         const CarRecoveryConnection* connection);
@@ -129,7 +149,8 @@ int32_t carRecoveryFindFollowingBranches(const CarRecoveryPointRegistry* registr
 void driverRoadPointPosition(const CarRecoveryPose* pose, float output[4],
                               float along, float across);
 void driverRoadReversePose(CarRecoveryPose* pose, float routeLength);
-int32_t driverRoadSelectionValid(const CarRecoverySelection* selection);
+int32_t driverRoadSelectionValid(const CarRecoverySelection* selection,
+    const CarRecoveryPointRegistry* registry);
 CarDriverResult driverRoadNextPose(const CarRecoveryPointRegistry* registry, CarRecoverySelection* selection);
 CarDriverResult driverRoadAdvanceSelection(const CarRecoveryPointRegistry* registry, CarRecoverySelection* selection);
 CarDriverResult driverRoadPrepareConnections(CarRecoveryPointRegistry* registry);
@@ -250,7 +271,8 @@ namespace hp2 {
 
 class CarRecoveryData final {
 public:
-    CarRecoveryData(const std::vector<std::uint8_t>& track, const TrackRoute* route, bool reverse);
+    CarRecoveryData(const std::vector<std::uint8_t>& track, const TrackRoute* route, bool reverse,
+        const NativeTrackWorldFrame& frame={});
     CarRecoveryData(const CarRecoveryData&) = delete;
     CarRecoveryData& operator=(const CarRecoveryData&) = delete;
     CarRecoveryData(CarRecoveryData&&) = delete;
@@ -265,6 +287,7 @@ private:
     std::vector<CarRecoveryGroup> groups_;
     std::vector<std::vector<CarRecoveryPose>> poses_;
     std::vector<CarRecoveryConnection> connections_;
+    std::vector<const CarRecoveryPose*> sourceAnchors_;
 };
 
 } // namespace hp2

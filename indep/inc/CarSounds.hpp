@@ -32,6 +32,7 @@ void carSoundSetSurfaceLevel(CarSoundState* sound, int32_t channel, int32_t leve
 #include "bsound/include/bSample.h"
 #include "bsound/include/bVoice.h"
 #include <array>
+#include <vector>
 #include <cstdint>
 #include <chrono>
 #include <memory>
@@ -162,7 +163,9 @@ struct SoundDriverState {
     // SED's event4 callback. It is independent of audioSystemEnabled and
     // the language manager's textEnabled flag.
     int32_t speechEnabled{1};
-    std::array<SoundRegionRecord,4> regions{};
+    // Original four entries remain the retail domain. An explicit imported
+    // track audio provider can append its separately owned native bank.
+    std::vector<SoundRegionRecord> regions = std::vector<SoundRegionRecord>(4);
     int32_t commonRegionLoaded{};
     SoundRegionCompletion completion{};
     hp2::frontend::ApplicationFrontendFlow* completionFlow{};
@@ -188,6 +191,8 @@ struct SoundDriverState {
     std::size_t jukeboxMetadataCount{};
 };
 extern SoundDriverState soundDriverState;
+const char* soundScapeImportedBankName() noexcept;
+const char* soundScapeImportedImpactBankName() noexcept;
 WorldAudioResult soundPlayTimerCountdown(WorldAudioRequestQueue* audio,
     const int32_t* remainingTicks);
 

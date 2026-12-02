@@ -52,6 +52,17 @@ typedef struct ChopperEffectInstance {
     uint32_t randomState;
     float cycleRemaining;
     float emissionRemainder;
+    // Optional PC MPB clock. The existing emitter/pool remains the owner.
+    float sourceCycleElapsed;
+    int32_t sourceCycleActive;
+    // PCP1 compartment managers are live only in the player's PCW window.
+    int32_t sourceOwnerInactive;
+    // Hidden waterfall preparation is distinct from the visible PCW owner.
+    int32_t sourceWarmAllowed;
+    uint32_t sourcePrewarmRemaining;
+    // Native presentation blend at a real PCW owner transition. Independent
+    // of source particle age/physics and the presentation frame rate.
+    float sourceVisibilityOpacity;
     float carVelocity[4];
     int32_t suppressParticles;
     /* Native lifetime binding of the original handler list. All handlers
@@ -126,6 +137,23 @@ typedef struct WorldParticleCycle {
     float variation;
 } WorldParticleCycle;
 
+/* Explicit PCP1 authoring extension. Every value comes from MPB7 type/owner
+ * records and EAGL LOD data; retail35021 never creates this descriptor. */
+typedef struct WorldParticleSourceDefinition {
+    uint32_t sourceCompartment;
+    int32_t cycleMode;
+    float lifetimeMinimum,lifetimeMaximum;
+    float onMinimum,onMaximum,offMinimum,offMaximum;
+    float period;
+    float width[2],height[2],initialScale[2],finalScale[2];
+    float rotation[2],rotationRate[2];
+    float direction[3],coneRange,spawnRadius[2],initialSpeed[2];
+    float acceleration[3],damping;
+    uint8_t colors[3][4];
+    float farFadeIn,farFadeOut;
+    int32_t waterfallPrewarm;
+} WorldParticleSourceDefinition;
+
 /* Decoded CPU parameters. Authored records are never overlaid on host
  * pointers or used as native linked-list nodes. */
 typedef struct WorldParticleDefinition {
@@ -168,6 +196,7 @@ typedef struct WorldParticleDefinition {
     float controlSizes[4];
     float controlRotations[4];
     struct WorldParticleDefinition* nextDefinition;
+    const WorldParticleSourceDefinition* source;
 } WorldParticleDefinition;
 
 typedef struct WorldParticle {
@@ -181,6 +210,12 @@ typedef struct WorldParticle {
     int8_t direction[3];
     float position[3];
     int32_t occupied;
+    // Source PC particles retain floating velocity and independent lifetime/
+    // billboard dimensions. The packed PAL polar state above stays unchanged.
+    float sourceAge,sourceLifetime;
+    float sourceVelocity[3];
+    float sourceWidth,sourceHeight,sourceWidthDelta,sourceHeightDelta;
+    float sourceRotation,sourceAngularVelocity;
 } WorldParticle;
 
 struct WorldParticleGroup {
@@ -206,7 +241,9 @@ struct WorldParticleSystem {
     size_t particleCapacity;
     WorldParticleGroup* groupStorage;
     size_t groupCapacity;
-    const struct WorldParticleSystem* sharedPoolPeer;
+    // Same physical pool, two borrowed lists. Native births may retire a
+    // hidden prepared waterfall from either real owner before dropping FX.
+    struct WorldParticleSystem* sharedPoolPeer;
     uint32_t* randomState;
     const CarCinematicServices* cameras;
     float interestPoints[3][4];
@@ -230,6 +267,10 @@ struct WorldParticleSystem {
     size_t nextParticleSlot;
     size_t nextGroupSlot;
     float stepMilliseconds;
+    double sourceStepRemainder;
+    uint32_t sourceEmitterCount;
+    uint32_t sourcePrewarmLastSteps,sourcePrewarmPeakSteps;
+    uint64_t sourcePrewarmSteps,sourcePrewarmDeferred,sourcePrewarmReclaims;
     WorldServicesResult result;
     // Original AcidEffectSystem+40/+4D editor filter; constructor127418
     // initializes both to zero. Selection is borrowed, never dereferenced.
@@ -245,6 +286,10 @@ WorldServicesResult worldParticlesAddEmitter(WorldParticleSystem* system, Choppe
 void worldParticlesRemoveEmitter(WorldParticleSystem* system, ChopperEffectInstance* emitter);
 void worldParticlesUpdateInterestPoints(WorldParticleSystem* system);
 void worldParticlesDisposeGroup(WorldParticleSystem* system, WorldParticleGroup* group);
+/* PC track_step advances current/previous/next compartment particle managers.
+ * Borrow the physical player occurrences; unloading retires their live groups. */
+void worldParticlesUpdateSourceOwners(WorldParticleSystem* system,
+    const struct TerrainSurface* const* owners, size_t count);
 /* PAL1276A8 AcidEffectSystem::KillAllActiveEffects. Active groups and their
  * particles are retired; authored auto emitters remain registered in FX. */
 void worldParticlesKillAllActiveEffects(WorldParticleSystem* system);
@@ -261,6 +306,7 @@ int32_t worldParticleHermiteBasis(float output[16], const float values[16], cons
 #include <memory>
 #include <string>
 #include <vector>
+#include "indep/inc/Track.hpp"
 
 struct EditorMarkerTexture;
 
@@ -273,7 +319,7 @@ class AcidFXRuntime;
 class ChopperEffectData final {
 public:
     explicit ChopperEffectData(const std::vector<std::uint8_t>& global,
-        const ChopperEffectData* sharedDefinitions=nullptr);
+        const ChopperEffectData* sharedDefinitions=nullptr,const NativeTrackWorldFrame& frame={});
     ~ChopperEffectData();
     ChopperEffectData(const ChopperEffectData&) = delete;
     ChopperEffectData& operator=(const ChopperEffectData&) = delete;
@@ -298,6 +344,7 @@ private:
     std::map<std::uint32_t, std::vector<const ChopperEffectTemplate*>> members_;
     std::vector<ChopperEffectGroup> groups_;
     std::map<std::uint32_t, WorldParticleDefinition> particleDefinitions_;
+    std::map<std::uint32_t, WorldParticleSourceDefinition> sourceParticleDefinitions_;
     WorldParticleDefinition* firstDefinition_{};
     WorldParticleDefinition* lastDefinition_{};
     // PAL127078 walks35021 definitions and refreshes their+14 texture cell.
@@ -317,6 +364,10 @@ struct WorldParticleRenderSummary {
 // Source RenderEffects128DA0. It borrows the one current particle/catalogue
 // owner and copies its already-quantized draw arguments into this frame.
 WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& system,
+    const ChopperEffectData& catalogue,const CarCinematicScreen& view,EcstasyFrame& frame);
+// Explicit source PC billboards follow the completed native car alpha stage.
+// Retail RenderEffects remains in its original stage and never draws PCP1.
+WorldParticleRenderSummary RenderSourceWorldParticles(const WorldParticleSystem& system,
     const ChopperEffectData& catalogue,const CarCinematicScreen& view,EcstasyFrame& frame);
 
 /* Application-lifetime Windows storage for the three afxInit pools. The

@@ -2,8 +2,21 @@
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/Car.hpp"
 #include "indep/inc/eMath.hpp"
+#include "indep/inc/World.hpp"
+#include "indep/inc/CarInfo.hpp"
+#include "indep/inc/DrivingChoice.hpp"
+#include <algorithm>
+#include <limits>
 #include <math.h>
 #include <string.h>
+
+static bool copDriverUsesSourceGeometry(const CopDriver* driver)
+{
+    const auto* route=driver->base.movement->bindings.route;
+    return route && (route->sourceRoadFlags&2u) &&
+        ((driver->sourcePolicy && !route->nativePreparedPaths) ||
+         (route->nativePreparedPaths && route->nativePreparedInputVersion>=58u));
+}
 
 int32_t copDriverLookAhead(float output[2],float* lateralError,const DriverCommand* command,
     const float position[2],const float offset[2],float distance)
@@ -79,6 +92,48 @@ int32_t copDriverLookAhead(float output[2],float* lateralError,const DriverComma
     output[0]=command->points[fallback].position[0];
     output[1]=command->points[fallback].position[1];
     return 0;
+}
+
+static int32_t copDriverLookAheadOwned(const CopDriver* driver,float output[2],float* lateralError,
+    const DriverCommand* command,const float position[3],const float offset[2],float distance)
+{
+    const auto* movement=driver->base.movement;
+    if(!copDriverUsesSourceGeometry(driver) || command->count<2)
+        return copDriverLookAhead(output,lateralError,command,position,offset,distance);
+    // The PAL reverse scan assumes a short dense road window. Sparse PC
+    // commands can span hundreds of metres and overlap a later segment's
+    // infinite cross-section. Select the nearest finite source segment in
+    // 3D first, then retain the original planar distance and offset policy.
+    DriverCommand projected=*command;VehicleState query=*movement->bindings.state;
+    query.position=const_cast<float*>(position);float origin[4];
+    driverCommandImportedTrafficPointAtDistance(&projected,&query,
+        movement->bindings.environment->clock->worldTimer,0,origin);
+    output[0]=origin[0];output[1]=origin[1];
+    float previous[2]{origin[0],origin[1]},direction[2]{};
+    for(int32_t index=std::max(1,projected.closestPoint);index>0;--index) {
+        const auto* a=command->points[index-1].position;const auto* b=command->points[index].position;
+        const float length=std::hypot(b[0]-a[0],b[1]-a[1]);
+        if(length>0){direction[0]=(b[0]-a[0])/length;direction[1]=(b[1]-a[1])/length;break;}
+    }
+    for(int32_t index=projected.closestPoint;index<command->count;++index) {
+        const auto* next=command->points[index].position;
+        const float dx=next[0]-previous[0],dy=next[1]-previous[1];
+        const float length=std::hypot(dx,dy);
+        if(length>0) {
+            direction[0]=dx/length;direction[1]=dy/length;
+            if(distance<=length) {
+                output[0]=previous[0]+direction[0]*distance;
+                output[1]=previous[1]+direction[1]*distance;
+                break;
+            }
+            distance-=length;
+        }
+        previous[0]=output[0]=next[0];previous[1]=output[1]=next[1];
+    }
+    output[0]+=direction[0]*offset[0]+direction[1]*offset[1];
+    output[1]+=direction[1]*offset[0]-direction[0]*offset[1];
+    *lateralError=std::fabs((position[0]-output[0])*direction[1]-(position[1]-output[1])*direction[0]);
+    return 1;
 }
 
 void copDriverPointFromEnd(float output[2],const DriverCommand* command,const float offset[2])
@@ -170,7 +225,42 @@ void copDriverSnapshot(CopDriver* driver,ReplaySnapshot* snapshot)
     replaySnapshotMoveFloat(snapshot,&driver->targetSpeed);
     replaySnapshotMoveData(snapshot,driver->lookAhead,8,-1,0);
     replaySnapshotMoveInteger(snapshot,&driver->entryIndex,1);
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=22u) {
+        replaySnapshotMoveData(snapshot,&driver->sourcePolicy,1,4,0);
+        if(driver->sourcePolicy<0 || driver->sourcePolicy>1 ||
+            (driver->sourcePolicy && (!(driver->base.movement->bindings.route->sourceRoadFlags&2u) ||
+                driver->base.movement->bindings.route->nativePreparedPaths)))
+            snapshot->result=REPLAY_SNAPSHOT_UNRESOLVED_REFERENCE;
+    } else if(snapshot->restoring)driver->sourcePolicy=0;
+    else if(driver->sourcePolicy)snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;
     replaySnapshotEndSection(snapshot);
+}
+
+namespace {
+// Private catalogue IDs retain their own physics. These two original police
+// policy tables use the closest released police performance, never an addon ID.
+int32_t policePrototype(const CarMovement* movement,int32_t modelCode) {
+    if(modelCode>=static_cast<int32_t>(hp2::CarInfoResource::CarCount)) {
+        hp2::Require(movement && movement->frame && movement->frame->environment.world,
+            "Additional police movement has no actual world catalogue");
+        const auto& bindings=hp2::WorldCarBindings(*movement->frame->environment.world);
+        hp2::Require(bindings.render && bindings.render->cars,"Additional police movement lost its catalogue");
+        const auto& cars=*bindings.render->cars;const auto& selected=cars.Car(static_cast<std::size_t>(modelCode));
+        hp2::Require(selected.bodyCategory==1,"A non-police vehicle entered police movement");
+        double best=std::numeric_limits<double>::max();
+        for(std::size_t index=0;index<hp2::CarInfoResource::CarCount;++index) {
+            const auto& reference=cars.Car(index);if(reference.bodyCategory!=1)continue;
+            const auto speed=(selected.performance.maximumSpeed-reference.performance.maximumSpeed)/100.0;
+            double distance=speed*speed;
+            for(std::size_t sample=0;sample<CAR_PERFORMANCE_SAMPLES;++sample) {
+                const auto difference=(selected.performance.samples[sample]-reference.performance.samples[sample])/10.0;
+                distance+=difference*difference/CAR_PERFORMANCE_SAMPLES;
+            }
+            if(distance<best){best=distance;modelCode=static_cast<int32_t>(index);}
+        }
+    }
+    return modelCode;
+}
 }
 
 // CopDriver allocation and control use typed PC owners.
@@ -178,7 +268,7 @@ CarDriverResult copDriverInitialize(CopDriver* driver,CarMovement* movement,Purs
 {
     if(!driver||!movement||!movement->bindings.controls||!pursuit)return CAR_DRIVER_INVALID_BINDING;
     int32_t routeClass;
-    switch(movement->info.modelCode){
+    switch(policePrototype(movement,movement->info.modelCode)){
     case 4:routeClass=4;break;
     case 31:routeClass=3;break;
     case 32:routeClass=0;break;
@@ -204,7 +294,14 @@ CarDriverResult copDriverInitialize(CopDriver* driver,CarMovement* movement,Purs
     driver->entryIndex=-1;
     driver->targetSpeed=29.056772232055664f;
     driver->routeClassLimit=routeClass;
+    driver->sourcePolicy=(movement->bindings.route->sourceRoadFlags&2u) &&
+        !movement->bindings.route->nativePreparedPaths?1:0;
     return CAR_DRIVER_OK;
+}
+
+void copDriverDispose(CopDriver* driver)
+{
+    driverPreparedRoadSpeedsDispose(driver->preparedRoadSpeeds);driver->preparedRoadSpeeds=nullptr;
 }
 
 int32_t copDriverCheckStall(CopDriver* driver,float elapsed)
@@ -251,7 +348,7 @@ void copDriverSelectTargetPoint(CopDriver* driver,float output[2])
             const float second=y*pose->direction[0];
             offset[1]=first-second;
         }
-        copDriverLookAhead(output,&error,&driver->command,position,offset,20.0f);
+        copDriverLookAheadOwned(driver,output,&error,&driver->command,position,offset,20.0f);
     }else{
         driver->commandFromTarget=1;
         const float x=ownPosition[0]-targetPosition[0];
@@ -263,7 +360,7 @@ void copDriverSelectTargetPoint(CopDriver* driver,float output[2])
             copDriverPointFromEnd(output,&entry->group->recentTargetPath,entry->targetOffset);
         }else{
             driverCommandCopy(&driver->command,&entry->group->targetPath);
-            copDriverLookAhead(output,&error,&entry->group->targetPath,ownPosition,entry->targetOffset,20.0f);
+            copDriverLookAheadOwned(driver,output,&error,&entry->group->targetPath,ownPosition,entry->targetOffset,20.0f);
         }
     }
 }
@@ -428,6 +525,54 @@ static void setHeadingTarget(CopDriver* driver,const PursuitCollisionEntry* entr
     mover->targetSpeed=speed;
 }
 
+static void copDriverSourceCorridor(CopDriver* driver,float wantedSpeed)
+{
+    if(!copDriverUsesSourceGeometry(driver) ||
+       !driver->pursuit || !driver->pursuit->manager)return;
+    auto* movement=driver->base.movement;TrackSourcePathState path;
+    if(!carDriverSourcePath(movement->bindings.owner->Driver(),&path))return;
+    DriverSourcePathView view{};if(!trackSourcePathView(&path,&view))return;
+    struct PursuitView {
+        DriverSourcePathView source;
+        const CarMovement* target;
+    } pursuitView{view,nullptr};
+    if(driver->drivingMode==3 && driver->entryIndex>=0 &&
+        static_cast<size_t>(driver->entryIndex)<driver->pursuit->entryCount) {
+        const auto* entry=driver->pursuit->entries[driver->entryIndex];
+        if(entry && entry->group)pursuitView.target=entry->group->target;
+    }
+    view.context=&pursuitView;
+    view.sample=[](const void* context,int32_t offset,DriverSourceRoadSample* sample)->int32_t {
+        const auto* borrowed=static_cast<const PursuitView*>(context);
+        return borrowed->source.sample(borrowed->source.context,offset,sample);
+    };
+    view.neighboringSection=[](const void* context,const CarMovement* other)->int32_t {
+        const auto* borrowed=static_cast<const PursuitView*>(context);
+        if(other==borrowed->target)return 0; // Native pursuit destination is not an avoidance obstacle.
+        return !borrowed->source.neighboringSection ||
+            borrowed->source.neighboringSection(borrowed->source.context,other);
+    };
+    DriverSourceRoadSample sample{};if(!trackSourcePathTarget(&path,movement->bindings.state->position,20,&sample))return;
+    DriverSourceCorridorRequest request{};request.movement=movement;
+    request.simulation=driver->pursuit->manager->simulation;request.path=&view;
+    request.wanted[0]=driver->lookAhead[0];request.wanted[1]=driver->lookAhead[1];request.wanted[2]=sample.preferredCenter[2];
+    request.wantedSpeed=wantedSpeed;request.horizon=5;
+    request.bestPenalty=3;request.wallsPenalty=-30;request.sidePenalty=1;
+    request.bodyPenalty=-20;request.carPenalty=-7;request.sideRestrictionPenalty=-10;
+    request.nearCarMargin=movement->bindings.state->forwardSpeed*.1f*.44703f;
+    const auto* world=request.simulation?request.simulation->world:nullptr;
+    request.sideEnabled=world && world->totalCars>world->thirdGroupEnd;
+    // Native spike damage also admits police cars. The modern PC path must
+    // score that live navigation hazard; deployment, damage and pursuit
+    // actions retain their PS2 owners. Older input keeps its old adapter.
+    request.spikesEnabled=movement->bindings.route->nativePreparedPaths &&
+        movement->bindings.route->nativePreparedInputVersion>=58u;
+    DriverSourceCorridorResult result{};(void)driverLaneSourceCorridor(&request,&result);
+    if(!movement->bindings.route->nativePreparedPaths || result.requiresPhysical) {
+        driver->lookAhead[0]=result.target[0];driver->lookAhead[1]=result.target[1];
+    }
+}
+
 void copDriverThink(CopDriver* driver,float elapsed)
 {
     driverRouteAdvance(&driver->base,elapsed);
@@ -460,7 +605,8 @@ void copDriverThink(CopDriver* driver,float elapsed)
     case 2:{
         float error;
         mover->mode=0;
-        copDriverLookAhead(driver->lookAhead,&error,&driver->command,movement->bindings.state->position,entry->targetOffset,20.0f);
+        copDriverLookAheadOwned(driver,driver->lookAhead,&error,&driver->command,movement->bindings.state->position,entry->targetOffset,20.0f);
+        copDriverSourceCorridor(driver,driver->targetSpeed);
         mover->targetHeading=headingTo(movement->bindings.state->position,driver->lookAhead);
         mover->accelerationLimit=4.0f;mover->targetSpeed=driver->targetSpeed;
         break;
@@ -473,7 +619,7 @@ void copDriverThink(CopDriver* driver,float elapsed)
         const float targetSpeed=targetState->speed;
         copDriverSelectTargetPoint(driver,driver->lookAhead);
         if(driver->base.result!=CAR_DRIVER_OK)return;
-        const float difference[2]={driver->lookAhead[0]-vehicle->position[0],driver->lookAhead[1]-vehicle->position[1]};
+        float difference[2]={driver->lookAhead[0]-vehicle->position[0],driver->lookAhead[1]-vehicle->position[1]};
         const float distance=distanceXY(vehicle->position,targetState->position);
         const float first=targetState->velocity[0]*vehicle->velocity[0];
         const float second=targetState->velocity[1]*vehicle->velocity[1];
@@ -481,6 +627,13 @@ void copDriverThink(CopDriver* driver,float elapsed)
             mover->mode=1;
             setVelocityTarget(driver,entry,difference);
         }else setHeadingTarget(driver,entry,distance,targetSpeed);
+        if(copDriverUsesSourceGeometry(driver)) {
+            const float wanted=mover->mode==1?std::hypot(mover->targetVelocity[0],mover->targetVelocity[1]):mover->targetSpeed;
+            copDriverSourceCorridor(driver,wanted);
+            difference[0]=driver->lookAhead[0]-vehicle->position[0];difference[1]=driver->lookAhead[1]-vehicle->position[1];
+            if(mover->mode==1)setVelocityTarget(driver,entry,difference);
+            else mover->targetHeading=headingTo(vehicle->position,driver->lookAhead);
+        }
         break;
     }
     case 4:
@@ -488,7 +641,7 @@ void copDriverThink(CopDriver* driver,float elapsed)
         if(driver->reverseSeconds<0.0f){driver->drivingMode=driver->previousMode;return;}
         if(driver->previousMode==2){
             float error;
-            copDriverLookAhead(driver->lookAhead,&error,&driver->command,movement->bindings.state->position,entry->targetOffset,20.0f);
+            copDriverLookAheadOwned(driver,driver->lookAhead,&error,&driver->command,movement->bindings.state->position,entry->targetOffset,20.0f);
         }else if(driver->previousMode==3)copDriverSelectTargetPoint(driver,driver->lookAhead);
         mover->mode=0;
         mover->targetHeading=headingTo(movement->bindings.state->position,driver->lookAhead);
@@ -496,12 +649,34 @@ void copDriverThink(CopDriver* driver,float elapsed)
         break;
     default:break;
     }
+    if(driver->preparedRoadSpeeds && (driver->drivingMode==2 || driver->drivingMode==3)){
+        const auto* group=driverRouteCurrentGroup(&driver->base);
+        // The released pursuit speed lookup above indexes vehicle classes,
+        // while the prepared geometry indexes pairs of driving lines per
+        // class. A class number is not a line number: class1 would otherwise
+        // bake its corner limit on class0's alternative line. Keep the native
+        // class speed lookup separate and use that class's normal road goal
+        // for its derived corner input, in the actual direction of travel.
+        const auto* speedOwner=driver->drivingMode==3 && entry->group?entry->group->target:movement;
+        const int speedClass=std::min(driver->routeClassLimit,speedOwner->info.routeVehicleClass);
+        int lane=driverAILaneForClass(1,speedClass);
+        const auto* pose=driver->base.recovery.recoveryPose;
+        if(pose && movement->bindings.state->velocity[0]*pose->direction[0]+
+            movement->bindings.state->velocity[1]*pose->direction[1]<0)lane+=10;
+        const float wanted=mover->mode==1?std::hypot(mover->targetVelocity[0],mover->targetVelocity[1]):mover->targetSpeed;
+        const float allowed=driverPreparedRoadSpeed(driver->preparedRoadSpeeds,group,
+            pose,lane,wanted);
+        if(mover->mode==1 && wanted>0){const float scale=allowed/wanted;
+            mover->targetVelocity[0]*=scale;mover->targetVelocity[1]*=scale;
+        }else mover->targetSpeed=allowed;
+    }
 }
 
 // Remaining CopMover bodies: complete PAL1A0DD8/1A0EA0/1A1030/1A1BD0.
 // Private C helpers below only factor regions of the original Move body.
 void copMoverSetAccelerationLimit(CopMover* mover, int32_t modelCode)
 {
+    modelCode=policePrototype(mover->movement,modelCode);
     switch (modelCode) {
     case 4: mover->accelerationLimit = 11.25f; break;
     case 31: mover->accelerationLimit = 12.75f; break;
@@ -515,7 +690,7 @@ int32_t copMoverInitialize(CopMover* mover, CarMovement* movement)
     if (!movement->bindings.pursuit || movement->bindings.pursuit->severity<0 ||
         movement->bindings.pursuit->severity>2) return 0;
     const int32_t model = movement->info.modelCode;
-    if (model != 4 && (model < 31 || model > 34)) return 0;
+    if (movement->info.bodyCategory != 1) return 0;
     const VehicleState* state = movement->bindings.state;
     mover->movement = movement;
     memcpy(mover->velocity,state->velocity,3*sizeof(float));
@@ -563,11 +738,17 @@ static void alignToGround(CopMover* mover)
 {
     CarMovement* movement = mover->movement;
     VehicleState* state = movement->bindings.state;
+    auto* terrain=movement->bindings.environment->contact.terrain;
+    const auto* topology=terrain->topology;
+    const bool bodyWindow=topology->nativePreparedInputVersion>=54u && topology->importedBoundaryOrderCount &&
+        terrain->importedBoundaryOrdinal>=0 &&
+        static_cast<size_t>(terrain->importedBoundaryOrdinal)<topology->importedBoundaryOrderCount;
+    const auto elevation=bodyWindow?terrainSurfaceElevationInWindow:terrainSurfaceElevation;
     static const float offsets[5][2] = {{0,0},{1,0},{-1,0},{0,1},{0,-1}};
     float heights[5], maximum = -1000000.0f, minimum = 1000000.0f;
     for (int index = 0; index < 5; ++index) {
         const float point[4] = {offsets[index][0]+state->position[0], offsets[index][1]+state->position[1],state->position[2],0};
-        heights[index] = terrainSurfaceElevation(movement->bindings.environment->contact.terrain,point,NULL,NULL,NULL);
+        heights[index] = elevation(terrain,point,NULL,NULL,NULL);
         maximum = maximumFinite(maximum,heights[index]); minimum = minimumFinite(minimum,heights[index]);
     }
     if (fabsf(maximum-minimum) <= 2.0f) {
@@ -702,7 +883,13 @@ float copMoverMove(CopMover* mover,float elapsed)
     CarMovement* movement = mover->movement;
     VehicleState* state = movement->bindings.state;
     bool hasGround;
-    (void)terrainSurfaceElevation(movement->bindings.environment->contact.terrain,state->position,NULL,mover->groundNormal,&hasGround);
+    auto* terrain=movement->bindings.environment->contact.terrain;
+    const auto* topology=terrain->topology;
+    const bool bodyWindow=topology->nativePreparedInputVersion>=54u && topology->importedBoundaryOrderCount &&
+        terrain->importedBoundaryOrdinal>=0 &&
+        static_cast<size_t>(terrain->importedBoundaryOrdinal)<topology->importedBoundaryOrderCount;
+    const auto elevation=bodyWindow?terrainSurfaceElevationInWindow:terrainSurfaceElevation;
+    (void)elevation(terrain,state->position,NULL,mover->groundNormal,&hasGround);
     if (!hasGround) {
         mover->groundNormal[0] = mover->groundNormal[1] = 0.0f;
         mover->groundNormal[2] = 1.0f;

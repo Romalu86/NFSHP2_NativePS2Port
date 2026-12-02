@@ -164,12 +164,15 @@ WorldObjectDrawSummary RenderWorldObjects(WorldObjectRegistry& objects,
         ++observed.enabled;
         // WorldObject::Render1CD998 first uses radius20 and cutoff2, then
         // eModel::IsVisible10CEA8 on the original (pre-animation) transform.
-        if(ecstasyViewNativePositionPixelSize(&view,transform+12,20.0f,0)<2)continue;
         const auto* solid=object->model.solid;
         if(!solid)continue;
+        const bool sourceModel=solid->geometry && !solid->geometry->strips.empty() &&
+            solid->geometry->strips.front().pcTrack!=nullptr;
+        if(!sourceModel && ecstasyViewNativePositionPixelSize(&view,transform+12,20.0f,0)<2)continue;
         float toScreenClip[16];
         ecstasyViewLocalToScreenClip(&view,toScreenClip,transform);
-        if(!ecstasyClassifyBounds(solid->minimum,solid->maximum,toScreenClip))continue;
+        const auto classify=sourceModel?ecstasyClassifySourceBounds:ecstasyClassifyBounds;
+        if(!classify(solid->minimum,solid->maximum,toScreenClip))continue;
         // +10 requests the original local lighting context. It is independent
         // of alpha sorting and uses the same retained model and frame matrix.
         std::optional<SceneLightContext> lighting;

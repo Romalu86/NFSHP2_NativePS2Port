@@ -698,6 +698,18 @@ void carCameraTerrainOffset(const CarChaseCamera* camera, TerrainSurface* surfac
         carChaseCameraTerrainClearance(camera),first,second,offset);
 }
 
+static void carCameraBorrowTerrainWindow(TerrainSurface* surface,const CarMovement* movement)
+{
+    if(!surface || !surface->topology->importedBoundaryOrderCount || !movement || !movement->bindings.environment)return;
+    const auto* owner=movement->bindings.environment->contact.terrain;
+    if(!owner || owner->topology!=surface->topology)return;
+    if(surface->importedBoundaryOrdinal!=owner->importedBoundaryOrdinal || surface->importedGroundLayer!=owner->importedGroundLayer)
+        surface->lastGround=nullptr;
+    surface->importedBoundaryOrdinal=owner->importedBoundaryOrdinal;
+    surface->importedBoundaryForward=owner->importedBoundaryForward;
+    surface->importedGroundLayer=owner->importedGroundLayer;
+}
+
 void carCameraTerrainOffsetWithClearance(TerrainSurface* surface,
     const int8_t ignoredMaterials[33],float cameraClearance,
     const float first[4],const float second[4],float offset[4])
@@ -710,21 +722,27 @@ void carCameraTerrainOffsetWithClearance(TerrainSurface* surface,
     for (;;) {
         for (int axis = 0; axis < 4; ++axis) point[axis] = second[axis] + correction[axis];
         float sum[4] = {0,0,0,0};
-        int32_t contacts = 0;
-        for (size_t index = 0; index < surface->polygonCount; ++index) {
-            const TerrainPolygon* polygon = surface->polygons[index];
-            if (ignoredMaterials[polygon->materialIndex]) continue;
+        struct Query {const int8_t* ignored;const float* point;float clearance;float* sum;int32_t contacts=0;};
+        Query query{ignoredMaterials,point,cameraClearance,sum};
+        const auto visit=[](const TerrainPolygon* polygon,void* context) {
+            auto& q=*static_cast<Query*>(context);
+            if (q.ignored[polygon->materialIndex]) return true;
             float distance;
-            if (!terrainPolygonContains(polygon, point, &distance)) continue;
+            if (!terrainPolygonContains(polygon, q.point, &distance)) return true;
             const float clearance = polygon->flags & 2u ?
-                cameraClearance : 0.699999988079071f;
+                q.clearance : 0.699999988079071f;
             if (0.0f <= distance && distance < clearance) {
                 const float penetration = clearance - distance;
                 for (int axis = 0; axis < 4; ++axis)
-                    sum[axis] = polygon->plane[axis] * penetration + sum[axis];
-                ++contacts;
+                    q.sum[axis] = polygon->plane[axis] * penetration + q.sum[axis];
+                ++q.contacts;
             }
-        }
+            return true;
+        };
+        float minimum[4],maximum[4];vectorBoundsFromPoint3(minimum,maximum,point);
+        terrainBoundsExpandRadius3(minimum,maximum,point,maximumFinite(cameraClearance,0.699999988079071f));
+        terrainSurfaceVisitQueryPolygons(surface,first,minimum,maximum,visit,&query);
+        const int32_t contacts=query.contacts;
         if (!contacts) break;
         const float inverse = finiteRatio(1.0f, (float)contacts);
         for (int axis = 0; axis < 4; ++axis) correction[axis] = sum[axis] * inverse + correction[axis];
@@ -1325,6 +1343,7 @@ CarCinematicResult carChaseCameraAdvance(CarChaseCamera* camera)
             difference[axis] = state->position[axis] - eye[axis];
         }
         const float radius = chaseLengthThree(difference) * 0.5f + 1.0f;
+        carCameraBorrowTerrainWindow(&camera->surface,movement);
         terrainSurfaceUpdate(&camera->surface, middle, radius, state->velocity);
         vectorMatrixTransformPoint(carLocal, translated, state->position);
         float inverseX = finiteRatio(1.0f, carLocal[0]);
@@ -1463,6 +1482,7 @@ void carBumperCameraConstrain(CarBumperCamera* camera,float matrix[16])
     carCameraInvertRigidTransform(inverse,matrix);
     memcpy(eye,inverse+12,sizeof(eye));
     TerrainSurface surface;terrainSurfaceInitialize(&surface,camera->context.terrain);
+    carCameraBorrowTerrainWindow(&surface,camera->context.movement);
     float midpoint[4];
     for (int axis=0;axis<4;++axis)
         midpoint[axis]=vehicle->centerPosition[axis]*0.5f+eye[axis]*0.5f;

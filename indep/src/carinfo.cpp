@@ -36,6 +36,17 @@ void SnapshotDriverInfo(RaceDriverInfo& driver,ReplaySnapshot& snapshot,
     replaySnapshotMoveData(&snapshot,&driver.characterIndex,1,1,1);
     if (driver.characterIndex!=-1 && snapshot.restoring)
         driver.character=carDriverCharacterAt(&characters,driver.characterIndex);
+    if(snapshot.wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot.nativeStateVersion>=59u) {
+        replaySnapshotMoveData(&snapshot,&driver.nativePCNavigationProfile,1,1,0);
+        replaySnapshotMoveData(&snapshot,&driver.nativePCNavigationSkill,1,1,0);
+        const bool absent=!driver.nativePCNavigationProfile && !driver.nativePCNavigationSkill;
+        if(!absent && (driver.driverClass!=2 || !driver.nativePCNavigationProfile || !driver.nativePCNavigationSkill ||
+            raceDriverPCNavigationSkill(driver.nativePCNavigationProfile)!=driver.nativePCNavigationSkill)) {
+            snapshot.result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+    } else if(snapshot.restoring) {
+        driver.nativePCNavigationProfile=0;driver.nativePCNavigationSkill=0;
+    }
     replaySnapshotEndSection(&snapshot);
 }
 } // namespace hp2::frontend
@@ -249,8 +260,8 @@ void LoadChildren(CarInfoResource& owner, const std::vector<std::uint8_t>& data,
 }
 } // namespace
 
-CarInfoResource::CarInfoResource() : cars_(CarCount) {
-    cars_.reserve(NativeCarCapacity);
+CarInfoResource::CarInfoResource() : cars_(CarCount),appearance_(CarCount) {
+    cars_.reserve(NativeCarCapacity);appearance_.reserve(NativeCarCapacity);
     // Final PAL30D578: the two distinct full/short IDs are retained with the model key.
     // This owner is mutable; ELF write flags are not treated as immutability.
     languageInfo_={{
@@ -399,19 +410,58 @@ void CarInfoResource::InitCarInfo()
         if (!cars_[index].geometryPath.empty())(void)AvailableSkinCount(index);
 }
 
+static std::string PcCarBaseDisplayName(std::string value)
+{
+    // Asset titles from earlier converter versions may already carry either
+    // platform/edition suffix. The catalogue flags own those identities;
+    // remove only complete suffix tokens before applying the one UI policy.
+    for(bool changed=true;changed;) {
+        changed=false;
+        for(const char* suffix:{" (PC)"," PC"," NFS Edition",": NFS"," NFS"}) {
+            const auto length=std::strlen(suffix);
+            if(value.size()>=length && value.compare(value.size()-length,length,suffix)==0) {
+                value.resize(value.size()-length);changed=true;break;
+            }
+        }
+    }
+    return value;
+}
+
 const char* CarDefinition::GetShortName(const frontend::LanguageManager& language) const
 {
-    if(!nativeDisplayName.empty() && bodyCategory==2)return nativeDisplayName.c_str();
+    if(pcVehicle) {
+        Require(language.currentLanguage>=0 && language.currentLanguage<6,"PC compact name has no supported active locale");
+        auto& compact=pcCompactDisplayNames[static_cast<std::size_t>(language.currentLanguage)];
+        if(compact.empty()) {
+            if(bodyCategory==2)compact=PcCarBaseDisplayName(nativeDisplayName.empty()?name:nativeDisplayName);
+            else {Require(languageInfo,"PC short name has no canonical language descriptor");compact=PcCarBaseDisplayName(language.GetString(languageInfo->shortNameLanguageId));}
+            compact+=bodyCategory==0 && pursuitConfiguration?" NFS (PC)":" PC";
+        }
+        return compact.c_str();
+    }
     // The shipped language table has no traffic names. Its legacy fallback
     // points at the first racer; the native player option must identify the
     // actual selected traffic model instead of displaying that other car.
-    if(bodyCategory==2)return name.c_str();
+    if(bodyCategory==2)return nativeDisplayName.empty()?name.c_str():nativeDisplayName.c_str();
+    // Additional racers retain their presentation donor's original short
+    // language ID. Only imported PC models add their compact platform marker;
+    // the complete make/model/edition title still belongs to GetFullName.
     Require(languageInfo,"Car short name has no canonical language descriptor");
-    return language.GetString(languageInfo->shortNameLanguageId);
+    const auto* shortName=language.GetString(languageInfo->shortNameLanguageId);
+    return shortName;
 }
 
 const char* CarDefinition::GetFullName(const frontend::LanguageManager& language) const
 {
+    if(pcVehicle) {
+        Require(language.currentLanguage>=0 && language.currentLanguage<6,"PC full name has no supported active locale");
+        auto& full=pcFullDisplayNames[static_cast<std::size_t>(language.currentLanguage)];
+        if(full.empty()) {
+            full=PcCarBaseDisplayName(nativeDisplayName.empty()?name:nativeDisplayName);
+            full+=bodyCategory==0 && pursuitConfiguration?" NFS (PC)":" PC";
+        }
+        return full.c_str();
+    }
     if(!nativeDisplayName.empty())return nativeDisplayName.c_str();
     if(bodyCategory==2)return name.c_str();
     Require(languageInfo,"Car full name has no canonical language descriptor");
@@ -486,8 +536,7 @@ const CarDefinition& CarInfoResource::Find(const std::string& name) const {
 }
 
 bool CarInfoResource::IsAvailable(std::size_t modelCode) const {
-    return !Car(modelCode).geometryPath.empty() &&
-        (modelCode<CarCount || applicationNativeGameplay.restoredCarContent);
+    return !Car(modelCode).geometryPath.empty();
 }
 
 const CarDriverVisualVehicleInfo& CarInfoResource::VisualInfo(std::size_t modelCode) const {
@@ -508,6 +557,12 @@ const CarSkin* CarInfoResource::FindSkin(std::int32_t modelCode, std::int32_t sk
                                        bool allowFirstFallback) const noexcept {
     for (const auto& skin : skins_)
         if (skin.modelCode == modelCode && skin.skinNumber == skinNumber) return &skin;
+    // A PC addon can remove a duplicate paint during an update. An older
+    // profile must retain this car's material/texture owner, not skin zero
+    // from the original catalogue. Stock PAL fallback below is unchanged.
+    if(allowFirstFallback && modelCode>=0 && static_cast<std::size_t>(modelCode)<cars_.size() &&
+        cars_[static_cast<std::size_t>(modelCode)].pcVehicle)
+        for(const auto& skin:skins_)if(skin.modelCode==modelCode)return &skin;
     return allowFirstFallback && !skins_.empty() ? &skins_.front() : nullptr;
 }
 
@@ -540,10 +595,12 @@ bool CarInfoResource::WeightedPickRide(CarAppearanceSelection& output, std::int3
     const frontend::LanguageManager& language,bool allowNfsEdition,bool allowCutTraffic) const {
     Require(carsLoaded_, "Weighted car selection requires its canonical CarInfo owner");
     const std::int32_t category = parameters.selectedScenario / 10;
-    const std::int32_t weight = category == 6 ? 4 : category - 1;
+    const std::int32_t weight = parameters.nativeTrackWeightPlusOne ?
+        parameters.nativeTrackWeightPlusOne-1 : (category == 6 ? 4 : category - 1);
     Require(weight >= 0 && weight < 5, "Race selection has no valid authored car-weight column");
     const auto eligible = [&](const CarDefinition& car) {
         return car.bodyCategory == bodyCategory && IsAvailable(static_cast<std::size_t>(car.modelCode)) &&
+            !(car.originalModelCode>=0 && car.bodyCategory==0 && car.pursuitConfiguration && !allowNfsEdition) &&
             (routeVehicleClass == -1 || car.routeVehicleClass == routeVehicleClass) &&
             AvailableSkinCount(static_cast<std::size_t>(car.modelCode)) > 0;
     };
@@ -592,55 +649,179 @@ std::int32_t CarInfoResource::OriginalModel(std::size_t model) const {
 
 void CarInfoResource::LoadAdditionalCars(const std::vector<std::uint8_t>& package)
 {
-    Require(carsLoaded_ && skinsLoaded_ && cars_.size()==CarCount,
+    Require(carsLoaded_ && skinsLoaded_ && cars_.size()>=CarCount,
         "Restored content requires the unextended production catalogue");
     Require(package.size()>=24 && std::memcmp(package.data(),"RESTCARS",8)==0 &&
-        ReadU32(package.data()+8)==3,"Unsupported restored-content catalogue");
+        (ReadU32(package.data()+8)>=4 && ReadU32(package.data()+8)<=8),"Unsupported additional vehicle catalogue");
+    const auto modelCount=ReadU32(package.data()+12);
+    Require(!modelCount || package.size()>=32,"Additional vehicle record is truncated");
+    const auto firstModel=modelCount?static_cast<std::size_t>(ReadU32(package.data()+28)):CarCount;
+    Require(firstModel>=CarCount && firstModel<NativeCarCapacity,"Addon model range is outside the native catalogue");
+    const auto version=ReadU32(package.data()+8);
+    const bool extendedPaths=version>=5;
     const auto count=ReadU32(package.data()+12),skinCount=ReadU32(package.data()+16),patchCount=ReadU32(package.data()+20);
-    constexpr std::size_t recordBytes=288;
-    Require(count==4 && count<=NativeCarCapacity-CarCount && skinCount<=64 && patchCount<=8 &&
-        package.size()==24u+count*recordBytes+skinCount*64u+patchCount*32u,"Restored-content catalogue is truncated");
+    const std::size_t recordBytes=version>=8?408:version>=7?352:version>=6?336:extendedPaths?320:288;
+    const std::size_t shift=extendedPaths?32:0;
+    const auto catalogueBytes=24ull+count*recordBytes+std::uint64_t(skinCount)*64u+std::uint64_t(patchCount)*32u;
+    Require((count>0 || patchCount>0) && count<=NativeCarCapacity-firstModel && skinCount<=65536 && patchCount<=CarCount &&
+        package.size()>=catalogueBytes,"Restored-content catalogue is truncated");
+    // An addon can carry one complete, original CarInfo record after its
+    // identity/paint catalogue. Decode the standard aligned 34600/560 owner
+    // with the same reader as GLOBALB; no additional physical scalar format.
+    std::vector<CarDefinition> nativeDefinitions;
+    if(package.size()>catalogueBytes) {
+        const auto tail=ReadChunks(package,static_cast<std::size_t>(catalogueBytes),
+            package.size()-static_cast<std::size_t>(catalogueBytes));
+        Require(version==8 && tail.size()==1 && tail.front().id==CarChunk,
+            "Additional physical properties require one original CarInfo chunk");
+        const auto& chunk=tail.front();CheckChunk(package,chunk);
+        const auto begin=(chunk.headerOffset+23u)&~std::size_t(15u);
+        Require(begin>=chunk.payloadOffset && begin<=chunk.endOffset &&
+            chunk.endOffset-begin==kRecordSize && begin<=std::numeric_limits<std::uint32_t>::max(),
+            "Additional original CarInfo must contain one complete aligned record");
+        nativeDefinitions.push_back(ReadCar(package.data()+begin,static_cast<std::uint32_t>(begin)));
+        bool keyed=false;
+        for(std::size_t i=0;i<count;++i)
+            keyed|=nativeDefinitions.front().modelCode==static_cast<std::int32_t>(ReadU32(package.data()+24+i*recordBytes+4));
+        Require(keyed && nativeDefinitions.front().modelCode>=static_cast<std::int32_t>(CarCount),
+            "Additional physical record has no matching addon model identity");
+    }
     std::vector<CarDefinition> definitions;
     std::vector<Appearance> appearances;
+    std::set<std::size_t> additionalIds;
     std::vector<CarSkin> extraSkins;
     std::unordered_set<std::string> names;
+    for(const auto& car:cars_)if(!car.name.empty())names.insert(car.name);
     for(std::size_t i=0;i<count;++i) {
         const auto* p=package.data()+24+i*recordBytes;
+        const auto model=static_cast<std::size_t>(ReadU32(p+4));
+        Require(model>=CarCount && model<NativeCarCapacity && (version>=7 || model==firstModel+i) &&
+            additionalIds.insert(model).second && (model>=cars_.size() || cars_[model].name.empty()),
+            "Addon model ID conflicts with installed content");
         const auto donor=ReadU32(p),nfs=ReadU32(p+8),choices=ReadU32(p+12);
-        Require(donor<CarCount && nfs<=1 && choices>0 && choices<=10,"Invalid restored car identity");
-        auto car=cars_[donor];car.originalModelCode=static_cast<std::int32_t>(donor);
-        car.presentationName=car.name;car.modelCode=static_cast<std::int32_t>(CarCount+i);
+        Require(donor<CarCount && (extendedPaths?(nfs&~0x301u)==0:nfs<=1) && choices>0 && choices<=16,"Invalid additional car identity");
+        auto car=!nativeDefinitions.empty() && nativeDefinitions.front().modelCode==static_cast<std::int32_t>(model) ?
+            nativeDefinitions.front():cars_[donor];
+        car.originalModelCode=static_cast<std::int32_t>(donor);
+        if(version>=8) {
+            Require(ReadU32(p+348)==1,"Unsupported source vehicle platform");car.pcVehicle=true;
+            const auto prefix=Text(p+352,8);Require(prefix.size()==3 && prefix[0]=='P',"Invalid PC engine sample prefix");
+            car.engineSound="PCVEHICLES";car.playerEngineSamplePrefix={};
+            std::copy(prefix.begin(),prefix.end(),car.playerEngineSamplePrefix.begin());
+            for(std::size_t s=0;s<4;++s) {const float value=Float(p+360+s*4);
+                Require(std::isfinite(value) && value>=0 && value<10000,"Invalid PC display specification");car.pcDisplaySpecifications[s]=value;}
+            for(std::size_t s=0;s<4;++s) {car.pcShadowBounds[s]=Float(p+376+s*4);
+                Require(std::isfinite(car.pcShadowBounds[s]) && std::fabs(car.pcShadowBounds[s])<1000,"Invalid source PC shadow bound");}
+            car.pcShadowScale=Float(p+392);
+            Require(car.pcShadowBounds[0]<car.pcShadowBounds[1] && car.pcShadowBounds[2]<car.pcShadowBounds[3] &&
+                std::isfinite(car.pcShadowScale) && car.pcShadowScale>0 && car.pcShadowScale<10,"Invalid source PC shadow footprint");
+            car.engineDetuneScale=static_cast<std::int16_t>(ReadU16(p+396));
+            car.engineDetuneBias=static_cast<std::int16_t>(ReadU16(p+398));
+            const float volume=Float(p+400);
+            Require(car.engineDetuneScale>0 && std::isfinite(volume) && volume>=0 && volume<=1 && p[404]<=127 && p[405]<=127,
+                "Invalid source PC engine mixing parameters");
+            car.engineVoiceDetune.fill(0);car.engineVoiceGain.fill(volume);car.enginePitchOrigin=0;
+            car.engineThrottleRamp={static_cast<std::int8_t>(p[405]),static_cast<std::int8_t>(p[405]),
+                static_cast<std::int8_t>(p[405]),static_cast<std::int8_t>(p[404])};
+        }
+        car.presentationName=car.name;
+        if(version>=7) {
+            const auto presentation=ReadU32(p+336);
+            Require(presentation<CarCount,"Additional presentation donor is outside the released catalogue");
+            car.presentationName=cars_[presentation].name;car.languageInfo=cars_[presentation].languageInfo;
+            const float length=Float(p+340),width=Float(p+344);
+            Require((length==0.0f && width==0.0f) ||
+                (std::isfinite(length) && std::isfinite(width) && length>0.0f && width>0.0f && length<1000.0f && width<1000.0f),
+                "Invalid additional road-block geometry dimensions");
+            if(length>0.0f)car.roadBlockDimensions={length,width};
+        }
+        car.modelCode=static_cast<std::int32_t>(model);
         car.name=Text(p+16,24);car.baseName=Text(p+40,8);
-        car.geometryCompressedPath=Text(p+48,32);car.geometryPath=car.geometryCompressedPath;
+        car.geometryCompressedPath=Text(p+48,32+shift);car.geometryPath=car.geometryCompressedPath;
         Require(car.geometryPath.size()>=4,"Restored geometry filename is truncated");
-        car.geometryPath.replace(car.geometryPath.size()-4,4,".BUN");
-        car.nativeDisplayName=Text(p+80,64);car.pursuitConfiguration=nfs!=0;
-        if(nfs)car.selectionSortOrder=1; // Same NFS Edition bank as the release reward variants.
+        if(car.geometryPath.compare(car.geometryPath.size()-4,4,".LZC")==0)car.geometryPath.replace(car.geometryPath.size()-4,4,".BUN");
+        car.nativeDisplayName=Text(p+80+shift,64);car.pursuitConfiguration=(nfs&1)!=0;
+        car.pcCompactDisplayNames={};car.pcFullDisplayNames={};
+        if(extendedPaths && ((nfs>>8)&3u))car.bodyCategory=static_cast<std::int32_t>((nfs>>8)&3u)-1;
+        if(nfs&1)car.selectionSortOrder=1; // Same NFS Edition bank as the release reward variants.
         car.dashboardGeometryPath.clear();car.supportsDashboardTextures=false;
         Require(!car.name.empty() && !car.baseName.empty() && !car.nativeDisplayName.empty() &&
-            car.geometryCompressedPath.compare(0,14,"EXTR/GEOMETRY/")==0 &&
-            car.geometryCompressedPath.size()<32 && car.geometryCompressedPath.find("..") == std::string::npos &&
+            car.geometryCompressedPath.compare(0,5,"CARS/")==0 &&
+            car.geometryCompressedPath.size()<32+shift && car.geometryCompressedPath.find("..") == std::string::npos &&
             names.insert(car.name).second,"Invalid restored car resource names");
-        auto appearance=appearance_[donor];appearance.visual.modelCode=car.modelCode;
+        // Driver gestures retain the PS2 donor identity; addon IDs address resources only.
+        auto appearance=appearance_[donor];
+        if(version>=6)for(std::size_t axis=0;axis<4;++axis) {
+            const auto value=Float(p+320+axis*4);
+            Require(std::isfinite(value) && std::fabs(value)<1000,
+                "Invalid additional driver attachment");
+            car.driverAnimationOffset[axis]=value;
+        }
         appearance.skins={};appearance.skins.count=static_cast<std::uint8_t>(choices);
         std::set<std::int8_t> numbers;
         for(std::size_t s=0;s<choices;++s) {
-            const auto number=SignedByte(p+144+s);
+            const auto number=SignedByte(p+144+shift+s);
             Require(number>0 && number<=16 && numbers.insert(number).second,"Invalid restored car paint choices");
             appearance.skins.numbers[s]=number;
         }
         car.defaultSkinNumber=appearance.skins.numbers[0];
         for(std::size_t w=0;w<4;++w) {
-            const auto* wheel=p+160+w*32;auto& visual=car.nativeVisualWheels[w];
+            const auto* wheel=p+160+shift+w*32;auto& visual=car.nativeVisualWheels[w];
             for(std::size_t a=0;a<3;++a)visual.position[a]=Float(wheel+a*4);
             visual.radius=Float(wheel+12);visual.halfWidth=Float(wheel+16);
             visual.meshIndex=ReadU32(wheel+20);visual.sideValue=Float(wheel+24);
             Require(visual.radius>0 && visual.radius<5 && visual.halfWidth>0 && visual.halfWidth<5,
                 "Invalid restored visual wheel dimensions");
+            for(const auto position:visual.position)Require(std::isfinite(position) && std::fabs(position)<1000,
+                "Invalid additional visual wheel position");
+        }
+        if(car.pcVehicle && car.bodyCategory==2) {
+            // PC traffic wheel records contain source tyre centres. Their
+            // solids are authored about those same centres during conversion;
+            // retaining the donor's contact patches would separate the native
+            // suspension and tyre radii from the geometry they support.
+            const auto& wheels=car.nativeVisualWheels;
+            Require(wheels[0].position[0]>wheels[3].position[0] &&
+                wheels[1].position[0]>wheels[2].position[0] &&
+                wheels[0].position[1]>wheels[1].position[1] &&
+                wheels[3].position[1]>wheels[2].position[1],
+                "PC traffic wheelbase or track has invalid native ordering");
+            Require(car.centerOfMass[0]<std::min(wheels[0].position[0],wheels[1].position[0]) &&
+                car.centerOfMass[0]>std::max(wheels[2].position[0],wheels[3].position[0]),
+                "PC traffic centre of mass is outside its suspension axles");
+            for(std::size_t w=0;w<4;++w) {
+                const auto& source=wheels[w];auto& wheel=car.wheels[w];
+                Require(source.meshIndex==w,"PC traffic wheel has an invalid native contact index");
+                wheel.position=source.position;wheel.radius=source.radius;
+                wheel.halfWidth=source.halfWidth;wheel.meshIndex=source.meshIndex;wheel.sideValue=source.sideValue;
+                auto& info=car.wheelInfo[w];
+                std::copy(wheel.position.begin(),wheel.position.end(),info.mountPosition);
+                info.mountPosition[3]=wheel.radius;info.reactionScale=wheel.radius;
+                info.halfWidth=wheel.halfWidth;info.index=static_cast<std::int32_t>(wheel.meshIndex);
+            }
+            car.steeringGeometry={wheels[0].position[0],wheels[3].position[0],
+                wheels[0].position[1],wheels[1].position[1]};
         }
         const auto physics=car.PhysicsInfo();
         Require(carPerformanceBuild(&car.performance,&physics,&carPerformanceDefaultTuning)!=0,
             "Restored production physics is invalid");
+        if(extendedPaths && car.bodyCategory!=2) {
+            // Native addon classes are measured against the released PS2
+            // performance catalogue. No model/name/brand lookup assigns a
+            // class. The speed and complete acceleration curve are the input.
+            double best=std::numeric_limits<double>::max();
+            for(std::size_t stock=0;stock<CarCount;++stock) {
+                const auto& reference=cars_[stock];
+                if(reference.bodyCategory!=0 || reference.geometryPath.empty())continue;
+                const auto speed=(car.performance.maximumSpeed-reference.performance.maximumSpeed)/100.0;
+                double distance=speed*speed;
+                for(std::size_t sample=0;sample<CAR_PERFORMANCE_SAMPLES;++sample) {
+                    const auto acceleration=(car.performance.samples[sample]-reference.performance.samples[sample])/10.0;
+                    distance+=acceleration*acceleration/static_cast<double>(CAR_PERFORMANCE_SAMPLES);
+                }
+                if(distance<best) {best=distance;car.routeVehicleClass=reference.routeVehicleClass;}
+            }
+        }
         definitions.push_back(std::move(car));appearances.push_back(appearance);
     }
     std::set<std::uint64_t> keys;
@@ -648,20 +829,21 @@ void CarInfoResource::LoadAdditionalCars(const std::vector<std::uint8_t>& packag
     for(std::size_t i=0;i<skinCount;++i) {
         const auto* p=package.data()+24+count*recordBytes+i*64;
         CarSkin skin;skin.modelCode=static_cast<std::int32_t>(ReadU32(p));skin.skinNumber=static_cast<std::int32_t>(ReadU32(p+4));
+        if(version<7 && skin.modelCode>=static_cast<std::int32_t>(CarCount))skin.modelCode+=static_cast<std::int32_t>(firstModel-CarCount);
         skin.displayName=Text(p+8,32);skin.selectionMask=ReadU32(p+40);
         skin.lightMaterialKey=ReadU32(p+44);skin.colorSwatchTextureKey=ReadU32(p+48);
         skin.bodyGeometryBaseName=Text(p+52,8);
         Require(skin.bodyGeometryBaseName.empty() ||
             (skin.modelCode==32 && skin.skinNumber==3 && skin.bodyGeometryBaseName=="P03"),
             "Restored paint has an unsupported body UV owner");
-        Require(skin.modelCode>=0 && static_cast<std::size_t>(skin.modelCode)<CarCount+count &&
+        Require(skin.modelCode>=0 && (static_cast<std::size_t>(skin.modelCode)<CarCount || additionalIds.count(static_cast<std::size_t>(skin.modelCode))) &&
             skin.skinNumber>0 && skin.skinNumber<=16 && !skin.displayName.empty() &&
             keys.insert((std::uint64_t(skin.modelCode)<<32)|skin.skinNumber).second,
             "Invalid restored skin record");
         extraSkins.push_back(std::move(skin));
     }
     for(std::size_t i=0;i<count;++i)for(std::size_t s=0;s<appearances[i].skins.count;++s)
-        Require(keys.count((std::uint64_t(CarCount+i)<<32)|appearances[i].skins.numbers[s])!=0,
+        Require(keys.count((std::uint64_t(definitions[i].modelCode)<<32)|appearances[i].skins.numbers[s])!=0,
             "Restored car paint has no metadata");
     // Validate every original-car edit before publishing any of them.
     std::vector<std::pair<std::size_t,CarSkinChoices>> patches;
@@ -679,10 +861,14 @@ void CarInfoResource::LoadAdditionalCars(const std::vector<std::uint8_t>& packag
         }
         patches.push_back({model,patch});
     }
-    for(std::size_t i=0;i<count;++i) {appearance_[CarCount+i]=appearances[i];cars_.push_back(std::move(definitions[i]));}
-    for(auto& skin:extraSkins)if(skin.modelCode>=static_cast<std::int32_t>(CarCount) || applicationNativeGameplay.restoredCarContent)
+    const auto targetSize=std::max(cars_.size(),additionalIds.empty()?CarCount:*additionalIds.rbegin()+1);
+    const auto previousSize=cars_.size();
+    cars_.resize(targetSize);appearance_.resize(targetSize);
+    for(auto i=previousSize;i<targetSize;++i) {cars_[i].modelCode=static_cast<std::int32_t>(i);cars_[i].originalModelCode=0;}
+    for(std::size_t i=0;i<count;++i) {const auto model=static_cast<std::size_t>(definitions[i].modelCode);appearance_[model]=appearances[i];cars_[model]=std::move(definitions[i]);}
+    for(auto& skin:extraSkins)
         skins_.push_back(std::move(skin));
-    if(applicationNativeGameplay.restoredCarContent)for(const auto& patch:patches) {
+    for(const auto& patch:patches) {
         appearance_[patch.first].skins=patch.second;
         auto& car=cars_[patch.first];
         if(std::find(patch.second.numbers.begin(),patch.second.numbers.begin()+patch.second.count,car.defaultSkinNumber)==patch.second.numbers.begin()+patch.second.count)
@@ -736,6 +922,7 @@ RaceDriverInfo* InitializeDriverInfo(RaceDriverInfo& driver,std::int32_t number,
     std::memcpy(&driver.driverNumber,&numberByte,1);
     std::memcpy(&driver.startingPosition,&positionByte,1);
     driver.driverClass=driverClass;driver.eliminated=0;
+    driver.nativePCNavigationProfile=0;driver.nativePCNavigationSkill=0;
     // Clearing precedes copying in PAL. A reference to this same appearance
     // therefore sees the cleared values; do not snapshot ride on entry.
     driver.appearance=ride;
@@ -844,7 +1031,13 @@ CarUsedTextureInfo BuildCarTextureInfo(const CarInfoResource& info,
         result.usedKeys[result.count++] = value;
     };
     result.defaultSkinKeys = {key("_SKIN1"), key("_SKIN1B")};
-    const auto number = std::to_string(static_cast<int>(selection.skinNumber));
+    auto skinNumber=static_cast<int>(selection.skinNumber);
+    if(car.pcVehicle) {
+        const auto* skin=info.FindSkin(selection.modelCode,skinNumber,true);
+        Require(skin && skin->modelCode==selection.modelCode,"PC paint has no material/texture owner for its car");
+        skinNumber=skin->skinNumber;
+    }
+    const auto number = std::to_string(skinNumber);
     result.skinKeys[0] = key("_SKIN" + number);
     append(result.skinKeys[0]);
     if (!frontend) {

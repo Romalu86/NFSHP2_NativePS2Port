@@ -1513,6 +1513,8 @@ struct CarPlayerOwnedState {
     hp2::frontend::FlailerTextChunk* pursuitTime{};
     hp2::frontend::FlailerTextChunk* liveStatus[4]{};
     hp2::frontend::FlailerBitmapChunk* liveSwatch[4]{};
+    std::array<std::uint64_t,4> nativeSwatchSelection{};
+    std::array<std::uint32_t,4> nativeSwatchKeys{};
     hp2::frontend::FlailerTextChunk* livePosition[4]{};
     hp2::frontend::FlailerBitmapChunk* liveBackground[4]{};
     hp2::frontend::FlailerBitmapChunk* liveTail{};
@@ -1870,10 +1872,10 @@ void PlayerDisplayDebugInfo(CarFramePlayerState& player)
     for(const uint32_t key:{0xFA10332Fu,0x2DF92633u,0xD8F8BD54u,0xF8C20C4Au})
         resources.SetObjectVisibility(own.hudScreen,key,displayPlayerDebugInfo!=0);
     if(!displayPlayerDebugInfo)return;
-    // PC rates can exceed the authored 10/11-character buffers. Only these
-    // two decoded text buffers grow; source objects, layout and formats stay
-    // unchanged. 32 characters cover the full signed int32 rate and suffix.
-    for(const uint32_t key:{0xFA10332Fu,0x2DF92633u})
+    // Only the four original debug text objects grow. Work durations use
+    // the same observed application timing as the native PC FPS overlay;
+    // inverse partial CPU/GPU work is not an observed frame rate.
+    for(const uint32_t key:{0xFA10332Fu,0x2DF92633u,0xD8F8BD54u,0xF8C20C4Au})
         if(auto* object=resources.FindObject(own.hudScreen,key,1)) {
             auto& text=static_cast<hp2::frontend::FlailerTextChunk&>(*object);
             if(text.textCapacity<32u) {
@@ -1883,11 +1885,22 @@ void PlayerDisplayDebugInfo(CarFramePlayerState& player)
         }
     hp2::Require(player.car && player.car->bindings.state,"Debug HUD has no actual Car state");
     const auto& state=*player.car->bindings.state;
-    resources.Printf(own.hudScreen,0xFA10332Fu,"C: %dfps",convertFloatToInt32(applicationPreviousCpuFrameRate));
-    if(applicationGpuTimingAvailable)
-        resources.Printf(own.hudScreen,0x2DF92633u,"G: %dfps",convertFloatToInt32(applicationPreviousGpuFrameRate));
-    else resources.Printf(own.hudScreen,0x2DF92633u,"G: n/a");
-    resources.Printf(own.hudScreen,0xD8F8BD54u,"%.0f %.0f %.0f s%d",
+    if(applicationFrameTiming.cpuTimeAvailable)
+        resources.Printf(own.hudScreen,0xFA10332Fu,"CPU: %.3f ms",applicationFrameTiming.cpuMilliseconds);
+    else resources.Printf(own.hudScreen,0xFA10332Fu,"CPU: n/a");
+    if(applicationFrameTiming.gpuTimeAvailable)
+        resources.Printf(own.hudScreen,0x2DF92633u,"GPU: %.3f ms",applicationFrameTiming.gpuMilliseconds);
+    else resources.Printf(own.hudScreen,0x2DF92633u,"GPU: n/a");
+    const bool imported=player.car->bindings.route && (player.car->bindings.route->sourceRoadFlags&2u);
+    if(imported){
+        const auto* node=player.car->routeLocation.node;
+        if(node && node->section>=0)
+            resources.Printf(own.hudScreen,0xD8F8BD54u,"%.0f %.0f %.0f road:%d",
+                static_cast<double>(state.position[0]),static_cast<double>(state.position[1]),
+                static_cast<double>(state.position[2]),static_cast<int>(node->section));
+        else resources.Printf(own.hudScreen,0xD8F8BD54u,"%.0f %.0f %.0f road:n/a",
+            static_cast<double>(state.position[0]),static_cast<double>(state.position[1]),static_cast<double>(state.position[2]));
+    }else resources.Printf(own.hudScreen,0xD8F8BD54u,"%.0f %.0f %.0f s%d",
         static_cast<double>(state.position[0]),static_cast<double>(state.position[1]),
         static_cast<double>(state.position[2]),sceneryCurrentZoneNumber());
     resources.Printf(own.hudScreen,0xF8C20C4Au,"%f km",static_cast<double>(state.speedDistance*0.0010000000474974513f));
@@ -2366,19 +2379,36 @@ void carFramePlayerRenderHud(CarFramePlayerState* player)
             const auto* skin=own.bindings.cars->FindSkin(selection->appearance.modelCode,selection->appearance.skinNumber,true);
             hp2::Require(skin,"Leaderboard authored skin is absent");
             auto& swatch=*own.liveSwatch[row];
-            if (swatch.textureKey!=skin->colorSwatchTextureKey) {
+            auto swatchKey=skin->colorSwatchTextureKey;
+            auto* resources=ui.Models().resourceRegistry;
+            const auto& definition=own.bindings.cars->Car(static_cast<std::size_t>(selection->appearance.modelCode));
+            if(definition.pcVehicle && resources) {
+                // PC showroom thumbnails and preview-light colours are not
+                // the race number chip. The addon supplies a native chip from
+                // this exact skin's source paint; older packs retain their
+                // existing chip until they are reactivated with updated data.
+                const auto identity=(std::uint64_t(static_cast<std::uint32_t>(definition.modelCode))<<32)|static_cast<std::uint32_t>(skin->skinNumber);
+                if(own.nativeSwatchSelection[row]!=identity) {
+                    const auto nativeKey=hashString((definition.baseName+"_HUDCOLOR"+std::to_string(skin->skinNumber)).c_str());
+                    own.nativeSwatchKeys[row]=resources->ResolveTexture(nativeKey,false)?nativeKey:0;
+                    own.nativeSwatchSelection[row]=identity;
+                }
+                if(own.nativeSwatchKeys[row])swatchKey=own.nativeSwatchKeys[row];
+            }
+            if (swatch.textureKey!=swatchKey) {
                 // PAL17FE68 passes SkinInfo+30 to ChangeTexture. The PAL
                 // lookup fallback also covers playable PC traffic whose
                 // Metal skin references an absent swatch.
-                auto* resources=ui.Models().resourceRegistry;
-                const auto* texture=resources ? resources->ResolveTexture(skin->colorSwatchTextureKey,true)
-                    : ui.FindTexture(skin->colorSwatchTextureKey);
+                const auto* texture=resources ? resources->ResolveTexture(swatchKey,true)
+                    : ui.FindTexture(swatchKey);
                 if (texture && swatch.textureKey!=texture->key)swatch.ChangeTexture(texture);
             }
             auto* text=own.liveStatus[row];const bool started=PlayerTimerActive(current->checkpointTicks[race.previousCheckpoint]);
             if (clock.worldTimeFrames%500<100 || !started) {
-                if ((clock.worldTimeFrames/500)&1)text->SetString(own.bindings.cars->Car(static_cast<size_t>(selection->appearance.modelCode)).GetShortName(*own.bindings.language));
-                else ui.SetLocalizedText(own.hudScreen,text->key,current==entry?player->settings.playerName:hp2::RaceDriverName(*selection));
+                if ((clock.worldTimeFrames/500)&1)ui.SetFittedText(own.hudScreen,text->key,own.bindings.language,
+                    own.bindings.cars->Car(static_cast<size_t>(selection->appearance.modelCode)).GetShortName(*own.bindings.language));
+                else ui.SetFittedText(own.hudScreen,text->key,own.bindings.language,
+                    current==entry?player->settings.playerName:hp2::RaceDriverName(*selection));
                 text->ClearFormatOptions(64);
             } else if (current->completionReason) {
                 text->SetLanguageID(static_cast<uint32_t>(raceFinishReasonLanguageId(current->completionReason)));text->ClearFormatOptions(64);

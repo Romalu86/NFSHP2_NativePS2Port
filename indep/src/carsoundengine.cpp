@@ -95,9 +95,15 @@ AiEngineSound::AiEngineSound(CarMovement* movement, const CarSoundBindings& bind
     try {
         detune_ = -vectorRandomFloat(&worldAudioRuntime.randomState, 0.4000000059604645f);
         const auto name = SampleName();
-        const WorldAudioCue* cue = worldAudioFindInGame(bindings.audio, name.data());
+        const WorldAudioBank* bank=bindings.audio->inGameBank;
+        if(physical.pcVehicle) {
+            bank=nullptr;
+            for(std::size_t i=0;i<bindings.audio->bankCount;++i)if(bindings.audio->banks[i].name &&
+                physical.engineSound==bindings.audio->banks[i].name) {bank=&bindings.audio->banks[i];break;}
+        }
+        const WorldAudioCue* cue = worldAudioFindInBank(bank, name.data());
         if (!cue) throw std::invalid_argument("AI engine sample is absent from the actual InGame bank");
-        if (worldAudioInitializeVoiceFromCue(bindings.audio, bindings.audio->inGameBank, cue, &voice_) != WORLD_AUDIO_OK ||
+        if (worldAudioInitializeVoiceFromCue(bindings.audio, bank, cue, &voice_) != WORLD_AUDIO_OK ||
             worldAudioSetVoiceCategory(bindings.audio, voice_, 0) != WORLD_AUDIO_OK)
             throw std::runtime_error("AI engine sample cannot acquire its private audio instance");
     } catch (...) {
@@ -117,6 +123,10 @@ std::array<char, 10> AiEngineSound::SampleName() const
 {
     const auto& appearance = bindings_.cars->Car(static_cast<size_t>(
         movement_->bindings.owner->driverInfo->appearance.modelCode));
+    if(appearance.pcVehicle) {
+        std::array<char,10> name{};std::copy_n(appearance.playerEngineSamplePrefix.begin(),3,name.begin());
+        name[3]='A';name[4]='I';return name;
+    }
     uint16_t index = 0;
     if (appearance.bodyCategory != 2) {
         const auto& physical = bindings_.cars->Car(static_cast<size_t>(movement_->bindings.info->modelCode));
@@ -278,10 +288,17 @@ public:
         if(model<0 || static_cast<std::size_t>(model)>=bindings.cars->Count() || movement->bindings.info->engine!=
             &bindings.cars->Car(static_cast<std::size_t>(model)).engineInfo)
             throw std::invalid_argument("Traffic player engine lost its canonical physical model");
-        const auto* cue=worldAudioFindInGame(bindings.audio,"AIEngine0");
+        const auto& definition=bindings.cars->Car(static_cast<std::size_t>(model));
+        const auto* bank=bindings.audio->inGameBank;std::string sample="AIEngine0";
+        if(definition.pcVehicle) {
+            bank=nullptr;for(std::size_t i=0;i<bindings.audio->bankCount;++i)if(bindings.audio->banks[i].name &&
+                definition.engineSound==bindings.audio->banks[i].name) {bank=&bindings.audio->banks[i];break;}
+            sample=std::string(definition.playerEngineSamplePrefix.data())+"AI";
+        }
+        const auto* cue=worldAudioFindInBank(bank,sample.c_str());
         if(!cue)throw std::invalid_argument("Traffic player engine loop is absent from the InGame bank");
         try {
-            RequireAudio(worldAudioInitializeVoiceFromCue(bindings.audio,bindings.audio->inGameBank,cue,&voice_));
+            RequireAudio(worldAudioInitializeVoiceFromCue(bindings.audio,bank,cue,&voice_));
             RequireAudio(worldAudioSetVoiceCategory(bindings.audio,voice_,2));
             for(std::size_t index=0;index<nitro_.size();++index) {
                 const auto* nitroCue=worldAudioFindInGame(bindings.audio,index?"NitroLoop":"NitroStart");
@@ -1017,8 +1034,10 @@ WorldAudioResult PlayerEngineSound::UpdateEngine()
         const int camera = config.external ? cameraBlend_ : 127 - cameraBlend_;
         gain = playerEngineShift(gain * playerEngineGainTable[static_cast<size_t>(camera)], 7);
         float scale = gearGain_ * duckGain_;
-        scale *= config.gain;
-        if (!audioModeAtInit_) scale *= 1.2999999523162842f;
+        // PC car.ini volume is the engine input gain, before the source
+        // layer clamp. Applying it here changes the clipping/crossfade mix.
+        if(!Definition().pcVehicle)scale *= config.gain;
+        if (!audioModeAtInit_ && !Definition().pcVehicle) scale *= 1.2999999523162842f;
         const int volume = convertFloatToInt32(static_cast<float>(gain) * scale);
         const uint16_t left = static_cast<uint16_t>(azimuth_ - stereoSpread_);
         const uint16_t right = static_cast<uint16_t>(azimuth_ + stereoSpread_);
@@ -1094,8 +1113,18 @@ WorldAudioResult PlayerEngineSound::Update(float volume, uint16_t azimuth, float
     UpdateEngineDucker();
     auto result = UpdateNitroEffect(volume, azimuth, pitch);
     if (result != WORLD_AUDIO_OK) return result;
-    const int32_t volumeFixed = convertFloatToInt32(volume * 127.0f);
-    const int32_t rpmIndex = std::min(440, convertFloatToInt32((smoothedRpm_ / Definition().engineInfo.maximumRpm) * 440.0f));
+    const auto& definition=Definition();
+    const int32_t volumeFixed = convertFloatToInt32(volume * 127.0f *
+        (definition.pcVehicle?definition.engineVoiceGain[0]:1.0f));
+    int32_t rpmIndex = std::min(440, convertFloatToInt32((smoothedRpm_ / definition.engineInfo.maximumRpm) * 440.0f));
+    if(definition.pcVehicle) {
+        // PC normalized_rpm/update_player_engine: normalize above idle to
+        // 0..127, then (rpm*408>>7)+32. The samples use that authored range.
+        const auto& engine=definition.engineInfo;
+        const int normalized=std::clamp(convertFloatToInt32(
+            (state->engineRpm-engine.idleRpm)*127.0f/(engine.maximumRpm-engine.idleRpm)),0,127);
+        rpmIndex=((normalized*408)>>7)+32;
+    }
     const int32_t distanceSquared = convertFloatToInt32(distance * distance);
     const int32_t pitchFixed = convertFloatToInt32(pitch * 65536.0f);
     int32_t cameraView = player->settings.cameraView;

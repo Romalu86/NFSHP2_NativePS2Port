@@ -18,6 +18,7 @@ struct GameTime;
 struct RaceParameters;
 struct CarDriverAppearanceCatalogue;
 struct GameInputRouter;
+struct ReplaySnapshotStorage;
 
 #ifdef __cplusplus
 extern "C" {
@@ -154,7 +155,8 @@ typedef enum ReplaySnapshotResult {
     REPLAY_SNAPSHOT_SECTION_BOUNDS,
     REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION,
     REPLAY_SNAPSHOT_CHECKSUM_MISMATCH,
-    REPLAY_SNAPSHOT_UNRESOLVED_REFERENCE
+    REPLAY_SNAPSHOT_UNRESOLVED_REFERENCE,
+    REPLAY_SNAPSHOT_ALLOCATION_FAILURE
 } ReplaySnapshotResult;
 
 typedef struct ReplaySnapshotSection {
@@ -170,6 +172,48 @@ typedef struct ReplaySnapshotSection {
  * resource/allocation; no generic game callbacks or second integer log exist.
  * The native positions below do not reconstruct the console object layout. */
 enum { REPLAY_SNAPSHOT_NATIVE = 0, REPLAY_SNAPSHOT_PAL_V8 = 8 };
+/* Version17 adds tagged shared finite-face identities to the existing imported
+ * terrain row, without changing its byte count. Untagged native16 rows retain
+ * their original interpretation; PAL8 has no imported extension.
+ * Version 16 retains the per-body source compartment-window ordinal and
+ * direction for PCW1 imported tracks. Version15 retains the terrain layer. Older native
+ * files and PAL8 keep their original snapshot payloads. */
+// Native18 retains the16-bit wire fields and permits imported collision
+// owners beyond the original206 slots. Legacy17 remains readable.
+// Native19 uses a signed16-bit group reference for explicit PCR1 v2 banks.
+// Original/PCR1 v1 tracks retain their existing one-byte reference.
+// Native20 additionally retains the independent imported track mirror choice.
+// Legacy19 and earlier keep their exact RaceParameters payload.
+// Native27 corrects the imported Chopper cruise destination operand; its
+// snapshot bytes are unchanged. Native26 keeps the old navigation policy.
+// Native28 records the imported aircraft's transit byte and finite climb
+// target float. Older snapshots retain their original air-graph-only policy.
+// Native29 binds imported attack-height preview to its native road goal.
+// The native28 five-byte aircraft extension is unchanged.
+// Native30 corrects imported aircraft goal/admission and traffic-flow policy.
+// Snapshot layout remains native28; old recordings retain their input policy.
+// Native31 keeps imported aircraft clearance on the committed guidance leg.
+// Existing native28 snapshot bytes and previous input policies are retained.
+// Native32 corrects imported route-side traffic and reuses the original
+// helicopter work controller with its authored PC air-route inputs.
+// Native33 selects PC traffic control/population on imported tracks and
+// retains the enlarged Windows car roster. Earlier input policies remain.
+// Native34 corrects the native traffic reverse-to-auto bridge and lets the
+// helicopter admit an unobstructed component of its original movement step.
+// Native33 snapshot storage and earlier input policies are unchanged.
+// Native35 retains the imported aircraft's own physical source layer and
+// boundary-window identity. Its saved context is the sole authority for
+// source geometry admission; earlier recordings keep their previous policy.
+// Native59 stores the selected PC navigation profile ID and skill as two
+// bytes per DriverInfo. Native58/PAL retain their original payload and clear
+// this host-only pair on restore. Imported render receivers also follow the
+// actual overwrite material semantics without changing flight geometry.
+// Native60 changes imported-track obstacle navigation policy. Native61 also
+// retains each reserved road block's mutable layout across a replay seek.
+// Earlier native snapshots keep their original, shorter payload.
+// Native62 seeds the imported player-cop start window from its actual site,
+// independently of the racing-grid occurrence retained by older recordings.
+enum { REPLAY_NATIVE_STATE_VERSION = 62 };
 
 typedef struct ReplaySnapshot {
     char name[32];
@@ -205,12 +249,21 @@ typedef struct ReplaySnapshot {
      * PAL8/native9 retain per-step rounding. Version11 also selects the
      * corrected time-based steering law. Version12 additionally carries
      * explicit native rule flags. PC13 also captures native persistent state
-     * missing from the older snapshot layout; PAL bytes remain unchanged. */
+     * missing from the older snapshot layout. PC14 adds per-step RNG;
+     * PC15 adds imported terrain contact layers. PAL bytes remain unchanged. */
     int32_t clockPolicy;
     ReplaySteeringPolicy steeringPolicy;
     int32_t nativeStrongerOpponents; /* Captured PC rule; never part of the PAL payload. */
     uint32_t nativeStateVersion;
     uint32_t sourcePlayerTokens[2];
+    /* Host allocation identity only, never part of the snapshot/file stream.
+     * Null for borrowed payloads and fixed test buffers. The pointed node owns
+     * this exact snapshot and stays at one address when its unique_ptr moves. */
+#ifdef __cplusplus
+    struct ReplaySnapshotStorage* nativeStorage{};
+#else
+    struct ReplaySnapshotStorage* nativeStorage;
+#endif
 } ReplaySnapshot;
 
 void replaySnapshotInitialize(ReplaySnapshot* snapshot,const char* name,const struct GameTime* clock);

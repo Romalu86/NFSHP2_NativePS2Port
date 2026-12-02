@@ -55,9 +55,12 @@ struct CopDriver {
     int32_t entryIndex;
     float lookAhead[2];
     int32_t routeClassLimit;
+    int32_t sourcePolicy; /* Native22 source-corridor input; <=21 retains PAL input. */
+    DriverPreparedRoadSpeeds* preparedRoadSpeeds;
 };
 
 CarDriverResult copDriverInitialize(CopDriver* driver,CarMovement* movement,PursuitCollisionContext* pursuit);
+void copDriverDispose(CopDriver* driver);
 void copDriverThink(CopDriver* driver,float elapsed);
 struct ReplaySnapshot;
 void copMoverSnapshot(struct CopMover* mover,struct ReplaySnapshot* snapshot);

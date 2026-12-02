@@ -78,9 +78,6 @@ extern bool applicationShowFrameRate;
 extern bool applicationUnlockAllForTesting;
 extern bool applicationDebugExitRequested;
 extern int32_t applicationScreenPrintf; // Config DoScreenPrintf, PAL32FED8.
-extern float applicationPreviousCpuFrameRate;
-extern float applicationPreviousGpuFrameRate;
-extern bool applicationGpuTimingAvailable;
 // Native diagnostic observations, never simulation or source-clock inputs.
 // FPS counts accepted presentation requests over complete application time;
 // CPU/GPU work durations are separate quantities, not reciprocal frame rates.
@@ -183,8 +180,6 @@ struct NativePcSettings {
     std::string monitorDevice;
     std::string videoAdapter;
     std::int32_t frameLimit{}; // Zero leaves native presentation uncapped.
-    std::int32_t renderScale{}; // Zero uses the window's native pixel extent.
-    bool sharpScaling{};
     std::pair<int,int> raceAspect{}; // Zero uses the display's aspect ratio.
     std::int32_t masterVolume{100};
     NativeTextureFilter textureFilter{NativeTextureFilter::Trilinear};
@@ -239,8 +234,10 @@ public:
 private:
     Clock::time_point windowStart_{},lastObservation_{};
     std::uint64_t presentedFrames_{},cpuSamples_{},gpuSamples_{},lastSubmission_{},lastGpuSubmission_{};
+    std::uint64_t lastAcceptedPresentCount_{};
     double cpuMilliseconds_{},gpuMilliseconds_{};
     bool initialized_{},hasPresentationTarget_{};
+    bool acceptedPresentCounterInitialized_{};
     ApplicationFrameTiming published_{};
 };
 // Native logical-update deadlines are independent of presentation and of

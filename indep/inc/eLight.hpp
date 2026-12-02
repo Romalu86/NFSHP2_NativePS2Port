@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include "indep/inc/Track.hpp"
 
 struct EditorMarkerTexture;
 struct EditorMarkerResources;
@@ -70,12 +71,27 @@ struct SceneLightContext {
     std::int32_t lightCount{};
     float sunlightIntensity{};
     std::array<float,16> environmentMatrix{};
+    // Explicit original PC surface sample, negative when no such owner is
+    // bound. It is not a PAL light-group alpha or an additional light gain.
+    float sourceSurfaceBrightness{-1.0f};
+    // Original PC hemispheres and world-up in this model's local frame.
+    // Only imported in-game PC Paint/Rubber consume these optional inputs.
+    std::array<float,4> sourceAmbientSky{},sourceAmbientGround{},sourceAmbientUp{};
+    bool sourceTrackCarLighting{};
 };
 
 struct FrontendLightPreset {
     std::array<std::array<float,4>,3> colors{};
     std::array<std::array<float,4>,3> positions{};
     std::array<float,4> ambient{};
+};
+
+// Original PC effects-occurrence fog inputs, retained by the track light
+// resource. They are not additional PAL lighting presets or car materials.
+struct SourceTrackFogRegion {
+    std::uint32_t compartment{};
+    std::array<float,4> fog{},skyFog{};
+    std::int32_t rampFrames{};
 };
 
 class LightSceneRegistry final {
@@ -88,7 +104,13 @@ public:
     float ambientSearchLimitSquared;
     // Source eLight globals initialized by PAL117230..117270. Keep these
     // inputs with the one light owner, independently of the visual Sun mesh.
+    std::array<float,4> sourceTrackFog{},sourceTrackSkyFog{}; // RGB UNORM + source EAGL c16.w.
+    const std::vector<SourceTrackFogRegion>* sourceTrackFogRegions{};
     std::array<float,3> ambientColor{};
+    // PCL1 already retains both source colours. Car-light direction is a
+    // separate PC input from the world/visual sun used by projected shadows.
+    std::array<float,3> sourceAmbientSky{},sourceAmbientGround{},sourceCarLightDirection{};
+    bool sourceTrackCarLighting{};
     std::array<float,3> sunlightDirection{{-0.7400000095367432f,0.0f,0.550000011920929f}};
     std::array<float,3> sunlightColor{{80.0f,80.0f,80.0f}};
     // Original writable frontend light sets. The two player sets remain
@@ -128,8 +150,10 @@ class LightContextBatch final {
 public:
     explicit LightContextBatch(const LightSceneRegistry& registry):registry_(registry) {}
     SceneLightContext Setup(const float localToWorld[16],const float worldToView[16],
-        const float worldEye[3],const CarCinematicScreen& view,std::int32_t applicationState);
-    SceneLightContext SetupRace(const float localToWorld[16],const float worldToView[16],const float worldEye[3]);
+        const float worldEye[3],const CarCinematicScreen& view,std::int32_t applicationState,
+        float sourceSurfaceBrightness=-1.0f);
+    SceneLightContext SetupRace(const float localToWorld[16],const float worldToView[16],const float worldEye[3],
+        float sourceSurfaceBrightness=-1.0f);
     std::size_t QueryCount() const noexcept {return queries_;}
     std::size_t QueryHits() const noexcept {return hits_;}
 private:
@@ -156,7 +180,7 @@ std::size_t RenderWorldLightFlares(const LightSceneRegistry& lights,ResourceRegi
 // sole LightMaterialResources owner.
 class LightSceneResources final {
 public:
-    LightSceneResources(const std::vector<std::uint8_t>& bundle,LightSceneRegistry& registry);
+    LightSceneResources(const std::vector<std::uint8_t>& bundle,LightSceneRegistry& registry,const NativeTrackWorldFrame& frame={});
     ~LightSceneResources();
     LightSceneResources(const LightSceneResources&)=delete;
     LightSceneResources& operator=(const LightSceneResources&)=delete;
@@ -165,6 +189,13 @@ private:
     std::vector<std::uint8_t> authored_;
     std::vector<std::unique_ptr<LightGroup>> groups_;
     std::vector<std::unique_ptr<LightFlarePack>> flares_;
+    bool nativeTrackLighting_{};
+    std::array<std::array<float,3>,3> previousNativeLighting_{};
+    std::array<std::array<float,3>,3> previousSourceCarLighting_{};
+    bool previousSourceCarLightingEnabled_{};
+    std::array<std::array<float,4>,2> previousSourceFog_{};
+    std::vector<SourceTrackFogRegion> sourceFogRegions_;
+    const std::vector<SourceTrackFogRegion>* previousSourceFogRegions_{};
 };
 
 class LightMaterialResources final {

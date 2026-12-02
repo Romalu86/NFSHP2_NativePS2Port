@@ -11,6 +11,26 @@ namespace hp2 {
 namespace {
 constexpr std::uint32_t CompTag=0x504d4f43u;
 
+std::uint32_t validatedCompLength(const std::uint8_t* header,std::size_t inputBytes,
+    std::uint32_t maximumDecodedBytes)
+{
+    Require(maximumDecodedBytes && maximumDecodedBytes<=static_cast<std::uint32_t>(INT32_MAX) &&
+        inputBytes>=16 && inputBytes<=maximumDecodedBytes,"COMP input extent is invalid");
+    Require(ReadU32(header)==CompTag,"Resource has no COMP header");
+    const auto mode=ReadU16(header+6);
+    const auto packed=ReadU32(header+12),count=ReadU32(header+8);
+    Require(ReadU16(header+4)==0x1001u && mode<=1,"Unsupported EA COMP variant or storage mode");
+    Require(packed>=16 && packed<=inputBytes,"COMP stored length is outside its file");
+    Require(count && count<=maximumDecodedBytes,"COMP decoded length is invalid");
+    // Validate before allocating the advertised output. Each two-byte LZ
+    // token expands to at most18 bytes; flags/literals only reduce this bound.
+    // Stored mode contains exactly its decoded byte stream after the header.
+    const auto payload=static_cast<std::uint64_t>(packed-16u);
+    Require(mode ? count==payload : static_cast<std::uint64_t>(count)<=payload*9u,
+        "COMP decoded length cannot be produced by its stored payload");
+    return count;
+}
+
 void putWord(std::uint8_t* output,std::uint32_t value)
 {
     output[0]=static_cast<std::uint8_t>(value);
@@ -122,20 +142,20 @@ std::uint32_t LZCompress(const std::uint8_t* input,std::uint32_t inputBytes,std:
     return static_cast<std::uint32_t>(out);
 }
 
-std::vector<std::uint8_t> DecodeComp(const FileRange& resource)
+std::vector<std::uint8_t> DecodeComp(const FileRange& resource,std::uint32_t maximumDecodedBytes)
 {
-    Require(resource.Size()>=16 && resource.Size()<=(128u<<20),"COMP input extent is invalid");
-    return DecodeComp(resource.Read(0,static_cast<std::size_t>(resource.Size())));
+    Require(maximumDecodedBytes && maximumDecodedBytes<=static_cast<std::uint32_t>(INT32_MAX) &&
+        resource.Size()>=16 && resource.Size()<=maximumDecodedBytes,"COMP input extent is invalid");
+    const auto header=resource.Read(0,16);
+    (void)validatedCompLength(header.data(),static_cast<std::size_t>(resource.Size()),maximumDecodedBytes);
+    return DecodeComp(resource.Read(0,static_cast<std::size_t>(resource.Size())),maximumDecodedBytes);
 }
 
-std::vector<std::uint8_t> DecodeComp(const std::vector<std::uint8_t>& input)
+std::vector<std::uint8_t> DecodeComp(const std::vector<std::uint8_t>& input,std::uint32_t maximumDecodedBytes)
 {
-    Require(input.size()>=16 && input.size()<=(128u<<20),"COMP input extent is invalid");
-    Require(ReadU32(input.data())==CompTag,"Resource has no COMP header");
-    Require(ReadU16(input.data()+4)==0x1001u && ReadU16(input.data()+6)<=1,
-        "Unsupported EA COMP variant or storage mode");
-    const auto count=ReadU32(input.data()+8);
-    Require(count && count<=(128u<<20),"COMP decoded length is invalid");
+    Require(maximumDecodedBytes && maximumDecodedBytes<=static_cast<std::uint32_t>(INT32_MAX) &&
+        input.size()>=16 && input.size()<=maximumDecodedBytes,"COMP input extent is invalid");
+    const auto count=validatedCompLength(input.data(),input.size(),maximumDecodedBytes);
     std::vector<std::uint8_t> output(count);
     Require(decompress(input.data(),output.data(),input.size(),output.size(),true)==count,
         "COMP decoded size differs from its authored header");

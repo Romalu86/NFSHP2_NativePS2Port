@@ -9,12 +9,13 @@
 #include <array>
 #include <cstring>
 #include <list>
+#include <limits>
 #include <unordered_map>
 
 namespace hp2 {
 
 LoadedCar::LoadedCar(const char* name):filename(name ? name : "")
-{Require(name && filename.size()<32,"LoadedCar filename exceeds its actual pool field");}
+{Require(name && filename.size()<240,"Native car resource filename exceeds its safe path bound");}
 LoadedSkin::LoadedSkin(const CarAppearanceSelection& ride) {appearance=ride;}
 
 // One physical texture acquisition per key per LoadTexturesFromFile call.
@@ -237,12 +238,12 @@ void CarLoader::Unload(const CarAppearanceSelection& ride)
     if(!s.shuttingDown)RemoveUnusedCarsAndSkins();
 }
 
-std::int32_t CarLoader::GetUsedTextures(LoadedSkin& skin,std::uint32_t* keys,std::int32_t count,
-    std::int32_t capacity,std::int32_t frontend) const
+std::int32_t CarLoader::GetUsedTextures(LoadedSkin& skin,std::vector<std::uint32_t>& keys,
+    std::int32_t frontend) const
 {
     auto& s=*storage_;
-    Require(s.info && s.language && s.naming && keys && count>=0 && capacity>=count,
-        "Skin texture enumeration requires its actual shared owners and output extent");
+    Require(s.info && s.language && s.naming,
+        "Skin texture enumeration requires its actual shared owners");
     auto& ride=skin.appearance;
     if (ride.skinNumber==-1) {
         const auto model=static_cast<std::size_t>(ride.modelCode);
@@ -251,22 +252,26 @@ std::int32_t CarLoader::GetUsedTextures(LoadedSkin& skin,std::uint32_t* keys,std
             for (std::int32_t index=0;index<skinCount;++index) {
                 ride.skinNumber=static_cast<std::int8_t>(s.info->AvailableSkinNumber(
                     model,index,s.language->currentLanguage!=0));
-                count=GetUsedTextures(skin,keys,count,capacity,frontend);
+                GetUsedTextures(skin,keys,frontend);
             }
         } catch(...) {
             ride.skinNumber=-1;
             throw;
         }
-        ride.skinNumber=-1;return count;
+        ride.skinNumber=-1;return static_cast<std::int32_t>(keys.size());
     }
     const auto info=BuildCarTextureInfo(*s.info,ride,frontend,*s.naming);
     for (std::size_t index=0;index<info.count;++index) {
         const auto key=info.usedKeys[index];
-        if (std::find(keys,keys+count,key)!=keys+count)continue;
-        if (count>=capacity)return count;
-        keys[count++]=key;
+        if (std::find(keys.begin(),keys.end(),key)!=keys.end())continue;
+        // The console's 512-key batch assumed its fixed vehicle roster.
+        // An expanded native roster must acquire every requested skin before
+        // publishing it as loaded; a truncated prefix is never completion.
+        Require(keys.size()<static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+            "Car texture batch exceeds the native texture service count");
+        keys.push_back(key);
     }
-    return count;
+    return static_cast<std::int32_t>(keys.size());
 }
 
 void CarLoader::BeginLoading(void (*completion)())
@@ -282,7 +287,7 @@ void CarLoader::BeginLoading(void (*completion)())
         return;
     }
     Require(s.files && s.textures && s.info,"CarLoader loading has no actual shared resource bindings");
-    std::array<std::uint32_t,512> keys{};std::int32_t count=0;bool found=false;
+    std::vector<std::uint32_t> keys;bool found=false;
     std::vector<LoadedSkin*> requesting;
     std::size_t batchId=0;
     try {
@@ -290,7 +295,7 @@ void CarLoader::BeginLoading(void (*completion)())
             if (!skin->loading && !skin->loaded) {
                 skin->loading=true;found=true;
                 requesting.push_back(skin.get());
-                count=GetUsedTextures(*skin,keys.data(),count,static_cast<std::int32_t>(keys.size()),frontendTextures);
+                GetUsedTextures(*skin,keys,frontendTextures);
             }
             if (found && singleSkinBatch)break;
         }
@@ -300,14 +305,12 @@ void CarLoader::BeginLoading(void (*completion)())
             batchId=batch.id;
             batch.uses.reserve(requesting.size());
             for (auto* skin:requesting) {
-                std::array<std::uint32_t,512> ownKeys{};
-                const auto ownCount=GetUsedTextures(*skin,ownKeys.data(),0,
-                    static_cast<std::int32_t>(ownKeys.size()),frontendTextures);
+                std::vector<std::uint32_t> ownKeys;
+                GetUsedTextures(*skin,ownKeys,frontendTextures);
                 CarSkinTextureUse use;use.skin=skin;
-                use.keys.reserve(static_cast<std::size_t>(ownCount));
-                for(std::int32_t i=0;i<ownCount;++i) {
-                    const auto key=ownKeys[i];
-                    if(!key || std::find(keys.data(),keys.data()+count,key)==keys.data()+count ||
+                use.keys.reserve(ownKeys.size());
+                for(const auto key:ownKeys) {
+                    if(!key || std::find(keys.begin(),keys.end(),key)==keys.end() ||
                        !s.textures->GetTexture(key))continue;
                     use.keys.push_back(key);
                     ++batch.remainingUsers[key];
@@ -318,7 +321,7 @@ void CarLoader::BeginLoading(void (*completion)())
             // service, which can complete synchronously for cached pixels.
             s.textureBatches.push_back(std::move(batch));
             s.loading=true;
-            s.textures->LoadTexturesFromFile(keys.data(),count,this);return;
+            s.textures->LoadTexturesFromFile(keys.data(),static_cast<std::int32_t>(keys.size()),this);return;
         }
     } catch(...) {
         s.completion=nullptr;s.flow=nullptr;s.gameFlow=nullptr;

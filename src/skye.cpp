@@ -1,5 +1,6 @@
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/Scenery.hpp"
+#include "indep/inc/Track.hpp"
 #include "indep/inc/eMath.hpp"
 #include "bware/inc/bMath.hpp"
 #include "bware/inc/bWare.hpp"
@@ -42,9 +43,18 @@ bool SkyInitModel(EditorMarkerModel& model,float* frame,EditorMarkerResources& r
 
 // PAL11C5F8..11C6B4. The second source sky deliberately falls back to the
 // first model and placement when its own authored placement is absent.
-SkyResources::SkyResources(EditorMarkerResources& resources,Scenery& scenery)
+SkyResources::SkyResources(EditorMarkerResources& resources,Scenery& scenery,const TrackResourceInfo* track,const NativeTrackWorldFrame& worldFrame)
 {
     try {
+        if(track && track->nativeAddonFlags) {
+            sourceSky_=true;
+            for(std::size_t i=0;i<models_.size();++i) {
+                editorMarkerModelInitialize(&models_[i],&resources,track->nativeSkyKeys[i]);
+                rotationMatrixIdentity(transforms_[i].data());sourceSkyOffset_[i]=track->nativeSkyOffset[i];
+            }
+            worldFrame.Vector(sourceSkyOffset_.data());
+            return;
+        }
         SkyInitModel(models_[0],transforms_[0].data(),resources,scenery,0xbe43edbbu);
         if(!SkyInitModel(models_[1],transforms_[1].data(),resources,scenery,0x72923c81u)) {
             editorMarkerModelInitialize(&models_[1],&resources,0xbe43edbbu);
@@ -80,6 +90,17 @@ void SkyResources::StuffSky(const CarCinematicScreen& view,EcstasyFrame& frame,
     // source eModel-null branch, not synthetic sky polygons. PAL11C6FC
     // tests the same DrawSky control written by Stomper's wireframe group.
     if(!nativeRenderPolicy.drawSky)return;
+    if(sourceSky_) {
+        Require(view.view,"PC-track sky has no current camera pose");
+        // PC race_track_sky::compose_track_transform: camera translation,
+        // identity basis, source vertical offset; no fabricated placement.
+        for(std::size_t i=0;i<models_.size();++i) {
+            auto transform=transforms_[i];
+            for(std::size_t axis=0;axis<3;++axis)transform[12+axis]=view.view->current.eye[axis]+sourceSkyOffset_[axis];
+            frame.RenderModel(const_cast<EditorMarkerModel&>(models_[i]),transform.data(),view,0,1.0f,worldFrames);
+        }
+        return;
+    }
     const std::size_t index=view.id>=1 && view.id<=3 ? 0u:1u;
     frame.RenderModel(const_cast<EditorMarkerModel&>(models_[index]),transforms_[index].data(),
         view,0,1.0f,worldFrames);

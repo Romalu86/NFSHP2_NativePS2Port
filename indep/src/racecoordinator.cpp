@@ -40,6 +40,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdlib.h>
 
 // PostMessage1496D8 keeps the accepted bounded Windows FIFO adaptation.
@@ -243,7 +244,8 @@ int32_t raceCoordinatorCalculateRacerPositions(const TrackScenarioCatalog& catal
     for (int32_t index=0;index<count;++index) {
         // PAL retains f0 from the preceding elevation query for the next
         // point's starting Z. Resetting every point to zero changes selection.
-        positions[index][2]=previousElevation;
+        const auto* source=trackSourceMarkerFind(&catalog,key,static_cast<uint32_t>(index));
+        positions[index][2]=source ? source->position[2]:previousElevation;
         previousElevation=terrainSurfaceElevation(&surface,positions[index],nullptr,nullptr,nullptr);
         positions[index][2]=previousElevation;
     }
@@ -256,19 +258,34 @@ namespace {
 // PDR and immediately preceding N_SOL prove this source path; see the
 // complete individual_construction_paths54.json instruction correspondence.
 void addRacingCar(World& world,RaceDriverInfo& selection,const float position[4],
-    CarDriverKind control)
+    CarDriverKind control,const TrackSourceMarker* sourcePose)
 {
     const auto& binding=hp2::WorldCarBindings(world);
     hp2::Require(binding.movement && binding.movement->route,
         "AddRacingCar has no actual track route");
+    const auto* route=binding.movement->route;
+    const bool sourceGround=route->nativePreparedPaths && route->sourceRoadNodes &&
+        route->nativePreparedInputVersion>=48u;
     TrackRouteLocation location;
-    trackRouteLocationAtPoint(binding.movement->route,&location,position);
+    if(sourceGround) {
+        // Imported roads may overlap in XY. Their authored grid has an
+        // actual elevation: Parkland83/grid7 otherwise seeds road9 at34%
+        // instead of road0 at98%, before RacingCar records previousPercent.
+        trackRouteLocationInitialize(&location);
+        trackRouteUpdateGroundLocation(route,&location,position);
+    } else trackRouteLocationAtPoint(route,&location,position);
     hp2::Require(location.node,"AddRacingCar could not locate the authored start position");
-    const auto heading=vectorAtan2Angle(location.direction[0],location.direction[1]);
+    const auto heading=sourcePose ? vectorAtan2Angle(sourcePose->forward[0],sourcePose->forward[1]) :
+        vectorAtan2Angle(location.direction[0],location.direction[1]);
     // PAL adds the actual coordinate.distance F12 argument; the beta body
     // did not pass this value. The constructor consumes the final argument.
     std::unique_ptr<Car> car(hp2::WorldCreateCar(world,selection,position,heading,location.distance));
     hp2::Require(car && car->Driver() && car->Movement(),"AddRacingCar construction failed");
+    // The generic released constructor consumes an XY distance hint and
+    // relocates again. Preserve this one complete source-ground coordinate
+    // before controller/recovery selection and Race participant creation.
+    // Old recordings and stock PS2 coordinates retain the literal path.
+    if(sourceGround)car->Movement()->routeLocation=location;
     auto& driver=*car->Driver();
     hp2::Require(carDriverChange(&driver,car.get(),control)==CAR_DRIVER_OK,
         "AddRacingCar controller construction failed");
@@ -318,7 +335,9 @@ void raceCoordinatorInitCars(World& world,const RaceParameters& parameters,
             if(selection.eliminated>0 || selection.startingPosition!=position)continue;
             if(selection.driverClass==1 || selection.driverClass==2)
                 addRacingCar(world,selection,positions[position-1],
-                    selection.driverClass==1 ? CAR_DRIVER_REAL : CAR_DRIVER_AI);
+                    selection.driverClass==1 ? CAR_DRIVER_REAL : CAR_DRIVER_AI,
+                    trackSourceMarkerFind(&catalog,hashString(parameters.reverse ?
+                        "BackwardStartingPosition":"ForwardStartingPosition"),static_cast<uint32_t>(position-1)));
             // A matching non-racer class also consumes this position. The
             // original does not search a later duplicate starting position.
             break;
@@ -345,7 +364,7 @@ void raceCoordinatorInitCars(World& world,const RaceParameters& parameters,
         hp2::Require(car && car->Driver() && car->Driver()->kind==CAR_DRIVER_AI &&
             car->Driver()->owner.ai,"InitCars AI table does not reference actual AI controllers");
         auto& driver=car->Driver()->owner.ai->base;
-        if(index==world.firstGroupEnd && !driverRoadSelectionValid(&firstRoad)) {
+        if(index==world.firstGroupEnd && !driverRoadSelectionValid(&firstRoad,&road)) {
             // Direct FindWhereIAm, not OnCarPlaced (which also resets the
             // controller and would introduce behavior absent from this call).
             driverAIRefreshRoad(&driver);
@@ -1351,6 +1370,22 @@ int32_t coordinatorReplayDemoMessage(GameSession& session,int32_t kind,intptr_t 
     }
 }
 
+// Native replay diagnostics observe the existing deferred owner only. No
+// retained state or snapshot bytes are introduced, and no guard is changed.
+void coordinatorTraceReplayControl(const char* event,const char* reason,const GameSession& session,
+    const ReplayManager& replay,const ReplaySnapshot* snapshot) noexcept
+{
+    const auto& clock=*session.bindings->clock;const auto* stream=replay.stream;char detail[640]{};
+    std::snprintf(detail,sizeof(detail),
+        "reason=%s session=%d loop=%d timer=%d end_loop=%d end_time=%d paused=%d desync=%d exhausted=%d native=%u snapshot=%s snapshot_loop=%d snapshot_time=%d snapshot_native=%u snapshot_bytes=%d read_position=%u write_position=%u read_count=%u write_count=%u stream_result=%d stream_error=%d",
+        reason,session.state,clock.worldLoopCounter,clock.worldTimer,replay.endCapturingLoopCount,replay.endCapturingTime,
+        replay.paused,replay.desynchronized,replay.exhausted,replay.nativeStateVersion,snapshot?snapshot->name:"none",
+        snapshot?snapshot->worldLoopCounter:-1,snapshot?snapshot->worldTimer:-1,snapshot?snapshot->nativeStateVersion:0u,
+        snapshot?snapshot->dataSize:0,stream?stream->readPosition:0u,stream?stream->writePosition:0u,
+        stream?stream->readCount:0u,stream?stream->writeCount:0u,stream?static_cast<int>(stream->result):-1,stream?stream->readError:0);
+    hp2::platform::RecordSessionEvent(event,detail);
+}
+
 // Complete PAL14B568..14B848. The real ReplayScreen owns replay controls;
 // snapshots and the return-to-present point remain in ReplayManager.
 int32_t coordinatorInstantReplayMessage(GameSession& session,int32_t kind,intptr_t argument)
@@ -1407,6 +1442,11 @@ int32_t coordinatorInstantReplayMessage(GameSession& session,int32_t kind,intptr
         if(owned.replayScreen)owned.replayScreen->Tick();
         return 1;
     case 11:
+        coordinatorTraceReplayControl("replay.exit",replay.State().desynchronized?"strict_desync":
+            replay.State().exhausted?"stream_exhausted":
+            binding.clock->worldLoopCounter>=replay.State().endCapturingLoopCount?"recorded_end":"explicit_or_other_request",
+            session,replay.State(),nullptr);
+        if(replay.State().desynchronized)owned.bindings.demoReplay->PreserveFailedSeekRecording(replay.Parameters());
         if(owned.endScreens)return raceCoordinatorChangeState(&session,RC_STATE_POST_RACE);
         if(replay.RestoreSnapshot("THE_PRESENT"))replay.State().desynchronized=0;
         (void)replay.DeleteSnapshot("THE_PRESENT");
@@ -1418,7 +1458,9 @@ int32_t coordinatorInstantReplayMessage(GameSession& session,int32_t kind,intptr
         for(std::size_t index=0;index<replay.ActiveSnapshotCount();++index)
             if(replay.ActiveSnapshot(index)==snapshot){retained=true;break;}
         if(!retained || !owned.replayScreen)return coordinatorFailure(&session,RC_RESULT_INVALID_BINDING);
+        coordinatorTraceReplayControl("replay.seek_request","deferred_action14",session,replay.State(),snapshot);
         replay.RestoreSnapshot(*snapshot);
+        coordinatorTraceReplayControl("replay.seek_applied","deferred_action14",session,replay.State(),snapshot);
         // Demo clip/test selection uses the same deferred action14 while
         // ReplayScreen owns this state. Complete only its actual pending
         // node, after restoration, just as in recorded Demo state9.

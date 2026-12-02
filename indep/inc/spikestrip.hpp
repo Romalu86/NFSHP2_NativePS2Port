@@ -52,6 +52,9 @@ typedef struct PursuitSpikeRegistry {
     PursuitSpikeStrip* freeStrips;
     struct PursuitSpikePoolBlock* expanded;
     size_t totalCapacity;
+    /* Immutable PRS1 course owner. Existing ownerSelector identifies the
+     * authored roadblock site during both creation and replay restoration. */
+    const struct TrackScenarioCatalog* sourceCourse;
 } PursuitSpikeRegistry;
 
 void pursuitGroundPoint(TerrainTopology* terrain, float output[4], const float point[2]);

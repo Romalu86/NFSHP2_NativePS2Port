@@ -22,6 +22,16 @@ int32_t carDriverVisualForcedDetail=-1;
 int32_t carDriverVisualForceAnimated=0;
 
 namespace hp2 {
+static const CarDriverVisualPlayback* presentedPlayback(const CarDriverVisual& visual)
+{
+    if(visual.presentationPrepared)
+        return visual.presentationPlayback.definition ? &visual.presentationPlayback:nullptr;
+    const auto time=visual.bindings.clock->worldTime;
+    for(const auto& candidate:visual.playback)
+        if(time>=candidate.startedTicks && time<candidate.endingTicks)return &candidate;
+    return nullptr;
+}
+
 void BuildDriverQuaternionTable(CarDriverVisual& visual,CarReplayAnimationController& animation,
     float rotations[CAR_DRIVER_VISUAL_BONE_COUNT][4],float translation[3])
 {
@@ -29,15 +39,9 @@ void BuildDriverQuaternionTable(CarDriverVisual& visual,CarReplayAnimationContro
     // carDriverVisualAdvance on PC: repeated views sample the same state.
     Require(visual.bindings.clock && animation.catalogue,"Driver pose lacks its live clock or catalogue");
     const auto time=visual.bindings.clock->worldTime;
-    const CarDriverVisualPlayback* playing=nullptr;
-    if(visual.presentationPrepared) {
-        if(visual.presentationPlayback.definition)playing=&visual.presentationPlayback;
-    } else {
-        // A newly created owner may be drawn before its first logical step.
-        // Read its requested pose without advancing the clock or curve.
-        for(const auto& candidate:visual.playback)
-            if(time>=candidate.startedTicks && time<candidate.endingTicks) {playing=&candidate;break;}
-    }
+    // A newly created owner may be drawn before its first logical step.
+    // Read the same requested pose as the attachment policy, without writes.
+    const auto* playing=presentedPlayback(visual);
     const auto steeringFrame=convertFloatToInt32(visual.steering.value);
     const auto* steering=carReplayAnimationFind(animation.catalogue,0x2bb7f510u);
     Require(steering && steering->boneCount==CAR_DRIVER_VISUAL_BONE_COUNT && steering->framePositions &&
@@ -94,19 +98,65 @@ void BuildDriverQuaternionTable(CarDriverVisual& visual,CarReplayAnimationContro
     }
 }
 
+// Wheel angle measured from both hand contacts in the shipped steering clip,
+// frames 15..45. The road-wheel angle has a different amplitude and phase.
+std::uint16_t DriverSteeringWheelAngle(const CarDriverVisual& visual) noexcept
+{
+    constexpr float angles[]={0.999689287f,0.990940574f,0.965859797f,0.925589695f,0.873394303f,0.810159372f,0.738435324f,0.659747978f,0.576415246f,0.489867099f,0.401732697f,0.314354266f,0.228334602f,0.146373479f,0.069683988f,0.000000000f,-0.073416617f,-0.144815052f,-0.220853165f,-0.300082155f,-0.381121177f,-0.462365691f,-0.543270352f,-0.621271534f,-0.695827517f,-0.764742099f,-0.825059794f,-0.876141274f,-0.915307802f,-0.940105300f,-0.949406248f};
+    const int sample=std::clamp(convertFloatToInt32(visual.steering.value),15,45)-15;
+    return static_cast<std::uint16_t>(convertFloatToInt32(angles[sample]*10430.378350470453f));
+}
+
+unsigned ImportedDriverLookBackHandMask(const EditorMarkerSolid& wheel) noexcept
+{
+    // Original PC90903 keeps the left hand on the wheel,90907 the right.
+    // Every imported racer/cop was checked against its actual leftsidedrive
+    // metadata. The full source wheel bounds distinguish RHD from LHD and
+    // central F1/F1LM; both central cars use the original90903 default.
+    float maximumY=wheel.positionMatrix[13];
+    for(unsigned axis=0;axis<3;++axis) {
+        const auto component=wheel.positionMatrix[axis*4+1];
+        maximumY+=component*(component<0 ? wheel.minimum[axis]:wheel.maximum[axis]);
+    }
+    return maximumY<0 ? 2u:1u;
+}
+
 std::size_t RenderDriverVisual(CarDriverVisual& visual,const float localToWorld[16],
     const SceneLightContext* lightContext,const CarCinematicScreen& view,EcstasyFrame& frame,
-    std::uint32_t flags,std::int32_t detail)
+    std::uint32_t flags,std::int32_t detail,const float steeringAttachment[16],unsigned lookBackHandMask)
 {
     // PAL1A9A30..1A9B30 retains the actual animated/static branch per slot.
     if(carDriverVisualForcedDetail>=0)detail=carDriverVisualForcedDetail;
     if(carDriverVisualForceAnimated && detail>=2)detail=1;
     Require(detail>=0 && detail<3,"Driver detail exceeds its three authored model slots");
+    if(steeringAttachment && !visual.animations[detail])
+        for(int i=0;i<3;++i)if(visual.animations[i]){detail=i;break;}
     if(auto* animation=visual.animations[detail]) {
         float rotations[CAR_DRIVER_VISUAL_BONE_COUNT][4],translation[3];
         BuildDriverQuaternionTable(visual,*animation,rotations,translation);
+        float targets[2][3];const float (*hands)[3]=nullptr;unsigned handMask=3;
+        // PC steering retains both rim contacts. Original PC look-back clips
+        //90903/90907 keep one hand on the rim and release the other; never
+        // constrain that authored free arm. Other gestures (including shifting)
+        // retain their arm motion. Only imported PC cars supply an attachment.
+        const auto* tree=editorMarkerModelAnimationTree(animation->model);
+        const auto* playing=presentedPlayback(visual);
+        const auto* gesture=playing ? playing->definition:nullptr;
+        const bool holdingWheel=!gesture || gesture->kind==4 || gesture->kind==5;
+        if(steeringAttachment && holdingWheel && tree && tree->nodeCount==42) {
+            if(gesture)handMask=lookBackHandMask;
+            // The rim attachment indexes the full rig's finger bones.
+            // Reduced authored rigs retain their original animation pose.
+            constexpr float contacts[]{0.3597265602f,2.7803186564f};
+            for(unsigned side=0;side<2;++side) {
+                const float grip[]{0,std::cos(contacts[side]),std::sin(contacts[side]),1};float point[4];
+                eMulVector4(point,steeringAttachment,grip);
+                for(unsigned axis=0;axis<3;++axis)targets[side][axis]=point[axis]-translation[axis];
+            }
+            hands=targets;
+        }
         return RenderDriverAnimationPose(visual.poseCache,*animation,localToWorld,translation,rotations,
-            CAR_DRIVER_VISUAL_BONE_COUNT,lightContext,view,frame,flags);
+            CAR_DRIVER_VISUAL_BONE_COUNT,lightContext,view,frame,flags,hands,handMask);
     }
     if(auto* model=visual.staticModels[detail])
         return frame.RenderModel(*model,localToWorld,view,flags,1.0f,

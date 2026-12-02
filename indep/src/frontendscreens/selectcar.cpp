@@ -366,15 +366,38 @@ struct CarSelector::Storage {
     float transition{},desiredTransition{};std::int32_t lastOrbitInput{};
     float radius{7.94950008392334f};std::array<float,4> offset{{-0.015769999474287033f,0.0f,-0.015769999474287033f,0.0f}};
     std::uint16_t vertical{0x3d60},fov{0x1c44},yaw{0x3efb};
-    std::array<std::uint32_t,10> swatches{},swatchTextures{};std::int32_t swatchCount{};
-    std::array<bool,10> swatchUsesBodyTexture{};
+    std::array<std::uint32_t,16> swatches{},swatchTextures{};std::int32_t swatchCount{};
+    std::array<bool,16> swatchUsesBodyTexture{};
     struct NativeBitmapLayout {
         FlailerBitmapChunk* bitmap{};
         std::uint32_t textureKey{};
-        float scaleX{},scaleY{},width{},height{};
+        float scaleX{},scaleY{},width{},height{},x{},y{};
+        std::array<std::array<float,2>,4> uv{};
     };
     std::vector<NativeBitmapLayout> nativeLayouts;
     std::list<FlailerBitmapChunk> nativeThumbnails;
+    FlailerBitmapChunk* nativePoliceStripe{};
+    struct HeaderArtwork {
+        std::uint32_t key{},width{},height{};
+        std::array<std::uint32_t,4> badge{},line{};
+    };
+    std::array<HeaderArtwork,2> headerArtwork{};
+    FlailerTextChunk* categoryText{};
+    FlailerTextChunk* categoryHint{};
+    FlailerTextChunk* categoryAction{};
+    FlailerBitmapChunk* categoryPanel{};
+    bool categorySplit{};
+    std::array<FlailerBitmapChunk*,2> categoryArrows{};
+    std::array<FlailerObjectChunk*,2> categoryStatus{};
+    std::array<std::array<float,2>,2> categoryStatusPosition{};
+    std::uint32_t categoryColor{};
+    bool categoryHovered{};
+    std::array<std::uint8_t,2> categoryShoulders{};
+    std::vector<std::int32_t> categories;
+    std::int32_t category{-1};
+    static std::int32_t Category(const CarDefinition& car) {
+        return car.bodyCategory==2 ? (car.pcVehicle?0:1):(car.pcVehicle?2:3);
+    }
     struct HiddenHelpThumbnail { FlailerObjectChunk* object; std::uint8_t visible; };
     std::vector<HiddenHelpThumbnail> helpThumbnails;
     bool helpThumbnailsHidden{};
@@ -399,6 +422,10 @@ struct CarSelector::Storage {
         ownsFrameEffects=false;
     }
     ~Storage() {
+        if(categoryText) {categoryText->visible=0;categoryText->DeleteFlailerStrip();}
+        if(categoryHint) {categoryHint->visible=0;categoryHint->DeleteFlailerStrip();}
+        if(categoryAction) {categoryAction->visible=0;categoryAction->DeleteFlailerStrip();}
+        for(unsigned i=0;i<2;++i)if(categoryStatus[i]) {categoryStatus[i]->SetTopLeftX(categoryStatusPosition[i][0]);categoryStatus[i]->SetTopLeftY(categoryStatusPosition[i][1]);}
         RestoreThumbnailsAfterHelp();
         // Alpha animations retain raw pointers to the screen's bitmap nodes.
         // Restore their saved alpha before unlinking our native thumbnails.
@@ -416,6 +443,7 @@ struct CarSelector::Storage {
             layout.bitmap->DeleteFlailerStrip();
             layout.bitmap->ChangeTexture(layout.textureKey);
             layout.bitmap->SetScaleX(layout.scaleX);layout.bitmap->SetScaleY(layout.scaleY);
+            layout.bitmap->SetTopLeftX(layout.x);layout.bitmap->SetTopLeftY(layout.y);layout.bitmap->textureCoordinates=layout.uv;
         }
         if(normal)normal->overrideModel=nullptr;
         if(reflection)reflection->overrideModel=nullptr;
@@ -433,7 +461,7 @@ struct CarSelector::Storage {
         for(const auto& layout:nativeLayouts)if(layout.bitmap==&bitmap)return layout;
         auto& resources=*Ui().resources;
         nativeLayouts.push_back({&bitmap,bitmap.textureKey,bitmap.scaleX,bitmap.scaleY,
-            resources.ScaledBitmapWidth(bitmap),resources.ScaledBitmapHeight(bitmap)});
+            resources.ScaledBitmapWidth(bitmap),resources.ScaledBitmapHeight(bitmap),bitmap.topLeftX,bitmap.topLeftY,bitmap.textureCoordinates});
         return nativeLayouts.back();
     }
     void NativeTexture(FlailerBitmapChunk& bitmap,std::uint32_t key,bool square) {
@@ -448,6 +476,70 @@ struct CarSelector::Storage {
             bitmap.SetScaleX(layout.scaleX);bitmap.SetScaleY(layout.scaleY);break;
         }
         bitmap.ChangeTexture(key);
+    }
+    const HeaderArtwork& OriginalHeader(bool nfs) {
+        auto& result=headerArtwork[nfs?1:0];if(result.key)return result;
+        result.key=hashString(nfs?"CARLOGO_BMWM5HP":"CARLOGO_MUSTANGCOP");
+        const auto* descriptor=Ui().resources->FindTexture(result.key);
+        const auto* texture=descriptor?textureInfoForDescriptor(descriptor):nullptr;
+        Require(texture,"Additional emblem lost its original composite artwork");
+        const auto pixels=DecodeTextureMipRgba(*texture,0,0,
+            ReadU32(descriptor->authoredRecord+0x44),result.width,result.height);
+        auto& line=result.line;std::uint32_t length=0;
+        for(std::uint32_t y=0;y<result.height;++y) {
+            std::uint32_t first=0;
+            for(std::uint32_t x=0;x<=result.width;++x)if(x==result.width || !pixels[(y*result.width+x)*4+3]) {
+                if(x-first>length){length=x-first;line={first,y,x,y+1};}first=x+1;
+            }
+        }
+        Require(length>result.width/4,"Original header has no horizontal stripe");
+        const auto covers=[&](std::uint32_t y) {
+            for(auto x=line[0];x<line[2];++x)if(!pixels[(y*result.width+x)*4+3])return false;
+            return true;
+        };
+        while(line[1] && covers(line[1]-1))--line[1];
+        while(line[3]<result.height && covers(line[3]))++line[3];
+        auto& badge=result.badge;badge={result.width,result.height,0,0};
+        for(std::uint32_t y=0;y<(nfs?line[1]:result.height);++y)
+            for(auto x=nfs?line[0]:line[2];x<result.width;++x)if(pixels[(y*result.width+x)*4+3]) {
+                badge[0]=std::min(badge[0],x);badge[1]=std::min(badge[1],y);
+                badge[2]=std::max(badge[2],x+1);badge[3]=std::max(badge[3],y+1);
+            }
+        Require(badge[2]>badge[0] && badge[3]>badge[1],"Original header has no visible emblem");
+        return result;
+    }
+    void HeaderCrop(FlailerBitmapChunk& bitmap,const HeaderArtwork& art,
+        const std::array<std::uint32_t,4>& crop,const FlailerBitmapChunk& logo) {
+        auto& resources=*Ui().resources;RememberBitmap(bitmap);bitmap.ChangeTexture(art.key);
+        bitmap.SetWidth(resources,(crop[2]-crop[0])*logo.scaleX);
+        bitmap.SetHeight(resources,(crop[3]-crop[1])*logo.scaleY);
+        bitmap.SetTopLeftX(logo.topLeftX+crop[0]*logo.scaleX);
+        bitmap.SetTopLeftY(logo.topLeftY+crop[1]*logo.scaleY);
+        // Decoding returns the padded mip extent. Flailer multiplies UVs by
+        // the authored (unpadded) dimensions before dividing by that extent.
+        const auto* record=bitmap.texture->authoredRecord;
+        const float w=float(ReadU16(record+36)),h=float(ReadU16(record+38));
+        bitmap.textureCoordinates={{{crop[0]/w,crop[1]/h},{crop[2]/w,crop[1]/h},
+            {crop[2]/w,crop[3]/h},{crop[0]/w,crop[3]/h}}};
+        bitmap.DeleteFlailerStrip();
+    }
+    void LayoutCategory() {
+        if(!categoryText || !categoryPanel)return;
+        auto& resources=*Ui().resources;
+        const float left=categoryPanel->topLeftX,width=resources.ScaledBitmapWidth(*categoryPanel);
+        categoryText->SetTopLeftX(left+width*.5f);
+        categoryText->SetTopLeftY(categoryPanel->topLeftY+
+            (resources.ScaledBitmapHeight(*categoryPanel)-resources.ScaledTextHeight(*categoryText))*.5f);
+        for(unsigned i=0;i<2;++i)if(auto* arrow=categoryArrows[i]) {
+            arrow->SetTopLeftX(i?left+width-resources.ScaledBitmapWidth(*arrow)-4.0f:left+4.0f);
+            arrow->SetTopLeftY(categoryPanel->topLeftY);
+        }
+        if(categorySplit && categoryHint && categoryAction) {
+            categoryHint->SetTopLeftX(left+width+12.0f);
+            categoryHint->SetTopLeftY(categoryPanel->topLeftY);
+            categoryAction->SetTopLeftX(categoryHint->topLeftX+resources.ScaledTextWidth(*categoryHint,Ui().language)+12.0f);
+            categoryAction->SetTopLeftY(categoryText->topLeftY);
+        }
     }
     void CreateTrafficThumbnails() {
         if(std::none_of(nodes.begin(),nodes.end(),[](const VisibleCar& car){return car.definition->bodyCategory==2 || car.definition->originalModelCode>=0;}))return;
@@ -472,6 +564,62 @@ struct CarSelector::Storage {
             bitmap.next=&target->objects;bitmap.previous=target->objects.previous;
             bitmap.previous->next=&bitmap;target->objects.previous=&bitmap;
         }
+    }
+    void CreateNativePoliceBadge() {
+        auto& resources=*Ui().resources;
+        if(resources.FindObject(screen,0x729a0c4bu,2))return;
+        const bool needsBadge=std::any_of(nodes.begin(),nodes.end(),[](const VisibleCar& node) {
+            return node.definition->bodyCategory==1 || node.definition->pursuitConfiguration;
+        });
+        if(!needsBadge)return;
+        auto* target=resources.FindScreen(screen);
+        auto* logo=resources.FindObject(screen,0xb270d4a5u,2);
+        auto* splitLogo=resources.FindObject(0x18dc8e52u,0xb270d4a5u,2);
+        auto* splitBadge=resources.FindObject(0x18dc8e52u,0x729a0c4bu,2);
+        Require(target && logo && splitLogo && splitBadge,"Additional police badge lost its authored layouts");
+        const auto& reference=*static_cast<FlailerBitmapChunk*>(splitBadge);
+        // Reuse the original emblem inside the full single-player logo extent.
+        // Full-width police/NFS branding puts the emblem at the right edge.
+        nativeThumbnails.push_back(reference);auto& bitmap=nativeThumbnails.back();
+        bitmap.strip=nullptr;bitmap.visible=0;bitmap.parentKey=logo->parentKey;
+        bitmap.ChangeTexture(hashString("LOGO_SHERIFF"));
+        const auto height=resources.ScaledBitmapHeight(*static_cast<FlailerBitmapChunk*>(logo));
+        bitmap.SetWidth(resources,height);bitmap.SetHeight(resources,height);
+        bitmap.topLeftX=logo->topLeftX+resources.ScaledBitmapWidth(*static_cast<FlailerBitmapChunk*>(logo))-height;
+        bitmap.topLeftY=logo->topLeftY;
+        bitmap.next=&target->objects;bitmap.previous=target->objects.previous;
+        bitmap.previous->next=&bitmap;target->objects.previous=&bitmap;
+        const auto* descriptor=resources.FindTexture(hashString("CARLOGO_MUSTANGCOP"));
+        const auto* texture=descriptor?textureInfoForDescriptor(descriptor):nullptr;
+        Require(texture && texture->descriptor,"PC police stripe lost its original logo artwork");
+        std::uint32_t width{},heightPixels{};
+        const auto pixels=DecodeTextureMipRgba(*texture,0,0,ReadU32(texture->descriptor->authoredRecord+0x44),width,heightPixels);
+        std::uint32_t first=0,row=0,length=0;
+        for(std::uint32_t y=0;y<heightPixels;++y) {
+            std::uint32_t start=0;
+            for(std::uint32_t x=0;x<=width;++x) {
+                if(x<width && pixels[(y*width+x)*4+3])continue;
+                if(x-start>length) {first=start;row=y;length=x-start;}start=x+1;
+            }
+        }
+        Require(length>width/4,"Original police logo has no horizontal stripe");
+        const auto covers=[&](std::uint32_t y){for(std::uint32_t x=first;x<first+length;++x)if(!pixels[(y*width+x)*4+3])return false;return true;};
+        auto top=row,bottom=row+1;while(top && covers(top-1))--top;while(bottom<heightPixels && covers(bottom))++bottom;
+        nativeThumbnails.push_back(*static_cast<FlailerBitmapChunk*>(logo));auto& stripe=nativeThumbnails.back();
+        nativePoliceStripe=&stripe;stripe.key=hashString("PC_POLICE_STRIPE");stripe.strip=nullptr;stripe.visible=0;
+        stripe.ChangeTexture(descriptor);stripe.parentKey=logo->parentKey;stripe.colors=reference.colors;
+        // Keep adjacent transparent source rows so the native integer-sized
+        // bitmap quad cannot round a subpixel-height authored line to zero.
+        const auto cropTop=top?top-1:top,cropBottom=std::min(bottom+1,heightPixels);
+        const float scaleX=static_cast<FlailerBitmapChunk*>(logo)->scaleX,scaleY=static_cast<FlailerBitmapChunk*>(logo)->scaleY;
+        stripe.SetWidth(resources,length*scaleX);stripe.SetHeight(resources,(cropBottom-cropTop)*scaleY);
+        stripe.topLeftX=logo->topLeftX+first*scaleX;stripe.topLeftY=logo->topLeftY+cropTop*scaleY;
+        const float authoredWidth=static_cast<float>(ReadU16(descriptor->authoredRecord+36));
+        const float authoredHeight=static_cast<float>(ReadU16(descriptor->authoredRecord+38));
+        stripe.textureCoordinates={{{first/authoredWidth,cropTop/authoredHeight},{(first+length)/authoredWidth,cropTop/authoredHeight},
+            {(first+length)/authoredWidth,cropBottom/authoredHeight},{first/authoredWidth,cropBottom/authoredHeight}}};
+        stripe.next=&target->objects;stripe.previous=target->objects.previous;
+        stripe.previous->next=&stripe;target->objects.previous=&stripe;
     }
     float SeparatorWidth()const {
         auto* object=Ui().resources->FindObject(screen,0x2561a343u,2);
@@ -527,6 +675,79 @@ CarSelector::CarSelector(SelectCarScreenServices& services,FrontendPlayerInfo& p
     // Register them before FlailerAlphaAnimation enumerates that group, so
     // Orbit/idle transitions capture their actual per-corner alpha too.
     own.CreateTrafficThumbnails();
+    own.CreateNativePoliceBadge();
+    const bool extras=applicationNativeGameplay.trafficVehicles || std::any_of(own.nodes.begin(),own.nodes.end(),
+        [](const auto& node){return node.selectionFlag && node.definition->originalModelCode>=0;});
+    if(extras)for(const auto& node:own.nodes)if(node.selectionFlag) {
+        const auto category=Storage::Category(*node.definition);
+        if(std::find(own.categories.begin(),own.categories.end(),category)==own.categories.end())own.categories.push_back(category);
+    }
+    std::sort(own.categories.begin(),own.categories.end());
+    if(own.categories.size()>1) {
+        auto& resources=*own.Ui().resources;
+        constexpr std::uint32_t full=0xb5074ab4u;
+        // FRONTB is rebuilt when a race returns to the frontend. PC_BACK_*
+        // are optional clones normally installed by Options/Profile startup,
+        // not authored templates or a prerequisite for Select Car.
+        const FlailerTextChunk* caption=nullptr;const FlailerTextChunk* prompt=nullptr;
+        const auto readFooter=[&](const FlailerScreenResource* page) {
+            if(!page)return;
+            for(auto* object=page->objects.next;object!=&page->objects;object=object->next) {
+                if(object->kind!=1)continue;
+                const auto* text=static_cast<const FlailerTextChunk*>(object);
+                if(text->languageId==12000)caption=text;
+                if(!text->languageId && text->fontKey==hashString("BUTTONSOUT") &&
+                    std::strcmp(text->text,"k")==0)prompt=text;
+            }
+        };
+        const auto* target=resources.FindScreen(screen);
+        Require(target,"Vehicle category has no actual selector screen");
+        readFooter(target);
+        if((!caption || !prompt) && target->sharedScreenKey)readFooter(resources.FindScreen(target->sharedScreenKey));
+        // Both split views use the original common single-player footer style,
+        // but their category controls belong to their own thumbnail group.
+        if(!caption || !prompt)readFooter(resources.FindScreen(full));
+        const auto* parent=resources.FindObject(screen,0x918e8f0du,2); // authored THUMBNAIL_FRAME
+        Require(caption && prompt && parent,"Vehicle category lost its authored Help/thumbnail owners");
+        // Make the existing native Back adaptation available on this fresh
+        // FRONTB owner as well; selecting a car must not require visiting Options.
+        resources.AddNativeBackHints();
+        own.categoryText=&resources.CloneNativeText(screen,*caption,hashString("PC_VEHICLE_CATEGORY"));
+        own.categoryText->parentKey=parent->parentKey;
+        own.categoryText->formatOptions=(caption->formatOptions&~(1u|4u|8u|0x10u|0x20u|0x40u))|4u;
+        own.categoryText->clipObjectKey=0;own.categoryColor=caption->color;
+        own.categoryHint=&resources.CloneNativeText(screen,*prompt,hashString("PC_VEHICLE_CATEGORY_HINT"));
+        own.categoryHint->parentKey=parent->parentKey;
+        own.categoryHint->fontKey=caption->fontKey;
+        resources.SetLocalizedText(screen,own.categoryHint->key,"\x8a + \x8b");own.categoryHint->nativePhysicalButtonLabel=true;
+        own.categoryHint->nativeSplitFirstPlayerShoulders=split && port==0;
+        own.categoryAction=&resources.CloneNativeText(screen,*caption,hashString("PC_VEHICLE_CATEGORY_ACTION"));
+        own.categoryAction->parentKey=parent->parentKey;
+        const auto clone=[&](std::uint32_t source,std::uint32_t key) -> FlailerBitmapChunk* {
+            auto* prototype=static_cast<FlailerBitmapChunk*>(resources.FindObject(full,source,2));
+            auto* target=resources.FindScreen(screen);Require(prototype && target,"Category lost its original selector artwork");
+            own.nativeThumbnails.push_back(*prototype);auto& bitmap=own.nativeThumbnails.back();
+            bitmap.strip=nullptr;bitmap.key=key;bitmap.parentKey=parent->parentKey;bitmap.visible=1;
+            bitmap.next=&target->objects;bitmap.previous=target->objects.previous;
+            bitmap.previous->next=&bitmap;target->objects.previous=&bitmap;return &bitmap;
+        };
+        own.categoryPanel=clone(0xc861485eu,hashString("PC_VEHICLE_CATEGORY_PANEL"));
+        own.categorySplit=split;
+        own.categoryPanel->SetTopLeftX(28);own.categoryPanel->SetTopLeftY(split?(view==1?199.0f:439.0f):370.0f);
+        own.categoryPanel->SetWidth(resources,230);own.categoryPanel->SetHeight(resources,24);
+        own.categoryArrows[0]=clone(0x84f544f3u,hashString("PC_VEHICLE_CATEGORY_LEFT"));
+        own.categoryArrows[1]=clone(0xabb370a6u,hashString("PC_VEHICLE_CATEGORY_RIGHT"));
+        for(unsigned i=0;i<2;++i)if(auto* status=resources.FindObject(screen,i?0x736163fcu:0x09b562fdu,1)) {
+            own.categoryStatus[i]=status;own.categoryStatusPosition[i]={status->topLeftX,status->topLeftY};
+        }
+        if(split) {
+            own.categoryHint->SetTopLeftX(272);own.categoryHint->SetTopLeftY(own.categoryPanel->topLeftY);
+            own.categoryAction->SetTopLeftX(272+resources.ScaledTextWidth(*own.categoryHint,own.Ui().language)+12);
+            own.categoryAction->SetTopLeftY(own.categoryText->topLeftY);
+        }
+        own.LayoutCategory();
+    }else own.categories.clear();
+    UpdateVehicleCategory();
     // PAL195198/1951AC/1951C0 use the group constructor248360.
     // These are group hashes, not individual object keys.
     constexpr std::uint32_t fadeGroups[]{0x0015678fu,0x036e80bfu,0x0961a600u};
@@ -631,16 +852,15 @@ void CarSelector::ShowLoadedCar()
 void CarSelector::SetupSwatches()
 {
     auto& own=*storage_;auto& resources=*own.Ui().resources;
-    for(std::int32_t i=0;i<own.swatchCount;++i)resources.SetObjectVisibility(own.screen,own.swatches[static_cast<std::size_t>(i)],0);
+    for(std::int32_t i=0;i<std::min(10,own.swatchCount);++i)resources.SetObjectVisibility(own.screen,own.swatches[static_cast<std::size_t>(i)],0);
     const auto& car=*visibleCars.current;own.swatchCount=car.availability->skinCount;
-    Require(own.swatchCount>=0 && own.swatchCount<=10,"Car selector authored swatches exceed source extent");
+    Require(own.swatchCount>=0 && own.swatchCount<=16,"Car selector authored swatches exceed source extent");
     for(std::int32_t i=0;i<own.swatchCount;++i) {
-        const auto index=static_cast<std::size_t>(i);own.swatches[index]=SelectCarIndexedKey("SWATCH_%d",i);
+        const auto index=static_cast<std::size_t>(i);if(i<10)own.swatches[index]=SelectCarIndexedKey("SWATCH_%d",i);
         const auto* skin=own.services->menus->raceSetup->cars->FindSkin(car.definition->modelCode,car.availability->skinNumbers[index],car.definition->bodyCategory!=2);
         Require(skin,"Car selector swatch has no actual skin descriptor");
-        // Added A098 traffic has explicit colour-token chips, just like its
-        // racers. A body atlas is not a colour swatch or a dashboard icon.
-        own.swatchUsesBodyTexture[index]=car.definition->bodyCategory==2 && car.definition->originalModelCode<0;
+        // Released traffic uses its skin atlas when no dedicated UI chip exists.
+        own.swatchUsesBodyTexture[index]=car.definition->bodyCategory==2 || skin->colorSwatchTextureKey==0;
         own.swatchTextures[index]=own.swatchUsesBodyTexture[index] ?
             hashString((car.definition->baseName+"_SKIN"+std::to_string(skin->skinNumber)).c_str()):skin->colorSwatchTextureKey;
     }
@@ -654,25 +874,29 @@ void CarSelector::UpdateSwatches()
     for(auto key:{0xedf2e4eeu,0x20d73d01u,0x7fe46db3u})resources.SetObjectVisibility(own.screen,key,visible?1:0);
     if(!visible)return;
     resources.SetTopLeftPosition(own.screen,0xedf2e4eeu,x,y-22);
-    for(std::int32_t i=0;i<own.swatchCount;++i) {
-        const auto index=static_cast<std::size_t>(i);auto* object=resources.FindObject(own.screen,own.swatches[index],2);
+    const auto first=std::clamp(visibleCars.current->skinIndex-4,0,std::max(0,own.swatchCount-10));
+    const auto shown=std::min(10,own.swatchCount);
+    for(std::int32_t i=0;i<shown;++i) {
+        const auto slot=static_cast<std::size_t>(i),index=static_cast<std::size_t>(first+i);auto* object=resources.FindObject(own.screen,own.swatches[slot],2);
         Require(object,"Car selector is missing an authored SWATCH bitmap");
         auto& bitmap=*static_cast<FlailerBitmapChunk*>(object);
-        if(own.swatchUsesBodyTexture[static_cast<std::size_t>(i)]) {
+        if(own.swatchUsesBodyTexture[index]) {
             (void)own.RememberBitmap(bitmap);
             // Pending asynchronous car loads have no pixel owner yet. Keep
             // the cell hidden until that exact skin arrives; never resolve
             // the renderer's missing/default texture as a colour choice.
             if(!own.services->resources->ResolveTexture(own.swatchTextures[index],false)) {
                 bitmap.DeleteFlailerStrip();bitmap.ChangeTexture(own.swatchTextures[index]);
-                resources.SetObjectVisibility(own.screen,own.swatches[index],0);continue;
+                resources.SetObjectVisibility(own.screen,own.swatches[slot],0);continue;
             }
             own.NativeTexture(bitmap,own.swatchTextures[index],false);
-        } else own.AuthoredTexture(bitmap,own.swatchTextures[index]);
-        resources.SetObjectVisibility(own.screen,own.swatches[index],1);resources.SetTopLeftPosition(own.screen,own.swatches[index],x,y+18*i);
+        } else if(visibleCars.current->definition->originalModelCode>=0)
+            own.NativeTexture(bitmap,own.swatchTextures[index],true);
+        else own.AuthoredTexture(bitmap,own.swatchTextures[index]);
+        resources.SetObjectVisibility(own.screen,own.swatches[slot],1);resources.SetTopLeftPosition(own.screen,own.swatches[slot],x,y+18*i);
     }
-    resources.SetTopLeftPosition(own.screen,0x7fe46db3u,x-4,y+18*visibleCars.current->skinIndex-4);
-    resources.SetTopLeftPosition(own.screen,0x20d73d01u,x,y+18*own.swatchCount+2);
+    resources.SetTopLeftPosition(own.screen,0x7fe46db3u,x-4,y+18*(visibleCars.current->skinIndex-first)-4);
+    resources.SetTopLeftPosition(own.screen,0x20d73d01u,x,y+18*shown+2);
 }
 void CarSelector::SetupThumbnails()
 {
@@ -729,6 +953,7 @@ void CarSelector::UpdateThumbnails()
     const auto y=own.screen==0x18dc8e52u?25:own.screen==0x18dc8e53u?265:402;
     float separator=0.0f;
     for(auto& car:own.nodes) {
+        if(car.selectionOrder<0)continue;
         const float base=own.thumbnails.value+39.0f*static_cast<float>(car.selectionOrder);
         if(!car.selectionFlag && !separated) {
             resources.SetObjectVisibility(own.screen,0x2561a343u,1);
@@ -764,9 +989,48 @@ void SetSelectCarGenericBranding(FlailerResources& resources,std::uint32_t scree
         } else if(node->key!=0x729a0c4bu)node->visible=1;
     }
 }
+void CarSelector::UpdateVehicleCategory(std::int32_t direction)
+{
+    auto& own=*storage_;if(own.categories.empty())return;
+    if(own.category<0)own.category=Storage::Category(*visibleCars.current->definition);
+    auto found=std::find(own.categories.begin(),own.categories.end(),own.category);
+    std::int32_t index=found==own.categories.end()?0:static_cast<std::int32_t>(found-own.categories.begin());
+    index=(index+direction+static_cast<std::int32_t>(own.categories.size()))%static_cast<std::int32_t>(own.categories.size());
+    own.category=own.categories[static_cast<std::size_t>(index)];
+    auto* previous=visibleCars.current;visibleCars.root.next=visibleCars.root.previous=&visibleCars.root;
+    std::int32_t order=0;VisibleCar* firstPlayable=nullptr;
+    for(auto& node:own.nodes) {
+        node.selectionOrder=-1;if(Storage::Category(*node.definition)!=own.category)continue;
+        node.selectionOrder=order++;node.previous=visibleCars.root.previous;node.next=&visibleCars.root;
+        node.previous->next=&node;visibleCars.root.previous=&node;
+        if(!firstPlayable && node.selectionFlag)firstPlayable=&node;
+    }
+    Require(order>0,"Selected vehicle category is empty");
+    if(!previous || previous->selectionOrder<0)visibleCars.current=firstPlayable?firstPlayable:visibleCars.root.next;
+    if(own.categoryText) {
+        constexpr const char* labels[6][4]={
+            {"PC Traffic","PS2 Traffic","PC Vehicles","PS2 Vehicles"},
+            {"Trafic PC","Trafic PS2","Vehicules PC","Vehicules PS2"},
+            {"PC-Verkehr","PS2-Verkehr","PC-Fahrzeuge","PS2-Fahrzeuge"},
+            {"Traffico PC","Traffico PS2","Veicoli PC","Veicoli PS2"},
+            {"Trafico PC","Trafico PS2","Vehiculos PC","Vehiculos PS2"},
+            {"PC-trafik","PS2-trafik","PC-fordon","PS2-fordon"}};
+        const auto language=std::clamp(own.Ui().language->currentLanguage,0,5);
+        constexpr const char* captions[]{"Category","Categorie","Kategorie","Categoria","Categoria","Kategori"};
+        own.LayoutCategory();
+        own.Ui().resources->SetFittedText(own.screen,own.categoryText->key,own.Ui().language,labels[language][own.category]);
+        own.Ui().resources->SetLocalizedText(own.screen,own.categoryAction->key,captions[language]);
+        own.categoryText->visible=1;
+    }
+    if(own.locked) {
+        own.locked->SetCurrentCar(*visibleCars.current,own.cheat,own.view==2?1:0);
+        SetupThumbnails();SetLogo();UpdateInfoBarAtTop();SetupSwatches();AdjustHelpMessage();
+    }
+}
 void CarSelector::SetLogo()
 {
     auto& own=*storage_;auto& resources=*own.Ui().resources;const auto& car=*visibleCars.current->definition;
+    if(own.nativePoliceStripe)own.nativePoliceStripe->visible=0;
     if(own.Cloaked(*visibleCars.current)) {
         resources.SetObjectVisibility(own.screen,0x39e91754u,0);
         SetSelectCarGenericBranding(resources,own.screen,true);
@@ -778,18 +1042,20 @@ void CarSelector::SetLogo()
         // The PC-only traffic catalogue has no manufacturer logo in the
         // authored racer UI. Do not replace CARLOGO with a '?' bitmap: hide
         // the real logo object/strip while retaining the Generic name label.
-        const std::string label=car.nativeDisplayName.empty() ? "Generic "+car.name:car.nativeDisplayName;
+        const std::string label=car.pcVehicle?car.GetFullName(*own.Ui().language):
+            car.nativeDisplayName.empty()?"Generic "+car.name:car.nativeDisplayName;
         resources.SetLocalizedText(own.screen,0x39e91754u,label.c_str());
         SetSelectCarGenericBranding(resources,own.screen,true);
         return;
     }
     SetSelectCarGenericBranding(resources,own.screen,false);
-    auto name=car.originalModelCode>=0 ? own.services->menus->raceSetup->cars->Car(static_cast<std::size_t>(car.originalModelCode)).name:car.name;
+    auto name=car.originalModelCode>=0 ? car.presentationName:car.name;
     // FRONTB retains the original M5HP/Z8HP/SpiderHP logos. Use that
     // authored NFS branding, including the original split-screen overlay.
     if(car.originalModelCode>=0 && car.pursuitConfiguration)
-        name=car.originalModelCode==21?(splitScreen?"SPIDER":car.name):name+"HP";
-    if(splitScreen) {
+        name=(car.originalModelCode==21 || car.originalModelCode==22)?"SPIDER":
+            name.size()>=2 && name.compare(name.size()-2,2,"HP")==0?name:name+"HP";
+    {
         if(car.pursuitConfiguration && name.size()>=2 && name.compare(name.size()-2,2,"HP")==0) {
             if(name=="SPIDERHP")name="SPIDERHP2P";else {Require(name.size()>=2,"Car logo authored name is shorter than its suffix");name.resize(name.size()-2);}
         } else if(car.bodyCategory==1) {
@@ -799,14 +1065,41 @@ void CarSelector::SetLogo()
         }
     }
     if(auto* logo=resources.FindObject(own.screen,0xb270d4a5u,2))own.AuthoredTexture(*static_cast<FlailerBitmapChunk*>(logo),hashString(("CARLOGO_"+name).c_str()));
-    std::uint32_t extra=0;if(splitScreen)extra=car.bodyCategory==1?hashString("LOGO_SHERIFF"):car.pursuitConfiguration?hashString("LOGO_NFS"):0;
+    const auto extra=car.bodyCategory==1?hashString("LOGO_SHERIFF"):
+        car.pursuitConfiguration?hashString("LOGO_NFS"):0u;
     resources.SetObjectVisibility(own.screen,0x729a0c4bu,extra?1:0);
-    if(extra)if(auto* logo=resources.FindObject(own.screen,0x729a0c4bu,2))static_cast<FlailerBitmapChunk*>(logo)->ChangeTexture(extra);
+    if(extra) {
+        auto* logo=static_cast<FlailerBitmapChunk*>(resources.FindObject(own.screen,0xb270d4a5u,2));
+        auto* badge=static_cast<FlailerBitmapChunk*>(resources.FindObject(own.screen,0x729a0c4bu,2));
+        Require(logo && badge,"Additional emblem lost its original header owner");
+        const auto& art=own.OriginalHeader(extra==hashString("LOGO_NFS"));
+        own.HeaderCrop(*badge,art,art.badge,*logo);
+    }
+    if(own.nativePoliceStripe && extra && !splitScreen) {
+        auto* logo=static_cast<FlailerBitmapChunk*>(resources.FindObject(own.screen,0xb270d4a5u,2));
+        auto* badge=static_cast<FlailerBitmapChunk*>(resources.FindObject(own.screen,0x729a0c4bu,2));
+        const auto& art=own.OriginalHeader(extra==hashString("LOGO_NFS"));
+        auto crop=art.line;if(crop[1])--crop[1];crop[3]=std::min(crop[3]+1,art.height);
+        if(logo)own.HeaderCrop(*own.nativePoliceStripe,art,crop,*logo);
+        const auto* descriptor=logo?resources.FindTexture(logo->textureKey):nullptr;
+        const auto* texture=descriptor?textureInfoForDescriptor(descriptor):nullptr;
+        if(texture && badge) {
+            std::uint32_t width{},height{};const auto pixels=DecodeTextureMipRgba(*texture,0,0,ReadU32(descriptor->authoredRecord+0x44),width,height);
+            std::uint32_t right=0;for(std::uint32_t y=0;y<height;++y)for(std::uint32_t x=0;x<width;++x)
+                if(pixels[(y*width+x)*4+3])right=std::max(right,x+1);
+            const auto end=logo->topLeftX+art.line[2]*logo->scaleX;
+            const auto begin=logo->topLeftX+right*logo->scaleX;
+            own.nativePoliceStripe->SetTopLeftX(begin);
+            own.nativePoliceStripe->SetWidth(resources,std::max(0.0f,end-begin));
+            own.nativePoliceStripe->visible=end>begin;
+        }
+    }
+
 }
 void CarSelector::UpdateInfoBarAtTop()
 {
     auto& own=*storage_;auto& resources=*own.Ui().resources;auto& language=*own.Ui().language;const auto& car=*visibleCars.current->definition;
-    const bool display=!own.Cloaked(*visibleCars.current) && car.bodyCategory==0;
+    const bool display=!own.Cloaked(*visibleCars.current) && (car.bodyCategory==0 || car.pcVehicle);
     for(auto key:{0x0c0384ccu,0xe6882001u,0xe79e7936u,0x02920d75u,0xd8b0bab5u,0xc86209a4u,0xc86209a5u,0xc86209a6u})
         resources.SetObjectVisibility(own.screen,key,display?1:0);
     if(display) {
@@ -816,17 +1109,29 @@ void CarSelector::UpdateInfoBarAtTop()
         resources.Printf(own.screen,0x0c0384ccu,"%s%s %s",language.GetString(speedId),modified?"+":"",language.GetString(units?0x2234b:0x2234a));
         resources.Printf(own.screen,0xe6882001u,"%s%s %s",language.GetString(ids.accelerationLanguageId),modified?"-":"",language.GetString(0xa410));
         resources.Printf(own.screen,0xe79e7936u,"%s%s %s",language.GetString(ids.powerLanguageId),modified?"+":"",language.GetString(0xabe0));
+        if(car.pcVehicle) {
+            const auto& specs=car.pcDisplaySpecifications;
+            const auto spec=[&](std::uint32_t key,float value,const char* format,std::uint32_t unit) {
+                if(value>0)resources.Printf(own.screen,key,format,value,language.GetString(unit));
+                else resources.Printf(own.screen,key,"? %s",language.GetString(unit));
+            };
+            spec(0x0c0384ccu,specs[units?2:1],"%.0f %s",units?0x2234b:0x2234a);
+            spec(0xe6882001u,specs[0],"%.1f %s",0xa410);
+            spec(0xe79e7936u,specs[3],"%.0f %s",0xabe0);
+        }
         resources.Printf(own.screen,0x02920d75u,"%d",static_cast<std::int32_t>(car.routeVehicleClass)+1);
         resources.Printf(own.screen,0xd8b0bab5u,"%s",language.GetString(0xbfb1));
     }
-    const auto unlocked=static_cast<std::int32_t>(std::count_if(own.nodes.begin(),own.nodes.end(),[](const auto& node){return node.selectionFlag;}));
-    resources.Printf(own.screen,0x09b562fdu,"%s %d/%d",language.GetString(0xbfaf),unlocked,static_cast<std::int32_t>(own.nodes.size()));
+    const auto unlocked=static_cast<std::int32_t>(std::count_if(own.nodes.begin(),own.nodes.end(),[](const auto& node){return node.selectionOrder>=0 && node.selectionFlag;}));
+    const auto count=static_cast<std::int32_t>(std::count_if(own.nodes.begin(),own.nodes.end(),[](const auto& node){return node.selectionOrder>=0;}));
+    resources.Printf(own.screen,0x09b562fdu,"%s %d/%d",language.GetString(0xbfaf),unlocked,count);
     resources.SetObjectVisibility(own.screen,0x09b562fdu,own.Frontend().UseTheRaceEvent()?0:1);
 }
 void CarSelector::UpdateFadeGroups()
 {
     auto& own=*storage_;own.alpha[0]->SetAlphaScale(1.0f-std::min(own.transition*3.0f,1.0f));
-    own.alpha[1]->SetAlphaScale(visibleCars.current->definition->bodyCategory==1?0.0f:own.transition);
+    const auto& car=*visibleCars.current->definition;
+    own.alpha[1]->SetAlphaScale(car.bodyCategory==1 && !car.pcVehicle?0.0f:own.transition);
     if(own.transition==1.0f)own.alpha[2]->SetAlphaScale(0.0f);
     else if(own.desiredTransition==0.0f && own.transition<0.3333333432674408f)own.alpha[2]->SetAlphaScale(1.0f);
 }
@@ -860,9 +1165,14 @@ void CarSelector::EnterOrbitMode()
         auto* manager=worldSpeechGetInstance();Require(manager && manager->messages && manager->messages->engine,
             "Car preview speech has no actual localized SPCH owner");
         auto* engine=manager->messages->engine;
-        const auto description=static_cast<std::uint32_t>(worldSpeechConvertCarTypeToDescription(car.originalModelCode>=0 ? car.originalModelCode:car.modelCode));
-        if(car.bodyCategory==1)(void)spchAddEventV(engine,0xd3,&description,1);
-        else {const std::uint32_t parameters[]{car.pursuitConfiguration?1u:0u,description};(void)spchAddEventV(engine,0x92,parameters,2);}
+        if(car.originalModelCode>=0) {
+            const auto result=worldSpeechDescribeSelectedCar(manager,*own.services->menus->raceSetup->cars,car.modelCode);
+            Require(result==WORLD_SPEECH_OK || result==WORLD_SPEECH_SUPPRESSED,"Additional car description selection failed");
+        }else {
+            const auto description=static_cast<std::uint32_t>(worldSpeechConvertCarTypeToDescription(car.modelCode));
+            if(car.bodyCategory==1)(void)spchAddEventV(engine,0xd3,&description,1);
+            else {const std::uint32_t parameters[]{car.pursuitConfiguration?1u:0u,description};(void)spchAddEventV(engine,0x92,parameters,2);}
+        }
     }
     AdjustHelpMessage();own.camera->SetMode(1);
 }
@@ -892,6 +1202,20 @@ void CarSelector::SummonPopup()
 void CarSelector::Tick()
 {
     auto& own=*storage_;CarAppearanceSelection ride{};
+    if(own.categoryHint) {
+        const auto* host=own.services->menus->pcHost;
+        const auto device=host && host->PromptDevice()==platform::NativePromptDevice::Keyboard ?
+            platform::NativePromptDevice::Keyboard:host?host->GamepadPromptDevice(std::max(own.port,0)):platform::NativePromptDevice::Original;
+        const bool visible=selectionState==0 && own.transition==0.0f;
+        own.categoryText->visible=visible;own.categoryAction->visible=visible;own.categoryPanel->visible=visible;
+        for(auto* arrow:own.categoryArrows)arrow->visible=visible;
+        if(!visible)for(unsigned i=0;i<2;++i)if(own.categoryStatus[i])own.categoryStatus[i]->SetTopLeftY(own.categoryStatusPosition[i][1]);
+        if(own.categoryHint->nativePhysicalButtonDevice!=device || bool(own.categoryHint->visible)!=visible) {
+            own.categoryHint->nativePhysicalButtonDevice=device;own.categoryHint->visible=visible;
+            own.categoryHint->DeleteFlailerStrip();
+            own.LayoutCategory();
+        }
+    }
     if(own.pending) {
         InitializeRideInfo(ride,own.pending->definition->modelCode,-1,0,0);
         if(carLoader.IsLoaded(ride)) {
@@ -967,9 +1291,19 @@ void CarSelector::JoyHandlerBridge(std::int32_t port,std::int32_t event,std::uin
 {
     Require(owner,"Car selector input has no actual owner");static_cast<CarSelector*>(owner)->JoyHandler(port,event,value);
 }
-void CarSelector::JoyHandler(std::int32_t,std::int32_t event,std::uint8_t value)
+void CarSelector::JoyHandler(std::int32_t port,std::int32_t event,std::uint8_t value)
 {
-    auto& own=*storage_;own.locked->JoyHandler(event,value,own.cheat);if(selectionState!=0)return;
+    auto& own=*storage_;
+    if((event==34 || event==40) && port>=0 && port<2) {
+        auto& held=own.categoryShoulders[static_cast<std::size_t>(port)];const auto previous=held;
+        const auto bit=static_cast<std::uint8_t>(event==34?1:2);
+        held=value?static_cast<std::uint8_t>(held|bit):static_cast<std::uint8_t>(held&~bit);
+        if(held==3 && previous!=3 && own.categoryText && selectionState==0 && own.transition==0.0f &&
+           !own.Ui().ignoreJoystick && !screens->IsAnyPopupActive() && !screens->help->IsActive()) {
+            UpdateVehicleCategory(1);own.Ui().sound->Play(14);
+        }
+    }
+    own.locked->JoyHandler(event,value,own.cheat);if(selectionState!=0)return;
     if(event==33) {
         if(!value || splitScreen || own.fade!=0)return;
         if(CanEnterOrbitMode(visibleCars.current))EnterOrbitMode();else if(own.desiredTransition==1.0f)EnterChooseMode();
@@ -992,6 +1326,26 @@ void CarSelector::HandleMessage(ScreenMessage message,ScreenCallbackData& data)
 {
     auto& own=*storage_;if(own.locked->FirstCrack(message))return;
     if(message==ScreenMessage::Tick){Tick();return;}
+    if(own.categoryText && selectionState==0 && own.transition==0.0f) {
+        if(message==ScreenMessage::Pointer) {
+            auto& resources=*own.Ui().resources;
+            const auto hit=[&](std::uint32_t key) {
+                int l{},t{},r{},b{};return resources.GetBoundingBox(own.screen,key,l,t,r,b,own.Ui().language) &&
+                    float(data.key)>=l && float(data.key)<=r && data.value>=t && data.value<=b;
+            };
+            const bool inside=hit(own.categoryPanel->key) || hit(own.categoryHint->key) || hit(own.categoryAction->key);
+            if(own.categoryHovered!=inside) {
+                own.categoryHovered=inside;const auto& rgb=own.Ui().highlightedRgb;
+                const auto color=inside ? rgb[0]|(rgb[1]<<8)|(rgb[2]<<16):own.categoryColor;
+                resources.SetTextColor(own.screen,own.categoryText->key,color);
+                resources.SetTextColor(own.screen,own.categoryAction->key,color);
+            }
+            if(inside) {
+                if(data.sound){UpdateVehicleCategory(hit(own.categoryArrows[0]->key)?-1:1);own.Ui().sound->Play(14);}
+                data.key=0xffffffffu;return;
+            }
+        }
+    }
     if(message==ScreenMessage::LeaveScreen) {
         if(own.desiredTransition==1.0f){data.value=0;EnterChooseMode();data.sound=0;}return;
     }

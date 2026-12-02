@@ -194,6 +194,8 @@ CarDriverResult carDriverResetOnRoad(CarDriver* driver,const struct CarRecoveryG
                                     const struct CarRecoveryPose* pose);
 const struct CarRecoveryGroup* carDriverCurrentGroup(const CarDriver* driver, int32_t direction);
 const struct CarRecoveryPose* carDriverCurrentPose(const CarDriver* driver, int32_t direction);
+struct TrackSourcePathState;
+int32_t carDriverSourcePath(const CarDriver* driver,struct TrackSourcePathState* output);
 float carDriverRaceSpeedMetric(const CarDriver* driver);
 float carDriverLateralExcess(const CarDriver* driver);
 const struct DriverCommand* carDriverCommand(const CarDriver* driver);
@@ -710,6 +712,12 @@ std::uint32_t NativeKeyboardActions(const NativeInputSettings& settings,std::int
 bool DetectNativeBinding(const NativePadSample& current,const NativePadSample& baseline,
     NativeInputBinding& binding,bool axisOnly=false) noexcept;
 std::string NativeBindingName(const NativeInputBinding& binding,bool standardized=true);
+// Presentation-only lookup through the actual scanner table and persisted
+// physical bindings. Returned help-font bytes retain the chosen pad style.
+std::string NativeActionPromptText(const GameInputRouter& router,const NativeInputSettings& settings,
+    std::int32_t port,std::int32_t event,NativePromptDevice device);
+std::string NativePhysicalButtonPromptText(const NativeInputSettings& settings,std::int32_t port,
+    std::uint32_t character,NativePromptDevice device);
 const char* NativeInputActionName(std::size_t action) noexcept;
 std::int32_t ResolveNativeDevice(const std::vector<NativeInputDeviceInfo>& devices,
     const std::string& key,std::int32_t fallbackIndex) noexcept;
@@ -749,10 +757,14 @@ public:
     bool Available() const noexcept;
     const std::string& Error() const noexcept;
     std::vector<platform::NativeInputDeviceInfo> Enumerate(bool refresh=true);
+    // Borrow valid until the next catalog refresh, on its window owner only.
+    // Input acquisition already refreshed it; no per-present string copies.
+    const std::vector<platform::NativeInputDeviceInfo>& ObservedDevices() const noexcept;
     platform::NativePadSample Read(const std::string& key,std::int32_t fallbackIndex,bool refresh=true);
     void PollObservations(std::vector<platform::NativePadObservation>& output);
     void Rumble(const std::string& key,std::int32_t fallbackIndex,std::uint16_t low,std::uint16_t high,bool refresh=true);
     void StopRumble() noexcept;
+    void RequestStopFeedback() noexcept;
     void SetDualSenseTriggers(const std::string& key, std::uint8_t left, std::uint8_t right) noexcept;
     void StopDualSenseTriggers() noexcept;
     std::wstring_view DualSenseSpeakerContainer(const std::string& key);
@@ -769,6 +781,7 @@ public:
     WindowsInputDevice(const WindowsInputDevice&)=delete;
     WindowsInputDevice& operator=(const WindowsInputDevice&)=delete;
     void Poll(bool suppressEnter);
+    void FlushFocusFeedback() noexcept;
     void BeginStep(platform::NativeInputTimeline::Clock::time_point boundary);
     void SetMenuInput(bool menu,bool pause,bool split) noexcept;
     void SetReplayInput(bool enabled) noexcept;

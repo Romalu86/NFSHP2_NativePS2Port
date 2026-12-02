@@ -7,6 +7,7 @@
 #include "TrackedController.hpp"
 #include "indep/inc/World.hpp"
 #include "indep/inc/CarDriver.hpp"
+#include "indep/inc/TrafficDriver.hpp"
 #include "indep/inc/Player.hpp"
 #include "indep/inc/Car.hpp"
 #include "indep/inc/Pursuit.hpp"
@@ -34,6 +35,8 @@
 #include <cmath>
 #include <new>
 #include "bware/inc/bWare.hpp"
+
+static int32_t tickDifference(int32_t first,int32_t second);
 
 // Complete PAL1490F8..149154. Strict greater-than retains the earlier
 // creation-order Player on equal times; negative/nonpositive timers cannot
@@ -330,6 +333,14 @@ void raceFrameSortEntries(RaceFrame* race)
                 swap = (int32_t)(index + 1) < (int32_t)first->finishPosition;
             else if (second->finishPosition != 0)
                 swap = (int32_t)second->finishPosition < (int32_t)(index + 2);
+            else if(race->route && race->route->nativePreparedPaths && race->sourceSprintSpan>0.0f &&
+                race->targetLapCount>0 && first->furthestLap==race->targetLapCount &&
+                second->furthestLap==race->targetLapCount)
+                // Sprint progress is exactly1 for every crossed finisher.
+                // Resolve crossings within the same simulation step by the
+                // checkpoint timer, rather than their previous HUD order.
+                swap=tickDifference(first->checkpointTicks[race->finishCheckpoint],
+                    second->checkpointTicks[race->finishCheckpoint])>0;
             else swap = first->displayProgress < second->displayProgress;
             if (swap) {
                 race->entries[index] = second;
@@ -469,6 +480,10 @@ WorldServicesResult raceFrameSetState(RaceFrame* race, int32_t state)
             if (!movement || !movement->bindings.ownerMotion)
 
                 return fail(race, WORLD_SERVICES_INVALID_BINDING);
+
+            const auto* controller=world->carTable[index]->Driver();
+            if(controller && controller->kind==CAR_DRIVER_TRAFFIC && trafficDriverUsesSource(controller->owner.traffic))
+                continue; // Native22 source population alone owns activation/recycle.
 
             movement->bindings.ownerMotion->actionEnabled = 1;
 
@@ -915,7 +930,13 @@ WorldServicesResult raceFrameOwnerInitialize(RaceFrameOwner* owner, RaceFrameSer
     race->targetLapCount = services->settings->totalLaps;
     if (race->targetLapCount && services->settings->pointToPoint) race->targetLapCount = 1;
     race->bestSegmentTicks = INT32_MAX;
+    race->sourceStartLine=trackSourceMarkerFind(course,
+        hashString(services->settings->reverse ? "BackwardStartLine":"ForwardStartLine"),0);
+    race->sourceFinishLine=trackSourceMarkerFind(course,
+        hashString(services->settings->reverse ? "BackwardFinishLine":"ForwardFinishLine"),0);
     raceFrameBuildCheckpoints(race, course, services->settings->reverse, services->settings->pointToPoint);
+    if(race->previousCheckpoint<0 || race->finishCheckpoint<0)
+        return services->result=WORLD_SERVICES_INVALID_BINDING;
     return services->result = WORLD_SERVICES_OK;
 }
 
@@ -1052,13 +1073,64 @@ static int16_t checkpointValue(int32_t value)
     return result;
 }
 
+static float raceCarEntrySourcePercent(const CarMovement* movement,const RaceFrame* race)
+{
+    const float retained=movement->routeLocation.progress*100.0f;
+    const auto* route=movement->bindings.route;
+    if(route && route->nativePreparedInputVersion>=58u && route->nativePreparedPaths &&
+       (route->sourceRoadFlags&2u) && movement->bindings.recoveryPoints && movement->bindings.owner) {
+        // PC update_racer_progress samples the section already selected by
+        // this actor's path. A second global nearest-road query can select
+        // a different branch at an overlap, even on the same road floor.
+        const auto* driver=movement->bindings.owner->Driver();
+        const auto* group=driver?carDriverCurrentGroup(driver,0):nullptr;
+        const auto* pose=driver?carDriverCurrentPose(driver,0):nullptr;
+        if(group && group->category==0 && pose &&
+           trackSourceRoadContains(route,movement->bindings.recoveryPoints,group,pose,movement->bindings.state->position)) {
+            TrackRouteLocation actual;trackRouteLocationInitialize(&actual);
+            trackRouteUpdateGroundLocationOnRoad(route,&actual,movement->bindings.state->position,
+                movement->bindings.recoveryPoints,group,pose);
+            if(actual.node)return actual.progress*100.0f;
+        }
+    }
+    if(route && route->nativePreparedInputVersion>=52u && route->nativePreparedPaths &&
+       movement->bindings.recoveryPoints) {
+        const auto* driver=movement->bindings.owner?movement->bindings.owner->Driver():nullptr;
+        const CarRecoveryGroup* group=route->nativePreparedInputVersion>=58u && driver?carDriverCurrentGroup(driver,0):nullptr;
+        const CarRecoveryPose* pose=route->nativePreparedInputVersion>=58u && driver?carDriverCurrentPose(driver,0):nullptr;
+        if(trackSourceGroundRoad(route,movement->bindings.recoveryPoints,movement->bindings.state->position,
+            movement->bindings.state->terrain,&group,&pose)) {
+            TrackRouteLocation actual;trackRouteLocationInitialize(&actual);
+            trackRouteUpdateGroundLocationOnRoad(route,&actual,movement->bindings.state->position,
+                movement->bindings.recoveryPoints,group,pose);
+            if(actual.node)return actual.progress*100.0f;
+        }
+    }
+    if(!route || route->nativePreparedInputVersion<49u || !route->nativePreparedPaths ||
+        !(race->sourceSprintSpan>0.0f) || retained<0.0f)return retained;
+    const float finish=race->checkpointPositions[race->finishCheckpoint];
+    if(retained<finish)return retained;
+    // Imported open roads can cross above the terminal road. The retained
+    // driving corridor is planar, so a stale lower-road owner can put the
+    // car past the finish while its actual XYZ is still on the upper road.
+    // Validate the finish side against the same source graph in full XYZ.
+    // Only a claimed terminal-road position needs this validation. Store
+    // this validated value as previousPercent too, so correcting the road
+    // owner on the next step cannot manufacture a reverse finish crossing.
+    TrackRouteLocation actual;trackRouteLocationInitialize(&actual);
+    trackRouteUpdateGroundLocation(route,&actual,movement->bindings.state->position);
+    if(!actual.node || actual.progress<0.0f)return retained;
+    const float physical=actual.progress*100.0f;
+    return physical<finish?physical:retained;
+}
+
 void raceCarEntryInitialize(RaceCarEntry* entry, Car* car, const RaceFrame* race)
 {
     const CarMovement* movement = (const CarMovement*)car->movement;
     memset(entry, 0, sizeof(*entry));
     entry->car = car;
     car->raceEntry = entry;
-    entry->previousPercent = movement->routeLocation.progress * 100.0f;
+    entry->previousPercent = raceCarEntrySourcePercent(movement,race);
     entry->lap = -1;
     entry->currentCheckpoint = entry->furthestCheckpoint = -1;
     for (int32_t index = 0; index < 5; ++index) {
@@ -1073,8 +1145,22 @@ void raceCarEntryUpdate(RaceCarEntry* entry, const RaceFrame* race)
 {
     const CarMovement* movement = (const CarMovement*)entry->car->movement;
     const VehicleState* state = movement->bindings.state;
-    const float currentPercent = movement->routeLocation.progress * 100.0f;
+    const float currentPercent = raceCarEntrySourcePercent(movement,race);
+    const auto* route=movement->bindings.route;
+    const bool sourceProgress58=route && route->nativePreparedInputVersion>=58u &&
+        route->nativePreparedPaths && (route->sourceRoadFlags&2u);
     entry->advancedLap = entry->advancedCheckpoint = 0;
+    // PC sample_race_progress returns false for disconnected AIP sections
+    // whose authored countdown is -1. It still saves that sentinel; the
+    // first valid sample afterwards establishes a new comparison point.
+    if(route && (route->sourceRoadFlags&16u) && currentPercent<0.0f) {
+        if(sourceProgress58)entry->previousPercent=currentPercent;
+        return;
+    }
+    if(sourceProgress58 && entry->previousPercent<0.0f) {
+        entry->previousPercent=currentPercent;
+        return;
+    }
     for (int32_t index = 0; index < race->checkpointCount; ++index) {
         RaceCheckpointCrossing crossing;
         if (!raceCarEntryCheckCheckpoint(entry, race, &crossing,
@@ -1142,7 +1228,8 @@ void raceCarEntryUpdate(RaceCarEntry* entry, const RaceFrame* race)
         const float previous = entry->progress;
         const float elapsed = race->clock->worldTimeElapsed;
         const float fraction = raceFrameCheckpointFraction(race, currentPercent);
-        entry->progress = (float)entry->lap + fraction;
+        entry->progress = race->sourceSprintSpan>0.0f ? (entry->lap>0 ? 1.0f:fraction) :
+            (float)entry->lap + fraction;
         entry->displayProgress = entry->progress;
         if (0.0f < elapsed) {
             const float rate = (entry->progress - previous) / elapsed;
@@ -1224,11 +1311,16 @@ int32_t raceFrameAddCheckpoint(RaceFrame* race, const TrackScenarioCatalog* cata
     position[0] = position[1] = 0.0f;
     if (100.0f < fallbackPercent) fallbackPercent -= 100.0f;
     landmark = trackLandmarkFindName(catalog, name, 0);
-    if (landmark) {
+    const auto* source=trackSourceMarkerFind(catalog,hashString(name),0);
+    if(landmark || source) {
         TrackRouteLocation location;
-        trackRouteLocationAtPoint(race->route, &location, landmark->position);
-        position[0] = landmark->position[0];
-        position[1] = landmark->position[1];
+        trackRouteLocationInitialize(&location);
+        if(source)trackRouteUpdateGroundLocation(race->route,&location,source->position);
+        else trackRouteUpdateLocation(race->route,&location,landmark->position);
+        if(!location.node)return -1;
+        const float* point=source?source->position:landmark->position;
+        position[0] = point[0];
+        position[1] = point[1];
         race->checkpointPositions[race->checkpointCount] = location.progress * 100.0f;
         return race->checkpointCount++;
     }
@@ -1244,10 +1336,31 @@ void raceFrameBuildCheckpoints(RaceFrame* race, const TrackScenarioCatalog* cata
 {
     float point[2];
     float start;
+    const bool importedSprint=pointToPoint && race->route && race->route->sourceRoadNodes;
     race->checkpointCount = 0;
+    race->sourceSprintSpan=0.0f;
     race->previousCheckpoint = (int8_t)raceFrameAddCheckpoint(race, catalog,
-        reverse ? "BackwardStartLine" : "ForwardStartLine", race->startPosition, 5.0f);
+        reverse ? "BackwardStartLine" : "ForwardStartLine", race->startPosition, importedSprint?-1.0f:5.0f);
+    if(race->previousCheckpoint<0) {
+        race->finishCheckpoint=-1;
+        return;
+    }
     start = race->checkpointPositions[race->previousCheckpoint];
+    if(importedSprint) {
+        // An imported sprint's length is the directed start-to-finish
+        // interval, even when the recovery road continues beyond the finish.
+        race->finishCheckpoint=(int8_t)raceFrameAddCheckpoint(race,catalog,
+            reverse ? "BackwardFinishLine":"ForwardFinishLine",race->finishPosition,-1.0f);
+        if(race->finishCheckpoint<0)return;
+        float span=race->checkpointPositions[race->finishCheckpoint]-start;
+        if(span<0.0f)span+=100.0f;
+        if(!(span>0.0f && span<100.0f)) {
+            race->finishCheckpoint=-1;
+            return;
+        }
+        race->sourceSprintSpan=span;
+        return;
+    }
     if (!reverse) {
         raceFrameAddCheckpoint(race, catalog, "SplitTimeBoundary1", point, start + 33.0f);
         raceFrameAddCheckpoint(race, catalog, "SplitTimeBoundary2", point, start + 66.0f);
@@ -1271,17 +1384,32 @@ int32_t raceCarEntryCheckCheckpoint(const RaceCarEntry* entry, const RaceFrame* 
                                    RaceCheckpointCrossing* crossing,
                                    float currentPercent, float checkpointPercent)
 {
-    const float current = trackWrappedDelta100(currentPercent, checkpointPercent);
-    const float previous = trackWrappedDelta100(entry->previousPercent, checkpointPercent);
+    const bool linear=race->route->nativePreparedPaths && race->sourceSprintSpan>0.0f;
+    const float current = linear?currentPercent-checkpointPercent:trackWrappedDelta100(currentPercent, checkpointPercent);
+    const float previous = linear?entry->previousPercent-checkpointPercent:trackWrappedDelta100(entry->previousPercent, checkpointPercent);
     const float distance = (current * race->route->length) * 0.0099999997764825821f;
     const CarMovement* movement = (const CarMovement*)entry->car->movement;
     const float speed = movement->bindings.state->forwardSpeed;
     float seconds = 0.0f;
     crossing->forward = crossing->backward = crossing->correctionTicks = 0;
     if (25.0f < fabsf(current)) return 0;
-    if (previous < 0.0f && 0.0f <= current) crossing->forward = 1;
-    else if (0.0f <= previous && current < 0.0f) crossing->backward = 1;
-    else return 0;
+    if(race->route->nativePreparedInputVersion>=58u && race->route->nativePreparedPaths &&
+       (race->route->sourceRoadFlags&2u) && race->route->sourceDriveCircuit &&
+       checkpointPercent==race->checkpointPositions[race->finishCheckpoint]) {
+        // PC car_race_progress.cpp uses the circuit countdown's10/90 wrap,
+        // not every change of sign after an arbitrary nearest-road jump.
+        // The imported coordinate is increasing, hence the reversed tests.
+        if(currentPercent<0.0f || entry->previousPercent<0.0f)return 0;
+        const float now=std::fmod(currentPercent+100.0f,100.0f);
+        const float before=std::fmod(entry->previousPercent+100.0f,100.0f);
+        if(before>90.0f && now<10.0f)crossing->forward=1;
+        else if(before<10.0f && now>90.0f)crossing->backward=1;
+        else return 0;
+    } else {
+        if (previous < 0.0f && 0.0f <= current) crossing->forward = 1;
+        else if (0.0f <= previous && current < 0.0f) crossing->backward = 1;
+        else return 0;
+    }
     if (1.0f < speed) seconds = distance / speed;
     crossing->correctionTicks = convertFloatToInt32(seconds * 4000.0f + 0.5f);
     return 1;
@@ -1289,6 +1417,15 @@ int32_t raceCarEntryCheckCheckpoint(const RaceCarEntry* entry, const RaceFrame* 
 
 float raceFrameCheckpointFraction(const RaceFrame* race, float currentPercent)
 {
+    if(race->sourceSprintSpan>0.0f) {
+        if(race->route->nativePreparedPaths)
+            return std::fmin(1.0f,std::fmax(0.0f,
+                (currentPercent-race->checkpointPositions[race->previousCheckpoint])/race->sourceSprintSpan));
+        float traveled=currentPercent-race->checkpointPositions[race->previousCheckpoint];
+        if(traveled<0.0f)traveled+=100.0f;
+        if(traveled<=race->sourceSprintSpan)return traveled/race->sourceSprintSpan;
+        return traveled-race->sourceSprintSpan<100.0f-traveled ? 1.0f:0.0f;
+    }
     float delta = trackWrappedDelta100(currentPercent, race->checkpointPositions[race->finishCheckpoint]);
     if (delta < 0.0f) delta += 100.0f;
     return delta * 0.0099999997764825821f;

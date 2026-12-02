@@ -66,6 +66,8 @@
     <ClCompile Include="..\bware\src\Strings.cpp"><ObjectFileName>$(IntDir)bware_src_Strings.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\bware\src\bDebug.cpp"><ObjectFileName>$(IntDir)bware_src_bDebug.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\brepeat.cpp"><ObjectFileName>$(IntDir)indep_src_brepeat.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\src\ecstasy\estripdatae.cpp"><ObjectFileName>$(IntDir)src_ecstasy_estripdatae.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\src\texturee.cpp"><ObjectFileName>$(IntDir)src_texturee.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\ecstasy\ecstasye.cpp"><ObjectFileName>$(IntDir)src_ecstasy_ecstasye.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\ecstasy\eenvmape.cpp"><ObjectFileName>$(IntDir)src_ecstasy_eenvmape.obj</ObjectFileName></ClCompile>
   </ItemGroup>
@@ -105,6 +107,8 @@
     <ClInclude Include="..\indep\inc\DriveTarget.hpp" />
     <ClInclude Include="..\indep\inc\DrivingChoice.hpp" />
     <ClInclude Include="..\indep\inc\DrivingLocation.hpp" />
+    <ClInclude Include="..\inc\EcstasyE.hpp" />
+    <ClInclude Include="..\inc\EcstasyDataE.hpp" />
     <ClInclude Include="..\indep\inc\Ecstasy.hpp" />
     <ClInclude Include="..\indep\inc\NativeRenderSettings.hpp" />
     <ClInclude Include="..\indep\inc\Engine.hpp" />
@@ -157,4 +161,7 @@
     <ClInclude Include="..\indep\src\speech\mgr.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckEmbeddedVulkanShaders" BeforeTargets="PrepareForBuild">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\tools\build\CompileEmbeddedShaders.ps1&quot; -Check" />
+  </Target>
 </Project>

@@ -720,6 +720,69 @@ void joystickGetAndShiftButtonChar(const GameInputRouter* router,int32_t port,in
     }
 }
 
+std::string hp2::platform::NativePhysicalButtonPromptText(const NativeInputSettings& settings,
+    int32_t port,uint32_t character,NativePromptDevice device)
+{
+    if(port<0 || port>=2)return {};
+    if(device==NativePromptDevice::Original)return character?std::string(1,static_cast<char>(character)):std::string{};
+    const auto logical=[](uint32_t character)->int {
+        switch(character) {
+        case 0x80:return 3;case 0x81:return 0;case 0x82:return 4;case 0x83:return 6;
+        case 0x84:return 7;case 0x85:return 5;case 0x86:return 14;case 0x87:return 12;
+        case 0x88:return 15;case 0x89:return 13;case 0x8a:return 10;case 0x8b:return 11;
+        case 0x8c:return 8;case 0x8d:return 9;case 0x8e:return 1;case 0x8f:return 2;
+        default:return -1;
+        }
+    };
+    const auto glyph=[](int button)->char {
+        switch(button) {
+        case 0:return '\x81';case 1:return '\x8e';case 2:return '\x8f';case 3:return '\x80';
+        case 4:return '\x82';case 5:return '\x85';case 6:return '\x83';case 7:return '\x84';
+        case 8:return '\x8c';case 9:return '\x8d';case 10:return '\x8a';case 11:return '\x8b';
+        case 12:return '\x87';case 13:return '\x89';case 14:return '\x86';case 15:return '\x88';
+        default:return 0;
+        }
+    };
+    const auto physical=[&](uint32_t character)->std::string {
+        const int button=logical(character);
+        if(button<0)return character?std::string(1,static_cast<char>(character)):std::string{};
+        const auto& binding=settings.profiles[static_cast<size_t>(port)].buttons[static_cast<size_t>(button)];
+        // The canonical SDL bindings define the physical glyph vocabulary.
+        // Custom HID buttons/axes without such a glyph keep their real name.
+        static const NativeGamepadProfile standard;
+        for(size_t i=0;i<standard.buttons.size();++i) {
+            const auto& candidate=standard.buttons[i];
+            if(candidate.kind==binding.kind && candidate.index==binding.index && candidate.direction==binding.direction)
+                return std::string(1,glyph(static_cast<int>(i)));
+        }
+        return "["+NativeBindingName(binding)+"]";
+    };
+    return physical(character);
+}
+
+std::string hp2::platform::NativeActionPromptText(const GameInputRouter& router,
+    const NativeInputSettings& settings,int32_t port,int32_t event,NativePromptDevice device)
+{
+    if(port<0 || port>=2)return {};
+    const bool keyboard=device==NativePromptDevice::Keyboard;
+    // This describes a driving action even while its help page owns menu
+    // input. Do not borrow the transient menu scanner/layout for the action.
+    const auto* row=FindScannerConfig(event,keyboard?JOYSTICK_PROFILE_KEYBOARD:JOYSTICK_PROFILE_GAMEPAD,
+        joystickGetUserConfiguration(&router,port),keyboard);
+    if(!row)return {};
+    if(keyboard) {
+        const auto field=row->fields[2];
+        if(field<160 || field>=182)return {};
+        const auto action=static_cast<size_t>(field-160);
+        const auto key=action<20?NativeKeyboardBindings(settings,port)[action]:
+            settings.zoneKeys[static_cast<size_t>(port)][action-20];
+        return "["+NativeKeyName(key)+"]";
+    }
+    const auto primary=NativePhysicalButtonPromptText(settings,port,row->button,device),
+        shift=NativePhysicalButtonPromptText(settings,port,row->shift,device);
+    return shift.empty()?primary:shift+" + "+primary;
+}
+
 namespace {
 // PAL153C50: changing the connected configuration resets Value and Initial,
 // but deliberately retains the independent repeat/double-press phase.

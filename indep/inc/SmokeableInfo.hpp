@@ -2,6 +2,7 @@
 
 #include "indep/inc/Smokeable.hpp"
 #include "indep/inc/Polyhedra.hpp"
+#include "indep/inc/Track.hpp"
 #include <array>
 #include <memory>
 #include <string>
@@ -11,8 +12,10 @@ namespace hp2 {
 
 class CollisionObjectData final {
 public:
-    CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology& topology);
-    CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology* topology);
+    CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology& topology,
+        const NativeTrackWorldFrame& frame={});
+    CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology* topology,
+        const NativeTrackWorldFrame& frame={});
     ~CollisionObjectData();
     CollisionObjectData(const CollisionObjectData&) = delete;
     CollisionObjectData& operator=(const CollisionObjectData&) = delete;
@@ -34,6 +37,7 @@ private:
         std::uint32_t key = 0;
         RigidBodyInfo body{};
         CollisionBreakableDefinition native{};
+        CollisionSourceAudioDefinition sourceAudio{};
         std::array<std::uint32_t,4> fragmentKeys{};
         std::array<const CollisionBreakableDefinition*,4> fragments{};
         std::array<std::uint32_t,1> activationGroups{}, movingGroups{};
@@ -42,6 +46,7 @@ private:
     std::vector<std::unique_ptr<Definition>> definitions_;
     std::vector<std::uint32_t> artKeys_;
     std::vector<CollisionPlacedObject> placements_;
+    std::array<char,33> sourceAudioBank_{};
 };
 
 } // namespace hp2

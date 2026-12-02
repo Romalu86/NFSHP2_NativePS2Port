@@ -21,6 +21,7 @@ struct CarReplayAnimationCatalogue;
 class DemoDiscManager;
 
 namespace hp2 {
+struct NativeTrackWorldFrame;
 // Checked native views of the original eight-byte chunk envelope. Offsets
 // stay relative to the owning byte buffer; no host pointers or decoded layout
 // are written back into the immutable resource bytes.
@@ -69,8 +70,10 @@ class FileRange;
 std::uint32_t LZCompress(const std::uint8_t* input,std::uint32_t inputBytes,std::uint8_t* output);
 std::uint32_t LZDecompress(const std::uint8_t* input,std::uint8_t* output);
 // Checked physical-file adaptation around the same decompression kernel.
-std::vector<std::uint8_t> DecodeComp(const FileRange& resource);
-std::vector<std::uint8_t> DecodeComp(const std::vector<std::uint8_t>& input);
+std::vector<std::uint8_t> DecodeComp(const FileRange& resource,
+    std::uint32_t maximumDecodedBytes=128u<<20);
+std::vector<std::uint8_t> DecodeComp(const std::vector<std::uint8_t>& input,
+    std::uint32_t maximumDecodedBytes=128u<<20);
 class GameResources;
 class ResourceRegistry;
 class CollisionObjectData;
@@ -118,6 +121,7 @@ struct ResourceFileBindings {
     ::PositionMarkerRegistry* positionMarkers{};
     ::TerrainTopology* terrain{};
     const ::RaceParameters* parameters{};
+    const NativeTrackWorldFrame* trackWorldFrame{};
     ::CarSoundBindings* sound{};
     ::WorldParticleSystem* particles{};
     const ResourceGlobalBindings* global{};

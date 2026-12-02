@@ -103,6 +103,9 @@ struct NativeStreamDecodeRange {
 NativeStreamDecodeRange CaptureStreamDecodeRange(const WorldAudioRequest& operation);
 PcmWave DecodeStreamRangeSnapshot(const NativeStreamDecodeRange& source);
 PcmWave DecodeSoundBankCue(const WorldAudioBank& bank,size_t metadataOffset);
+// Explicit native RIFF cues declare their PCM channels in fmt. Sony MSH
+// masters keep the original channel-code path; no decode or downmix occurs.
+uint16_t NativeResidentCueChannels(const WorldAudioBank& bank,const WorldAudioCue& cue);
 
 // Native file/PCM policy for the actual JBC/VAGx stream. It retains only the
 // immutable physical range, two channel predictors and one bounded chunk.

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 
 void carReplayAnimationRegistryInitialize(CarReplayAnimationRegistry* registry)
 {
@@ -209,16 +210,87 @@ static std::size_t renderPosedAnimation(CarReplayAnimationController& animation,
         view,flags,1.0f,0,lightContext,&matrices);
 }
 
+void AttachDriverHands(const EditorMarkerAnimationTree& tree,
+    std::vector<std::array<float,16>>& matrices,const float targets[2][3],unsigned handMask)
+{
+    Require(tree.nodeCount==42 && matrices.size()==42 && tree.authoredBytes>=42*96,
+        "Driver attachment requires its original 42-bone rig");
+    using V=std::array<float,3>;
+    const auto subtract=[](V a,V b){for(unsigned i=0;i<3;++i)a[i]-=b[i];return a;};
+    const auto dot=[](V a,V b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
+    const auto cross=[](V a,V b){return V{{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};};
+    const auto unit=[&](V a){const auto length=std::sqrt(dot(a,a));if(length>1e-7f)for(auto& v:a)v/=length;return a;};
+    const auto point=[&](int bone){float bind[16],inverse[16],p[4];std::memcpy(inverse,tree.authoredNodes+bone*96,64);
+        vectorMatrixInverseAffine(bind,inverse);const float origin[]{bind[12],bind[13],bind[14],1};
+        eMulVector4(p,matrices[bone].data(),origin);return V{{p[0],p[1],p[2]}};};
+    const auto rotate=[&](int first,int last,V pivot,V from,V to) {
+        from=unit(from);to=unit(to);const float cosine=std::clamp(dot(from,to),-1.0f,1.0f);
+        if(cosine>0.999999f)return;
+        V axis=cross(from,to);float sine=std::sqrt(dot(axis,axis));
+        if(sine<1e-6f){axis=unit(cross(from,std::fabs(from[2])<.9f?V{{0,0,1}}:V{{0,1,0}}));sine=0;}
+        else for(auto& v:axis)v/=sine;
+        float rotation[16];eIdentity(rotation);
+        for(unsigned column=0;column<3;++column)for(unsigned row=0;row<3;++row) {
+            V basis{};basis[column]=1;const auto skew=cross(axis,basis);
+            rotation[column*4+row]=(column==row?cosine:0)+axis[row]*axis[column]*(1-cosine)+skew[row]*sine;
+        }
+        float rotated[4];eMulVector3(rotated,rotation,pivot.data());
+        for(unsigned a=0;a<3;++a)rotation[12+a]=pivot[a]-rotated[a];
+        for(int bone=first;bone<=last;++bone)vectorMatrixMultiply(matrices[bone].data(),rotation,matrices[bone].data());
+    };
+    // Original Biped: upper arm, forearm, hand, middle finger contact; its
+    // contiguous descendants end at the little finger. No leg/body scaling.
+    constexpr int arms[2][5]={{17,18,19,24,28},{30,31,32,37,41}};
+    for(unsigned side=0;side<2;++side) {
+        if(!(handMask&(1u<<side)))continue;
+        const auto* arm=arms[side];const V shoulder=point(arm[0]),elbow=point(arm[1]),hand=point(arm[2]),grip=point(arm[3]);
+        const V target{{targets[side][0],targets[side][1],targets[side][2]}};
+        V wrist=hand;for(unsigned a=0;a<3;++a)wrist[a]+=target[a]-grip[a];
+        const auto upper=subtract(elbow,shoulder),lower=subtract(hand,elbow);
+        const float l1=std::sqrt(dot(upper,upper)),l2=std::sqrt(dot(lower,lower));
+        const float reach=l1+l2-1e-5f;const auto targetVector=subtract(target,shoulder);
+        const float targetDistance=std::sqrt(dot(targetVector,targetVector));
+        const auto finger=subtract(grip,hand);const float handLength=std::sqrt(dot(finger,finger));
+        auto toward=subtract(wrist,shoulder);
+        if(dot(toward,toward)>reach*reach && targetDistance<reach+handLength && targetDistance>1e-6f) {
+            // Rotate the wrist before asking the elbow to overextend. The
+            // intersection preserves the original hand and arm lengths.
+            const auto axis=unit(targetVector);V tangent=toward;const auto projected=dot(tangent,axis);
+            for(unsigned a=0;a<3;++a)tangent[a]-=axis[a]*projected;tangent=unit(tangent);
+            const float along=(reach*reach-handLength*handLength+targetDistance*targetDistance)/(2*targetDistance);
+            const float height=std::sqrt(std::max(0.0f,reach*reach-along*along));
+            for(unsigned a=0;a<3;++a)wrist[a]=shoulder[a]+axis[a]*along+tangent[a]*height;
+            toward=subtract(wrist,shoulder);
+        }
+        const auto direction=unit(toward);const float distance=std::clamp(std::sqrt(dot(toward,toward)),
+            std::fabs(l1-l2)+1e-5f,reach);
+        V bend=upper;const float projection=dot(bend,direction);
+        for(unsigned a=0;a<3;++a)bend[a]-=direction[a]*projection;
+        bend=unit(bend);const float along=(l1*l1-l2*l2+distance*distance)/(2*distance);
+        const float height=std::sqrt(std::max(0.0f,l1*l1-along*along));V nextElbow{},nextWrist{};
+        for(unsigned a=0;a<3;++a){nextElbow[a]=shoulder[a]+direction[a]*along+bend[a]*height;nextWrist[a]=shoulder[a]+direction[a]*distance;}
+        rotate(arm[0],arm[4],shoulder,upper,subtract(nextElbow,shoulder));
+        const auto posedElbow=point(arm[1]);
+        rotate(arm[1],arm[4],posedElbow,subtract(point(arm[2]),posedElbow),subtract(nextWrist,posedElbow));
+        const auto posedHand=point(arm[2]);
+        rotate(arm[2],arm[4],posedHand,subtract(point(arm[3]),posedHand),subtract(target,posedHand));
+    }
+}
+
 std::size_t RenderDriverAnimationPose(DriverPoseCache& cache,CarReplayAnimationController& animation,
     const float localToWorld[16],const float rootTranslation[3],const float rotations[][4],
     std::size_t rotationCount,const SceneLightContext* lightContext,
-    const CarCinematicScreen& view,EcstasyFrame& frame,std::uint32_t flags)
+    const CarCinematicScreen& view,EcstasyFrame& frame,std::uint32_t flags,const float handTargets[2][3],unsigned handMask)
 {
     if(!animation.model || !animation.model->solid)return 0;
     const auto* tree=editorMarkerModelAnimationTree(animation.model);
     if(!tree || tree->nodeCount<=0)return 0;
     Require(localToWorld && rootTranslation,"Animation pose lacks its authored skeleton or quaternion table");
     const auto& matrices=cache.Prepare(*tree,rotations,rotationCount);
+    if(handTargets) {
+        auto attached=matrices;AttachDriverHands(*tree,attached,handTargets,handMask);
+        return renderPosedAnimation(animation,localToWorld,rootTranslation,lightContext,view,frame,flags,attached);
+    }
     return renderPosedAnimation(animation,localToWorld,rootTranslation,lightContext,view,frame,flags,matrices);
 }
 std::size_t RenderAnimationPose(CarReplayAnimationController& animation,

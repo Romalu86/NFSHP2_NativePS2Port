@@ -15,6 +15,12 @@ typedef enum DriverAIActionStatus {
 
 struct PursuitRoadBlock;
 struct CarMovement;
+struct DriverAIBase;
+struct DriverAIRoadState;
+/* Explicit native23 imported source-cost capability bridge. Returns zero
+ * outside its typed domain; handled decisions use existing native slots. */
+int32_t driverAIImportedConnectionChoice(struct DriverAIBase* driver,const CarRecoveryConnection* connection,
+    int32_t* lane,const struct DriverAIRoadState* road,int32_t fallbackLane,int32_t* accepted);
 
 /* The action owns the path proposed by its concrete behavior. Selection
  * priority and behavior kind belong to this owner, not to the driver. */

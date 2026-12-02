@@ -243,6 +243,10 @@ struct WorldSpeechIdView {
 struct RaceParameters;
 namespace hp2 {class CarInfoResource;}
 namespace hp2::frontend {
+// Additional vehicles retain their real presentation identity when selecting
+// an existing localized description, independently of their physics donor.
+WorldSpeechResult worldSpeechDescribeSelectedCar(WorldSpeechManager* manager,
+    const CarInfoResource& cars,int32_t model);
 struct RaceEvent;
 struct EventReward;
 struct TransientStatsElement;

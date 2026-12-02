@@ -12,6 +12,7 @@
 #include "indep/inc/Car.hpp"
 #include "indep/inc/Collision.hpp"
 #include "indep/inc/DriveTarget.hpp"
+#include "indep/inc/DrivingChoice.hpp"
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/eMath.hpp"
 #include "bware/inc/bMath.hpp"
@@ -28,6 +29,93 @@
 #include "indep/inc/Replay.hpp"
 #include "indep/inc/RaceParameters.hpp"
 #include "indep/inc/RealDriver.hpp"
+#include "indep/inc/TrackedController.hpp"
+#include <algorithm>
+
+int32_t carDriverSourcePath(const CarDriver* driver,TrackSourcePathState* output)
+{
+    if(!driver || !output || !driver->environment || !driver->environment->movement)return 0;
+    auto* movement=driver->environment->movement;const auto* route=movement->bindings.route;
+    if(!route || !(route->sourceRoadFlags&2u))return 0;
+    if(driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverUsesSource(driver->owner.traffic)) {
+        *output=driver->owner.traffic->source.path;return output->current.direction!=0;
+    }
+    if(driver->kind==CAR_DRIVER_AI && driver->owner.ai && (driver->owner.ai->base.sourcePolicy ||
+       (route->nativePreparedPaths && route->nativePreparedInputVersion>=58u))) {
+        if(route->nativePreparedPaths && !driverAISourcePathUpdate(&driver->owner.ai->base))return 0;
+        *output=driver->owner.ai->base.sourcePath;return output->current.direction!=0;
+    }
+    if(driver->kind!=CAR_DRIVER_REAL && driver->kind!=CAR_DRIVER_COP)return 0;
+    const auto* group=carDriverCurrentGroup(driver,0);const auto* pose=carDriverCurrentPose(driver,0);
+    if(!group || group->category!=0 || group->id<0 || group->id>=route->sectionCount)return 0;
+    const auto index=carRecoveryOwnedPoseIndex(group,pose);if(index<0)return 0;
+    const auto* state=movement->bindings.state;
+    const int32_t direction=state->orientation[0]*pose->direction[0]+state->orientation[1]*pose->direction[1]>=0?1:-1;
+    // Human PC racer_methods[27] uses the deterministic first least-cost
+    // outgoing source section. It is not NPC player_choose_branch(skill).
+    trackSourcePathInitialize(output,route,trackSourcePathLeastChoose,nullptr);
+    if(!trackSourcePathBind(output,group->id,0,direction))return 0;
+    if(driver->kind==CAR_DRIVER_REAL) {
+        const auto* real=driver->owner.real;
+        const int32_t entrance=route->sourceSectionEndpoints[group->id*2+(direction>0?0:1)];
+        for(int32_t h=real->historyCount;h>0;--h) {
+            const auto& history=real->history[h-1];
+            if(!history.group || history.group->category!=0 || history.group->id==group->id ||
+               history.group->id<0 || history.group->id>=route->sectionCount)continue;
+            const int32_t section=history.group->id;const int32_t* ends=route->sourceSectionEndpoints+section*2;
+            if(ends[0]!=entrance && ends[1]!=entrance)continue;
+            const int32_t prior=carRecoveryOwnedPoseIndex(history.group,history.pose);
+            if(prior<0)continue;
+            output->previous={section,ends[1]==entrance?route->sections[section].nodeCount-1:0,ends[1]==entrance?1:-1};
+            break;
+        }
+    } else {
+        // CopDriver's existing selected command, rather than a fresh route
+        // chooser, owns the future branch. No unknown branch is fabricated.
+        output->next={-1,-1,0};const auto& command=driver->owner.cop->command;
+        const int32_t exit=route->sourceSectionEndpoints[group->id*2+(direction>0?1:0)];
+        for(int32_t p=0;p<command.count;++p) {
+            const auto& road=command.points[p].road;
+            if(!road.group || road.group->category!=0 || road.group->id==group->id ||
+               road.group->id<0 || road.group->id>=route->sectionCount)continue;
+            const int32_t section=road.group->id;const int32_t* ends=route->sourceSectionEndpoints+section*2;
+            if(ends[0]!=exit && ends[1]!=exit)continue;
+            const int32_t nextDirection=ends[0]==exit?1:-1;
+            output->next={section,nextDirection>0?0:route->sections[section].nodeCount-1,nextDirection};break;
+        }
+        const auto* cop=driver->owner.cop;
+        const bool sourceNavigation=cop->sourcePolicy ||
+            (route->nativePreparedPaths && route->nativePreparedInputVersion>=58u);
+        if(output->next.section<0 && group->sourceDenseGround && sourceNavigation && cop->drivingMode==3 && cop->commandFromTarget &&
+           cop->pursuit && cop->entryIndex>=0 && static_cast<size_t>(cop->entryIndex)<cop->pursuit->entryCount){
+            const auto* entry=cop->pursuit->entries[cop->entryIndex];
+            const auto* target=entry && entry->group?entry->group->target:nullptr;
+            const auto* targetDriver=target && target->bindings.owner?
+                static_cast<const CarDriver*>(target->bindings.owner->controller):nullptr;
+            const auto admit=[&](const CarRecoveryGroup* selected){
+                if(!selected || selected->category!=0 || selected->id==group->id || selected->id<0 || selected->id>=route->sectionCount)return false;
+                const auto* ends=route->sourceSectionEndpoints+selected->id*2;
+                if(ends[0]!=exit && ends[1]!=exit)return false;
+                const int32_t nextDirection=ends[0]==exit?1:-1;
+                output->next={selected->id,nextDirection>0?0:route->sections[selected->id].nodeCount-1,nextDirection};return true;
+            };
+            // Actual pursuit target trails are deliberately XY points with
+            // no road references (PAL22A360). They still own the chosen
+            // turn. Recover ONLY a directly connected section from the
+            // target's real current/history/selected command, rather than
+            // clamping that trail back into the cop's old main-road view.
+            if(targetDriver && targetDriver!=driver && !admit(carDriverCurrentGroup(targetDriver,0))){
+                if(targetDriver->kind==CAR_DRIVER_REAL){const auto* real=targetDriver->owner.real;
+                    for(int32_t h=real->historyCount;h>0;--h)if(admit(real->history[h-1].group))break;
+                }else if(targetDriver->kind==CAR_DRIVER_AI){
+                    const auto* actual=carDriverCommand(targetDriver);
+                    if(actual)for(int32_t p=0;p<actual->count;++p)if(admit(actual->points[p].road.group))break;
+                }
+            }
+        }
+    }
+    return trackSourcePathUpdateSample(output,state->position);
+}
 #include "indep/inc/TrackedController.hpp"
 #include "indep/inc/FlailerChunks.hpp"
 #include "indep/inc/Texture.hpp"
@@ -210,7 +298,17 @@ CarFrameResult carFramePostStep(CarFrame* frame, float elapsed)
     state->displacementDistance = state->displacementDistance + sqrtf((x * x + y * y) + z * z);
     memcpy(frame->state.previousPosition, state->position, sizeof(float) * 4);
     if (!movement->bindings.route) return frame->result = CAR_FRAME_INVALID_BINDING;
-    trackRouteUpdateLocation(movement->bindings.route, &movement->routeLocation, state->position);
+    const bool physicalSourceRoad=movement->bindings.route->nativePreparedPaths &&
+        movement->bindings.route->nativePreparedInputVersion>=52u;
+    if((movement->bindings.route->sourceRoadFlags&1u) && (frame->environment.driver || physicalSourceRoad)) {
+        const auto* roadDriver=frame->environment.driver;
+        const auto* group=roadDriver?carDriverCurrentGroup(roadDriver,0):nullptr;
+        const auto* pose=roadDriver?carDriverCurrentPose(roadDriver,0):nullptr;
+        if(physicalSourceRoad)trackSourceGroundRoad(movement->bindings.route,movement->bindings.recoveryPoints,
+            state->position,movement->bindings.environment->contact.terrain,&group,&pose);
+        trackRouteUpdateGroundLocationOnRoad(movement->bindings.route,&movement->routeLocation,state->position,
+            movement->bindings.recoveryPoints,group,pose);
+    } else trackRouteUpdateGroundLocation(movement->bindings.route,&movement->routeLocation,state->position);
     const int32_t loop = frame->environment.clock->worldLoopCounter;
     TerrainSurface* terrain = movement->bindings.environment->contact.terrain;
     if ((((uint32_t)loop + 7u) & 31u) == 0 && movement->mode != 0 &&
@@ -668,8 +766,7 @@ CarMovementResult carMovementSetMode(CarMovement* movement, int32_t mode)
 {
     if (mode < 0 || mode > 6)
         return movement->result = CAR_MOVEMENT_UNSUPPORTED_MODE;
-    if (mode == 5 && movement->info.modelCode != 4 &&
-        (movement->info.modelCode < 31 || movement->info.modelCode > 34))
+    if (mode == 5 && movement->info.bodyCategory != 1)
         return movement->result = CAR_MOVEMENT_INVALID_BINDING;
     if (mode == 6) {
         const BeltMoverBindings* belt = movement->bindings.belt;
@@ -760,7 +857,7 @@ CarMovementResult carMovementInitialize(CarMovement* movement, const CarMovement
     movement->frictionBoost = 1.0f;
     movement->publishedGear = binding->state->gear;
     trackRouteLocationInitialize(&movement->routeLocation);
-    if (binding->route) trackRouteUpdateLocation(binding->route, &movement->routeLocation, binding->owner->position);
+    if (binding->route) trackRouteUpdateGroundLocation(binding->route, &movement->routeLocation, binding->owner->position);
     if (binding->driver && binding->driver->profile != 0) {
         binding->driver->recoveryPose = NULL;
         carMovementRefreshRecoveryPose(movement);
@@ -915,7 +1012,7 @@ Car::Car(RaceDriverInfo& selection,const float* initialPosition,uint16_t heading
     }
     // Never call carMovementInitialize here: it would overwrite this exact
     // coordinate/hint and reinitialize already constructed CarState.
-    if (routeDistanceHint<0.0f)trackRouteUpdateLocation(live.route,&ownedMovement.routeLocation,point);
+    if (routeDistanceHint<0.0f)trackRouteUpdateGroundLocation(live.route,&ownedMovement.routeLocation,point);
     else trackRouteRelocate(live.route,&ownedMovement.routeLocation,point,routeDistanceHint);
     std::memcpy(position,point,sizeof(point));
     state.heading=heading;
@@ -982,7 +1079,10 @@ Car::Car(RaceDriverInfo& selection,const float* initialPosition,uint16_t heading
         // PAL1B54D4/1B54E4 bind BodyDamage and attachment markers to the
         // same CarTypeInfo+20 geometry name used by CarRenderInfo.
         data.damage=std::make_unique<CarDamage>(this,binding.definition->baseName.c_str());
-        data.damage->carType=static_cast<std::uint32_t>(binding.render->cars->OriginalModel(selection.appearance.modelCode));
+        // PC additions own their actual window markers. Do not inherit a
+        // released donor's model-specific window exclusions with its physics.
+        data.damage->carType=static_cast<std::uint32_t>(binding.definition->pcVehicle ? selection.appearance.modelCode :
+            binding.render->cars->OriginalModel(selection.appearance.modelCode));
         data.damage->body.settings=frame.environment.settings;
         live.damage=data.damage.get();motion.damage=live.damage;
     }
@@ -1338,12 +1438,28 @@ CarMovementResult carMovementPlace(CarMovement* movement, const float position[3
     if (carMovementSetMode(movement, 0) != CAR_MOVEMENT_OK) return movement->result;
     VehicleState* state = movement->bindings.state;
     vehicleStateReset(state);
-    trackRouteUpdateLocation(movement->bindings.route, &movement->routeLocation, position);
+    trackRouteUpdateGroundLocation(movement->bindings.route, &movement->routeLocation, position);
     state->heading = heading; state->steeringAngle = 0;
     memcpy(state->position, position, 3 * sizeof(float));
     state->position[3] = 1.0f;
     state->forwardSpeed = speed;
-    terrainSurfaceReset(movement->bindings.environment->contact.terrain);
+    auto* placementTerrain=movement->bindings.environment->contact.terrain;
+    const bool retainSourceWindow=placementTerrain && placementTerrain->topology &&
+        placementTerrain->topology->importedGroundCount &&
+        placementTerrain->topology->nativePreparedInputVersion>=54u;
+    const int32_t previousOccurrence=retainSourceWindow?placementTerrain->importedBoundaryOrdinal:-1;
+    const int32_t previousDirection=retainSourceWindow?placementTerrain->importedBoundaryForward:1;
+    terrainSurfaceReset(placementTerrain);
+    if(retainSourceWindow) {
+        // A local recovery resets contact caches, not the source track's
+        // traversal occurrence. The actual centre update below still
+        // reseeds a distant placement outside this retained window.
+        placementTerrain->importedBoundaryOrdinal=previousOccurrence;
+        placementTerrain->importedBoundaryForward=previousDirection;
+        // Explicit placement may reseed outside the retained neighbourhood;
+        // ordinary centre advancement below must not perform that warp.
+        terrainImportedBoundaryUpdate(placementTerrain,state->position,previousDirection);
+    }
     carMovementUpdateTerrainPose(movement);
     float velocity[4] = {0,0,0,0};
     vectorSetLength3(velocity, state->orientation, speed + 0.10000000149011612f);
@@ -1377,7 +1493,7 @@ CarMovementResult carMovementPlaceAndNotify(CarMovement* movement, CarDriver* dr
 {
     if (carMovementPlace(movement, position, heading, speed) != CAR_MOVEMENT_OK)
         return movement->result;
-    trackRouteUpdateLocation(movement->bindings.route, &movement->routeLocation,
+    trackRouteUpdateGroundLocation(movement->bindings.route, &movement->routeLocation,
         movement->bindings.state->position);
     if (carDriverOnCarPlaced(driver) != CAR_DRIVER_OK)
         return movement->result = CAR_MOVEMENT_UNSUPPORTED_DRIVER;
@@ -1389,27 +1505,66 @@ CarMovementResult carMovementPlaceAndNotify(CarMovement* movement, CarDriver* dr
 // receive BOTH authored road owners, then its class-specific JustReset hook.
 // Writing only movement.bindings.driver->recoveryPose leaves AI/Traffic's
 // DrivingLocation group stale and corrupts subsequent DriveTarget references.
-void carMovementRecover(CarMovement* movement,const CarRecoveryGroup* group,const CarRecoveryPose* pose,
-                        float speed,float directionScale,int32_t setWindow,int32_t holdFrames)
+static void carMovementRecoverAtAuthoredLane(CarMovement* movement,const CarRecoveryGroup* group,const CarRecoveryPose* pose,
+                        float speed,float directionScale,int32_t setWindow,int32_t holdFrames,int32_t lane)
 {
     if(!group || !pose)return;
     if(!movement->bindings.route) {movement->result=CAR_MOVEMENT_MISSING_ROUTE;return;}
-    trackRouteRelocate(movement->bindings.route,&movement->routeLocation,pose->position,pose->routeDistance);
+    float authoredPosition[4];const float* position=pose->position;
+    if(lane>=0) {
+        hp2::Require(group->nativeAuthoredTrafficProfiles && lane<20 &&
+            movement->bindings.route->nativePreparedInputVersion>=30u &&
+            carRecoveryOwnedPoseIndex(group,pose)>=0,"Traffic lane reset lost its authored native owner");
+        driverRoadPointPosition(pose,authoredPosition,0.0f,static_cast<float>(pose->laneOffsetsQuantized[lane])/256.0f);
+        position=authoredPosition;
+    }
+    trackRouteRelocate(movement->bindings.route,&movement->routeLocation,position,pose->routeDistance);
     const float first=pose->direction[0]*directionScale;
     const float second=pose->direction[1]*directionScale;
     const uint16_t heading=vectorAtan2Angle(first,second);
-    if(carMovementPlace(movement,pose->position,heading,speed)!=CAR_MOVEMENT_OK)return;
-    trackRouteUpdateLocation(movement->bindings.route,&movement->routeLocation,movement->bindings.state->position);
+    if(carMovementPlace(movement,position,heading,speed)!=CAR_MOVEMENT_OK)return;
+    trackRouteUpdateGroundLocation(movement->bindings.route,&movement->routeLocation,movement->bindings.state->position);
     auto* driver=static_cast<CarDriver*>(movement->bindings.owner->controller);
     hp2::Require(driver && driver->environment && driver->environment->movement==movement,
         "Car recovery has no actual controller owner");
-    if(carDriverResetOnRoad(driver,group,pose)!=CAR_DRIVER_OK)return;
+    if(lane>=0) {
+        hp2::Require(driver->kind==CAR_DRIVER_TRAFFIC && driver->owner.traffic,
+            "Authored traffic lane reset reached a different controller class");
+        auto* traffic=driver->owner.traffic;
+        driverAISetRoad(&traffic->base,group,pose);
+        if(traffic->base.result!=CAR_DRIVER_OK)return;
+        trafficDriverSetAuthoredRoadSelector(traffic,lane%2+1);
+        trafficDriverResetAfterPlacement(traffic);
+        driver->result=trafficDriverGetResult(traffic);
+        if(driver->result!=CAR_DRIVER_OK)return;
+    } else if(carDriverResetOnRoad(driver,group,pose)!=CAR_DRIVER_OK)return;
     if(setWindow)carMotionSetWindow(movement->bindings.ownerMotion,2.0f,
         movement->bindings.environment->clock->worldTimer);
     // PAL 0x133034-0x133040: Reset(..., holdFrames=1) stores 2 to
     // Car+0x85c, the same field decremented by Car::Drive at 0x131aa8.
     // The countdown belongs to the actual Car, not to a transient mover copy.
     if(holdFrames)movement->bindings.owner->driveCountdown=2;
+}
+
+void carMovementRecover(CarMovement* movement,const CarRecoveryGroup* group,const CarRecoveryPose* pose,
+    float speed,float directionScale,int32_t setWindow,int32_t holdFrames)
+{
+    int32_t lane=-1;
+    if(movement && group && group->nativeAuthoredTrafficProfiles && movement->bindings.route &&
+        movement->bindings.route->nativePreparedInputVersion>=30u && movement->bindings.owner) {
+        auto* driver=static_cast<CarDriver*>(movement->bindings.owner->controller);
+        if(driver && driver->kind==CAR_DRIVER_TRAFFIC && driver->owner.traffic) {
+            const auto& base=driver->owner.traffic->base;
+            lane=driverAILaneForClass(trafficDriverAuthoredRoadSelector(&base,base.currentRoad),base.physics.routeVehicleClass);
+        }
+    }
+    carMovementRecoverAtAuthoredLane(movement,group,pose,speed,directionScale,setWindow,holdFrames,lane);
+}
+
+void carMovementRecoverTrafficLane(CarMovement* movement,const CarRecoveryGroup* group,
+    const CarRecoveryPose* pose,float speed,int32_t lane)
+{
+    carMovementRecoverAtAuthoredLane(movement,group,pose,speed,1.0f,0,0,lane);
 }
 
 // PAL134E38 StartForceImpact. Calls its original platform consumer now.
@@ -1677,10 +1832,19 @@ void carMovementAlignTerrainPose(const PhysicsCarInfo* info, TerrainSurface* ter
 {
     static const float offsets[5][2] = {{0,0},{1,0},{-1,0},{0,1},{0,-1}};
     float elevations[5];
-    for (int sample = 0; sample < 5; ++sample) {
-        const float point[4] = {bScalarAdd(offsets[sample][0], position[0]), bScalarAdd(offsets[sample][1], position[1]), position[2], 0};
-        elevations[sample] = terrainSurfaceElevation(terrain, point, NULL, NULL, NULL);
-    }
+    const auto sampleGround=[&](TerrainSurface* query) {
+        for (int sample = 0; sample < 5; ++sample) {
+            const float point[4] = {bScalarAdd(offsets[sample][0], position[0]), bScalarAdd(offsets[sample][1], position[1]), position[2], 0};
+            elevations[sample] = terrainSurfaceElevation(query, point, NULL, NULL, NULL);
+        }
+    };
+    if(terrain && terrain->topology && terrain->topology->importedGroundCount &&
+       terrain->topology->nativePreparedInputVersion>=54u) {
+        // The mover has already advanced its actual centre. Neighbouring
+        // height probes never own that live occurrence.
+        hp2::ScopedTerrainSurface query(terrain);
+        sampleGround(query.Get());
+    } else sampleGround(terrain);
     const float positiveX = bScalarAdd(elevations[1], -elevations[0]), negativeX = bScalarAdd(elevations[2], -elevations[0]);
     const float positiveY = bScalarAdd(elevations[3], -elevations[0]), negativeY = bScalarAdd(elevations[4], -elevations[0]);
     const float slopeX = bScalarMultiply(bScalarAdd(positiveX, -negativeX), 0.5f);
@@ -1701,6 +1865,17 @@ void carMovementAlignTerrainPose(const PhysicsCarInfo* info, TerrainSurface* ter
 void carMovementUpdateTerrainPose(CarMovement* movement)
 {
     VehicleState* state = movement->bindings.state;
+    auto* terrain=movement->bindings.environment->contact.terrain;
+    if(terrain && terrain->topology && terrain->topology->importedGroundCount &&
+       terrain->topology->nativePreparedInputVersion>=54u) {
+        const auto* driver=movement->bindings.owner->Driver();
+        const int32_t direction=terrain->importedBoundaryOrdinal>=0?terrain->importedBoundaryForward:1;
+        // Original PC streaming belongs to tick_services[player]. Other
+        // bodies retain their independent full-track placement context.
+        if(driver && driver->kind==CAR_DRIVER_REAL)
+            terrainImportedBoundaryAdvance(terrain,state->position,direction);
+        else terrainImportedBoundaryUpdate(terrain,state->position,direction);
+    }
     carMovementAlignTerrainPose(&movement->info, movement->bindings.environment->contact.terrain,
                                  state->orientation, state->position, state->heading);
     for (int axis = 0; axis < 4; ++axis)
@@ -2032,6 +2207,18 @@ CarFrameResult carFramePreStep(CarFrame* frame, float elapsed)
         bScalarMultiply(state->velocity[2], state->velocity[2]));
     const float radius = bScalarAdd(bScalarMultiply(bScalarSquareRoot(speedSquared), 0.05f), 3.0f);
     TerrainSurface* terrain = frame->movement->bindings.environment->contact.terrain;
+    if(terrain->topology->importedBoundaryOrderCount) {
+        // Source vehicle_direction_native80 compares velocity with the
+        // authored route tangent. Forward motion in the car's own axes is
+        // also positive when traffic drives against the course direction.
+        const auto& location=frame->movement->routeLocation;
+        const float along=location.node ? state->velocity[0]*location.direction[0]+
+            state->velocity[1]*location.direction[1]:1.0f;
+        const auto* streamController=frame->movement->bindings.owner->Driver();
+        if(terrain->topology->nativePreparedInputVersion>=54u && streamController && streamController->kind==CAR_DRIVER_REAL)
+            terrainImportedBoundaryAdvance(terrain,state->position,along>=-1.0f);
+        else terrainImportedBoundaryUpdate(terrain,state->position,along>=-1.0f);
+    }
     terrainSurfaceUpdate(terrain, state->position, radius, state->velocity);
     if (terrainSurfaceHasGround(terrain, state->position) && state->activeContactCount >= 2) {
         frame->state.lastGroundPoint[0] = state->position[0];
@@ -2066,6 +2253,12 @@ float carFramePredictGroundClearance(CarFrame* frame, float* duration, float* ma
     VehicleState* state = movement->bindings.state;
     const PhysicsCarInfo* info = movement->bindings.info;
     TerrainSurface* terrain = movement->bindings.environment->contact.terrain;
+    // Future AverageAir samples may leave the player's source stream
+    // window. Borrow its exact initial query/cache state without allowing
+    // those preview positions to move the live collision/render PCW owner.
+    hp2::ScopedTerrainSurface preview(terrain);
+    if(terrain->topology->importedGroundCount && terrain->topology->nativePreparedInputVersion>=52u)
+        terrain=preview.Get();
     // AverageAir PAL135B30 preserves scalar and VU operation boundaries.
     const float downforce = bScalarAdd(info->aerodynamics->frontDownforce, info->aerodynamics->rearDownforce);
     float downwardAcceleration = bScalarMultiply(state->speed, bScalarMultiply(downforce, 0.3f));

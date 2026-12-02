@@ -88,6 +88,7 @@ TrackMap::TrackMap(const TrackResourceInfo* track,CarMovement* car,CarFramePlaye
 {
     valid_=track_ && car_ && player_;
     if (!valid_)return;
+    worldFrame_.reflectLegacyY=track_->nativeAddonFlags && !parameters_.nativeImportedMirror;
     Require(player_->registry && player_->registry->clock,"TrackMap constructor has no live GameTime");
     timestamp_=player_->registry->clock->worldTimer;
     char name[32];std::snprintf(name,sizeof(name),"TRACK%d_MAP",static_cast<int>(track_->number));
@@ -104,8 +105,11 @@ TrackMap::TrackMap(const TrackResourceInfo* track,CarMovement* car,CarFramePlaye
 TrackMapPoint TrackMap::GetCarUVPosition(const float position[3]) const
 {
     Require(track_ && track_->mapScale!=0.0f,"TrackMap final track transform has zero scale");
-    float point[4]{(position[0]-track_->mapOriginX)/track_->mapScale,
-        (-position[1]+track_->mapOriginY)/track_->mapScale,1.0f,0.0f};
+    // The immutable map atlas retains its authored frame. Return actual
+    // world coordinates to that frame before the original PAL UV transform.
+    float canonical[3]{position[0],position[1],position[2]};worldFrame_.Point(canonical);
+    float point[4]{(canonical[0]-track_->mapOriginX)/track_->mapScale,
+        (-canonical[1]+track_->mapOriginY)/track_->mapScale,1.0f,0.0f};
     eMulVector3(point,mapTransform_,point);return {point[0],point[1]};
 }
 TrackMapQuad TrackMap::GetBoxOnMap(const TrackMapPoint& center,std::uint16_t angle,
@@ -148,7 +152,7 @@ bool TrackMap::GetCameraDirection(std::array<float,4>& direction)
     if (!camera || camera->kind!=1) {
         const auto* race=player_->registry->services->race;
         Require(race && car_->bindings.state,"TrackMap direction has no actual race/car");
-        if (race->state==4) {direction[0]=direction_[0];direction[1]=direction_[1];}
+        if (race->state==4) {direction[0]=direction_[0];direction[1]=direction_[1];worldFrame_.Vector(direction.data());}
         else {direction[0]=car_->bindings.state->orientation[0];direction[1]=car_->bindings.state->orientation[1];}
         return true;
     }
@@ -158,7 +162,8 @@ bool TrackMap::GetCameraDirection(std::array<float,4>& direction)
     float matrix[16];eIdentity(matrix);motionMatrixRotateYaw(matrix,matrix,chase->yawOffset);
     eMulVector3(direction.data(),matrix,direction.data());
     if (std::fabs(direction_[0])<=0.0010000000474974513f && std::fabs(direction_[1])<=0.0010000000474974513f) {
-        direction_={direction[0],direction[1]};timestamp_=player_->registry->clock->worldTimer;
+        float canonical[3]{direction[0],direction[1],direction[2]};worldFrame_.Vector(canonical);
+        direction_={canonical[0],canonical[1]};timestamp_=player_->registry->clock->worldTimer;
     }
     return true;
 }
@@ -166,6 +171,7 @@ bool TrackMap::GetAngle(std::uint16_t& angle)
 {
     if (!CurrentMode().followCamera) {angle=32768;return true;}
     std::array<float,4> target{};if (!GetCameraDirection(target))return false;
+    worldFrame_.Vector(target.data());
     const auto now=player_->registry->clock->worldTimer;
     const float elapsed=(static_cast<float>(static_cast<std::int32_t>(static_cast<std::uint32_t>(now)-
         static_cast<std::uint32_t>(timestamp_)))*0.0002500000118743628f)*0.8999999761581421f;
@@ -180,7 +186,8 @@ void TrackMap::MapToScreen(frontend::FlailerPoly& polygon,
     for (std::size_t i=0;i<4;++i) {
         auto& point=coordinates[i];eMulVector3(point.data(),matrix,point.data());
         auto& vertex=polygon.vertices[i];const float denominator=point[2]+mode.perspectiveDepth;
-        vertex.position[0]=(point[0]*mode.perspectiveDepth)/denominator+mode.screenX;
+        const float horizontal=worldFrame_.reflectLegacyY ? -point[0]:point[0];
+        vertex.position[0]=(horizontal*mode.perspectiveDepth)/denominator+mode.screenX;
         vertex.position[1]=(point[1]*mode.perspectiveDepth)/denominator+mode.screenY;
         const auto alpha=point[2]>0.0f?Byte((1.0f-point[2]/(mode.mapHeight*0.6666666865348816f))*128.0f):128u;
         vertex.color=(vertex.color&0x00ffffffu)|(static_cast<std::uint32_t>(alpha)<<24);
@@ -338,18 +345,33 @@ void TrackMap::Render()
     DrawOverOrUnderLay(background_,15);
     TrackMapPoint center{};TrackMapQuad bounds{};DrawMap(center,bounds,angle);
     const auto& mode=CurrentMode();
-    float start[3]{race->startPosition[0],race->startPosition[1],0};
-    DrawMarker(start,center,angle,bounds,markerColors[6],13,startLine_,mode.markerWidth,mode.markerHeight,
-        static_cast<std::uint16_t>(track_->mapRotation-angle+track_->startLineRotation));
-    if (parameters_.reverse) {
-        float finish[3]{race->finishPosition[0],race->finishPosition[1],0};
-        DrawMarker(finish,center,angle,bounds,markerColors[6],13,startLine_,mode.markerWidth,mode.markerHeight,
-            static_cast<std::uint16_t>(track_->mapRotation-angle+track_->finishLineRotation));
-    }
+    const auto drawRaceLine=[&](const float position[2],const TrackSourceMarker* source,
+        std::uint16_t savedRotation) {
+        float point[]{position[0],position[1],0.0f};
+        auto rotation=static_cast<std::uint16_t>(track_->mapRotation-angle+savedRotation);
+        if(source) {
+            // Transform the transverse line direction by the same reflection
+            // and rotation used to map its world position.
+            float forward[3]{source->forward[0],source->forward[1],source->forward[2]};
+            worldFrame_.Vector(forward);
+            const float across[4]{forward[1],forward[0],0,0};
+            float mapAcross[4];
+            eMulVector3(mapAcross,mapTransform_,across);
+            // START_LINE's long axis is local Y.
+            rotation=static_cast<std::uint16_t>(vectorAtan2Angle(mapAcross[0],mapAcross[1])-0x4000u-angle);
+        }
+        DrawMarker(point,center,angle,bounds,markerColors[6],13,startLine_,mode.markerWidth,mode.markerHeight,rotation);
+    };
+    drawRaceLine(race->startPosition,race->sourceStartLine,track_->startLineRotation);
+    const bool imported=(race->route->sourceRoadFlags&1u)!=0;
+    const bool separateFinish=race->startPosition[0]!=race->finishPosition[0] ||
+        race->startPosition[1]!=race->finishPosition[1];
+    if (imported ? separateFinish:parameters_.reverse)
+        drawRaceLine(race->finishPosition,race->sourceFinishLine,track_->finishLineRotation);
     const auto* texture=mode.orientedMarker?orientedMarker_:marker_;
     const auto heading=[&](const CarMovement& car) {
         return mode.orientedMarker?static_cast<std::uint16_t>(track_->mapRotation-
-            car.bindings.state->heading-angle+0x4000u):std::uint16_t{0};
+            worldFrame_.Heading(car.bindings.state->heading)-angle+0x4000u):std::uint16_t{0};
     };
     const auto drawCar=[&](CarMovement* movement,std::size_t color,int32_t depth,bool targetColor) {
         if (!MarkerVisible(movement))return;
@@ -371,14 +393,15 @@ void TrackMap::Render()
     if (pursuit)for (int32_t i=0;i<pursuitManagerRoadBlockCount(pursuit);++i) {
         const auto* block=pursuitManagerRoadBlockAt(pursuit,i);
         Require(block,"TrackMap roadblock count has no matching actual record");
-        const auto rotation=static_cast<std::uint16_t>(track_->mapRotation-block->carHeadings[0]-angle+0x4000u);
+        const auto rotation=static_cast<std::uint16_t>(track_->mapRotation-
+            worldFrame_.Heading(block->carHeadings[0])-angle+0x4000u);
         DrawMarker(block->groundPoint,center,angle,bounds,markerColors[8],7,roadBlock_,
             mode.markerWidth,mode.markerHeight,rotation);
     }
     if (race->ghostModel) {
         const auto* frame=race->ghostModel->frame;
         const auto rotation=mode.orientedMarker?static_cast<std::uint16_t>(track_->mapRotation-
-            vectorAtan2Angle(frame[0],frame[1])-angle+0x4000u):std::uint16_t{0};
+            worldFrame_.Heading(vectorAtan2Angle(frame[0],frame[1]))-angle+0x4000u):std::uint16_t{0};
         DrawMarker(frame+12,center,angle,bounds,markerColors[5],4,texture,mode.markerSize,mode.markerSize,rotation);
     }
     const auto playerColor=[&](const CarMovement& car,std::size_t color) {

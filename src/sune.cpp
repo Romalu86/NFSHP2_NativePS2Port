@@ -16,18 +16,61 @@ namespace hp2 {
 // retaining this allocation does not retain a track or invent completion.
 SunResources::SunResources():depthSamples_(std::make_shared<std::array<SunDepthSamples,15>>()) {}
 
-bool SunResources::LoadChunk(const std::vector<std::uint8_t>& owner,const Chunk& chunk)
+bool SunResources::LoadChunk(const std::vector<std::uint8_t>& owner,const Chunk& chunk,const NativeTrackWorldFrame& worldFrame)
 {
     if (chunk.id!=0x34202u)return false;
     const auto first=(chunk.payloadOffset+15u)&~std::size_t(15u);
     Require(chunk.endOffset<=owner.size() && first<=chunk.endOffset && chunk.endOffset-first>=16,
         "Sun34202 record is truncated");
     const auto* record=owner.data()+first;
-    if (ReadU32(record)==2) {
-        info_=record;infoSize_=chunk.endOffset-first;
+    sourceWorldFrame_=worldFrame;
+    const auto version=ReadU32(record);
+    sourceGlows_.clear();sourceGlowMode_=false;sourceGlowControls_={};
+    if (version==2 || version==3 || version==4 || version==5) {
+        // Native PC-track v3 retains the actual source sun direction while
+        // its different flare model is pending. It is not a PAL flare bank.
+        Require(version!=3 || chunk.endOffset-first==16,"PC-track sun direction record has an invalid extent");
+        info_=version==2 ? record : nullptr;infoSize_=version==2 ? chunk.endOffset-first : 0;
         for (std::size_t axis=0;axis<3;++axis) {
             const auto word=ReadU32(record+4+axis*4);std::memcpy(&vector_[axis],&word,4);
             Require(std::isfinite(vector_[axis]),"Sun vector is not finite");
+        }
+        worldFrame.Vector(vector_.data());
+        if(version==4 || version==5) {
+            Require(chunk.endOffset-first>=64 && ReadU32(record+16)==0x31474350u && ReadU32(record+24)==128,
+                "PC source glow descriptor has an invalid version/stride");
+            const auto count=ReadU32(record+20);
+            const auto expectedSuns=version==5?ReadU32(record+52):1u;
+            Require(expectedSuns<=1u && (version!=5 || (!ReadU32(record+56) && !ReadU32(record+60))),
+                "PC source glow has an invalid explicit sun-presence record");
+            Require((version==5 || count>0) && count>=expectedSuns && count<=(chunk.endOffset-first-64)/128 &&
+                chunk.endOffset-first==64+std::size_t(count)*128,"PC source glow rows exceed their exact owner");
+            const auto real=[](const std::uint8_t* data) {const auto word=ReadU32(data);float v;std::memcpy(&v,&word,4);
+                Require(std::isfinite(v),"PC source glow contains a nonfinite value");return v;};
+            for(std::size_t i=0;i<sourceGlowControls_.size();++i)sourceGlowControls_[i]=real(record+28+i*4);
+            Require(sourceGlowControls_[2]>0 && sourceGlowControls_[1]>=0,"PC glow scale/fade controls are invalid");
+            sourceGlows_.reserve(count);
+            for(std::size_t i=0;i<count;++i) {
+                const auto* row=record+64+i*128;SourceGlow glow;
+                glow.key=ReadU32(row);glow.flags=ReadU32(row+4);glow.section=ReadU32(row+8);glow.period=real(row+12);
+                Require(glow.key && (glow.flags&~7u)==0 && glow.period==0,"Unsupported PC source glow flags/blink owner");
+                std::copy_n(row+16,4,glow.color.begin());
+                for(std::size_t axis=0;axis<3;++axis)glow.position[axis]=real(row+20+axis*4);
+                glow.baseScale=real(row+32);glow.authoredSize=real(row+36);
+                Require(glow.baseScale>0 && glow.authoredSize>0,"PC source glow has invalid authored dimensions");
+                for(std::size_t v=0;v<4;++v)for(std::size_t a=0;a<3;++a)glow.quad[v][a]=real(row+40+(v*3+a)*4);
+                glow.depthCompare=ReadU32(row+96);
+                Require(glow.depthCompare==((glow.flags&1u)?8u:4u) && ReadU32(row+100)==5 && ReadU32(row+104)==2 &&
+                    ReadU32(row+108)==0 && ReadU32(row+112)==0 && ReadU32(row+116)==1 && ReadU32(row+120)==0,
+                    "PC source glow raster state has no native consumer");
+                sourceGlows_.push_back(std::move(glow));
+            }
+            // PC read_world_lights does not create a sun-glow instance when
+            // its source marker is absent. Version5 records that absence;
+            // malformed/missing rows in the older one-sun format still fail.
+            Require(std::count_if(sourceGlows_.begin(),sourceGlows_.end(),[](const auto& glow){return (glow.flags&1u)!=0;})==expectedSuns,
+                "PC source glow rows disagree with their authored sun presence");
+            sourceGlowMode_=true;
         }
     } else {info_=nullptr;infoSize_=0;vector_={};}
 
@@ -45,13 +88,27 @@ void SunResources::Unload() noexcept
 {
     // PAL1251A4..1251BC clears the borrowed info and vector, retaining the
     // already initialized flare descriptors in their application owner.
-    info_=nullptr;infoSize_=0;vector_={};
+    info_=nullptr;infoSize_=0;vector_={};sourceGlows_.clear();sourceGlowMode_=false;sourceGlowControls_={};sourceWorldFrame_={};
 }
 
 // PAL1251C0..125290, complete five retained texture lookups followed by
 // the source byte29 stores. There is no synthetic descriptor or GPU handle.
 void SunResources::LoadTrack(ResourceRegistry& resources)
 {
+    if(sourceGlowMode_) {
+        std::vector<const EditorMarkerTexture*> textures;textures.reserve(sourceGlows_.size());
+        for(const auto& glow:sourceGlows_) {
+            Require(!glow.texture,"PC source glow images are already borrowed");
+            const auto* descriptor=resources.ResolveTexture(glow.key,false);
+            const auto* texture=textureInfoForDescriptor(descriptor);
+            Require(texture && texture->pack && texture->pixels.Data(),"PC source glow lost its actual source image owner");
+            textures.push_back(descriptor);
+        }
+        for(std::size_t i=0;i<sourceGlows_.size();++i)sourceGlows_[i].texture=textures[i];
+        // The PC course glow replaces only the ordinary directional sun.
+        // Native gameplay still publishes SunGlare.start for impact flashes;
+        // its original five textures have the same track lifetime.
+    }
     static constexpr std::uint32_t keys[5]={
         0x47beb4b6u,0xd4d26c59u,0x1744b82du,0xad3c5239u,0xd4d80a65u};
     Require(!trackTextures_[0],"Sun track textures are already borrowed");
@@ -65,7 +122,7 @@ void SunResources::LoadTrack(ResourceRegistry& resources)
 }
 
 // PAL125290..1252B0: texture storage belongs to its original pack.
-void SunResources::UnloadTrack() noexcept {trackTextures_={};}
+void SunResources::UnloadTrack() noexcept {trackTextures_={};for(auto& glow:sourceGlows_)glow.texture=nullptr;}
 const EditorMarkerTexture* SunResources::TrackTexture(std::size_t index) const
 {
     Require(index<trackTextures_.size(),"Sun texture index is outside its source bank");
@@ -219,6 +276,7 @@ void SunResources::StuffSun(const CarCinematicScreen& view,EcstasyFrame& frame,
     // Complete PAL1252B0..125914: glare first; ordinary authored sunlight
     // belongs to primary view1 only. Z samples persist across resource loads.
     StuffSunGlare(view,frame,clock);
+    if(sourceGlowMode_) {StuffSourceGlows(view,frame,inGame);return;}
     if(!info_ || view.id!=1)return;
     Require(infoSize_>=0x1cu+6u*0x24u,"Sun34202 flare bank is truncated");
     Require(view.target && view.target->id>=0 && view.target->id<15,
@@ -263,5 +321,86 @@ void SunResources::StuffSun(const CarCinematicScreen& view,EcstasyFrame& frame,
     if(sourceHeight-33<y) {top=(y+1)-(sourceHeight-32);y=sourceHeight-33;}
     const std::array<std::int32_t,4> sampleBounds{{left,right,top,bottom}};
     if(inGame)frame.TransferZBufferRect(RetainDepthSamples(targetIndex),view,x,y,32,32,step,&sampleBounds);
+}
+
+void SunResources::StuffSourceGlows(const CarCinematicScreen& view,EcstasyFrame& frame,bool inGame)
+{
+    if(view.id!=1)return;
+    Require(view.view && view.target && view.target->id>=0 && view.target->id<15 && view.matricesCalculated,
+        "PC source glows have no calculated camera/target owner");
+    const auto targetIndex=static_cast<std::size_t>(view.target->id);
+    if(frame.AdvancesPresentation())Require(EcstasyNativeSunVisibleSampleCount(DepthSamples(targetIndex),visibleSunSamples_),
+        "PC sun retained native visibility tile is invalid");
+    std::array<float,4> eye{};std::copy_n(view.view->current.eye,4,eye.data());sourceWorldFrame_.Point(eye.data());
+    for(const auto& glow:sourceGlows_) {
+        Require(glow.texture,"PC source glow images were not bound by their track owner");
+        const auto* texture=textureInfoForDescriptor(glow.texture);
+        Require(texture && texture->pixels.Data(),"PC source glow image expired before capture");
+        std::array<float,3> facing{};double squared=0;
+        for(std::size_t a=0;a<3;++a){facing[a]=glow.position[a]-eye[a];squared+=double(facing[a])*facing[a];}
+        // Source normalization has no finite basis at exact zero distance
+        // or a vertical facing axis. Do not invent an epsilon/orientation.
+        if(squared==0)continue;
+        const float distance=static_cast<float>(std::sqrt(squared));
+        for(auto& v:facing)v/=distance;
+        std::array<float,3> cross{{-facing[1],facing[0],0}};
+        const float crossLength=std::sqrt(cross[0]*cross[0]+cross[1]*cross[1]);
+        if(crossLength==0)continue;
+        for(auto& v:cross)v/=crossLength;
+        const std::array<float,3> remaining{{cross[1],-cross[0],0}};
+        float scale=glow.baseScale;std::uint32_t alpha=glow.color[3];
+        if(glow.flags&4u) {
+            scale=distance/sourceGlowControls_[2]+sourceGlowControls_[0];
+            const double gain=std::min(1.0,double(sourceGlowControls_[1])/distance);
+            alpha=static_cast<std::uint32_t>(gain*255.0);
+        }
+        if(glow.flags&1u)alpha=static_cast<std::uint32_t>(double(glow.color[3])*visibleSunSamples_/1024.0);
+        Require(std::isfinite(scale) && alpha<=255,"PC source glow source size/alpha overflowed");
+        float matrix[16];rotationMatrixIdentity(matrix);
+        // Conjugate PC matrix_from_axes(up,facing,0,4) by the proved
+        // N=(graphicsZ,-graphicsX,graphicsY) basis, rather than fitting it.
+        for(std::size_t a=0;a<3;++a) {
+            matrix[a]=cross[a]*scale;matrix[4+a]=(a==2?-scale:0);matrix[8+a]=remaining[a]*scale;
+            matrix[12+a]=glow.position[a]+((glow.flags&2u)?eye[a]:0.0f);
+        }
+        sourceWorldFrame_.Matrix(matrix);
+        EditorMarkerSolidGeometry::Strip strip;strip.flags=0x4000u;strip.textureIndex=0;
+        strip.drawDisableMask=(1u<<0)|(1u<<1)|(1u<<3)|(1u<<4);
+        strip.pcTrack=std::make_shared<EditorMarkerSolidGeometry::PcTrackStrip>();auto& state=*strip.pcTrack;
+        state.technique=1;state.uvCount=1;state.alphaCompare=0;state.depthCompare=glow.depthCompare;state.depthWrite=0;
+        state.sourceBlend=5;state.destinationBlend=2;state.textureEnabled=true;state.blendEnabled=true;
+        state.sourceFogEnabled=false;state.textureKeys[0]=glow.key;state.textures[0]=glow.texture;
+        for(auto& sampler:state.samplers)sampler={1,1,2,2,2,0,1,0};
+        constexpr std::size_t sourceOrder[]{0,1,2,2,0,3};
+        constexpr std::array<float,2> uv[]{{{0,0}},{{0,1}},{{1,1}},{{1,0}}};
+        for(const auto v:sourceOrder) {
+            auto position=glow.quad[v];sourceWorldFrame_.Point(position.data());
+            strip.positions.push_back(position);strip.textureCoordinates.push_back(uv[v]);strip.colors.push_back(0);
+            auto color=glow.color;color[3]=static_cast<std::uint8_t>(alpha);strip.sourceColors.push_back(color);
+            state.extraUv.push_back({});
+        }
+        strip.PrepareNativeTopology();strip.StampNativeVertexRevision();
+        frame.RenderSourceQuad(std::move(strip),*texture,matrix,view);
+        if((glow.flags&1u) && inGame) {
+            // PC source glare-query reconstruction is incomplete. Reuse the
+            // existing native Sun tile/retained transfer, explicitly; do not
+            // fabricate a PC visibility coefficient or a PAL flare bank.
+            const float position[4]{matrix[12],matrix[13],matrix[14],1};
+            const std::array<SunFlareParameters,6> noFlares{};
+            const auto projected=ProjectSun(view,position,noFlares,{});
+            if(projected.visible) {
+                const float step=projected.pixelScale;
+                const auto width=static_cast<std::int32_t>(std::floor(view.target->width/step));
+                const auto height=static_cast<std::int32_t>(std::floor(view.target->height/step));
+                Require(width>=33 && height>=33,"PC sun native visibility target is smaller than its tile");
+                auto x=convertFloatToInt32(projected.x/step-16),y=convertFloatToInt32(projected.y/step-16);
+                std::int32_t left=0,right=32,top=0,bottom=32;
+                if(x<0){right=x+32;x=0;}if(width-33<x){left=(x+1)-(width-32);x=width-33;}
+                if(y<0){bottom=y+32;y=0;}if(height-33<y){top=(y+1)-(height-32);y=height-33;}
+                const std::array<std::int32_t,4> bounds{{left,right,top,bottom}};
+                frame.TransferZBufferRect(RetainDepthSamples(targetIndex),view,x,y,32,32,step,&bounds);
+            }
+        }
+    }
 }
 }

@@ -249,7 +249,6 @@
     <ClCompile Include="..\bsound\src\bDriverPS2.cpp"><ObjectFileName>$(IntDir)bsound_src_bDriverPS2.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\logitechwheel.cpp"><ObjectFileName>$(IntDir)src_logitechwheel.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\clans.cpp"><ObjectFileName>$(IntDir)indep_src_clans.obj</ObjectFileName></ClCompile>
-    <ClCompile Include="..\src\texturee.cpp"><ObjectFileName>$(IntDir)src_texturee.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\memorycard.cpp"><ObjectFileName>$(IntDir)src_memorycard.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\dbfiles.cpp"><ObjectFileName>$(IntDir)src_dbfiles.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\frontendscreens\memcardscreens.cpp"><ObjectFileName>$(IntDir)indep_src_frontendscreens_memcardscreens.obj</ObjectFileName></ClCompile>

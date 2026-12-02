@@ -7,11 +7,13 @@
 #include "indep/inc/RigidBody.hpp"
 
 #ifdef __cplusplus
+#include <vector>
 extern "C" {
 #endif
 
 typedef struct CollisionShape CollisionShape;
 typedef struct CollisionSpace CollisionSpace;
+struct CollisionSystem;
 struct ReplaySnapshot;
 /* The collision owner is shared with the solver. Flags stay in the actual
  * shape; the contact timestamp belongs to this owner, not a driver mirror. */
@@ -49,14 +51,17 @@ typedef struct CollisionIdPool {
     int32_t size;
     uint8_t* occupied;
     int32_t nextFree;
+    CollisionSpace* owner;
 } CollisionIdPool;
 struct CollisionShape {
     CollisionShape* next;
     CollisionShape* previous;
     int8_t kind, active;
     int16_t id;
-    uint8_t pairCount, locks;
-    int8_t contactCount, dirty;
+    uint32_t pairCount;
+    int32_t contactCount;
+    uint8_t locks;
+    int8_t dirty;
     float minimum[2], maximum[2];
     char label[40];
     void* userData;
@@ -89,10 +94,15 @@ enum { COLLISION_ID_COUNT = 206, COLLISION_PAIR_BYTES = (206 * 206 + 7) / 8 };
 typedef struct CollisionSpace {
     CollisionShape root;
     float maximumWidth;
-    CollisionShape* byId[COLLISION_ID_COUNT];
-    uint8_t occupied[(COLLISION_ID_COUNT + 7) / 8];
-    uint8_t pairBits[COLLISION_PAIR_BYTES];
+    /* Imported finite geometry can require more simultaneous static owners.
+     * These host arrays start at the native206-ID capacity; only explicitly
+     * enabled imported storage may grow, within the signed16-bit ID domain. */
+    std::vector<CollisionShape*> byId;
+    std::vector<uint8_t> occupied;
+    std::vector<uint8_t> pairBits;
     CollisionIdPool ids;
+    struct CollisionSystem* collisionSystem;
+    bool importedStorage;
     int32_t shapeCount, peakShapeCount, dynamicCount, peakDynamicCount;
     int32_t carCount,peakCarCount;
 } CollisionSpace;
@@ -102,6 +112,7 @@ typedef struct CollisionSpace {
  * operations are in range, storage has ceil(size/8) bytes. Graphs are valid;
  * bound updates operate on members of this space's intrusive list. */
 void collisionSpaceInitialize(CollisionSpace* space);
+int32_t collisionSpaceEnsureIdCapacity(CollisionSpace* space, int32_t count);
 void collisionIdMark(CollisionIdPool* pool, int32_t id);
 void collisionIdRelease(CollisionIdPool* pool, int32_t id);
 int32_t collisionIdAcquire(CollisionIdPool* pool);

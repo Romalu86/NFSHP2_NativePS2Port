@@ -58,6 +58,7 @@ private:
     std::array<float,2> direction_{},velocity_{};
     std::int32_t timestamp_{};
     float mapTransform_[16]{};
+    NativeTrackWorldFrame worldFrame_{};
     const TrackResourceInfo* track_{};
     CarMovement* car_{};
     CarFramePlayerState* player_{};

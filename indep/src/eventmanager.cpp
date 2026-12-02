@@ -193,7 +193,7 @@ void validateTree(const std::vector<WorldSpatialNode>& nodes,std::size_t index,
 }
 }
 
-WorldEventsData::WorldEventsData(const std::vector<std::uint8_t>& bundle)
+WorldEventsData::WorldEventsData(const std::vector<std::uint8_t>& bundle,const NativeTrackWorldFrame& frame)
 {
     for (const auto& group : ReadChunks(bundle)) {
         if (group.id!=0x80036000u) continue;
@@ -226,6 +226,7 @@ WorldEventsData::WorldEventsData(const std::vector<std::uint8_t>& bundle)
                 node.center[lane]=real(bytes+lane*4);node.halfExtent[lane]=real(bytes+16+lane*4);
                 Require(node.halfExtent[lane]>=0,"Spatial node has negative extent");
             }
+            frame.Point(node.center);
             node.count=static_cast<std::int16_t>(ReadU16(bytes+14));
             for (int item=0;item<10;++item) node.indices[item]=static_cast<std::int16_t>(ReadU16(bytes+28+item*2));
         }
@@ -233,6 +234,7 @@ WorldEventsData::WorldEventsData(const std::vector<std::uint8_t>& bundle)
             const auto* bytes=bundle.data()+triggerStart+index*32;auto& trigger=nativeTriggers[index];
             trigger.key=ReadU32(bytes);trigger.mask=ReadU32(bytes+4);trigger.value=ReadU32(bytes+8);
             for (int lane=0;lane<3;++lane) trigger.position[lane]=real(bytes+16+lane*4);
+            frame.Point(trigger.position);
             trigger.radius=real(bytes+28);Require(trigger.radius>=0,"Spatial trigger has negative radius");
         }
         std::vector<std::uint8_t> state(nativeNodes.size());validateTree(nativeNodes,0,state,nativeTriggers.size());

@@ -35,6 +35,8 @@ struct DemoModeReplay::ResourceFile {
 
 struct DemoModeReplay::SessionDiagnostics {
     NativeApplicationHost* host{};
+    std::filesystem::path failureRecording;
+    bool failureRecordingAttempted{};
 };
 
 DemoModeReplay::DemoModeReplay()=default;
@@ -100,7 +102,7 @@ void DemoModeReplay::Launch()
         repeat_ && repeat_->bytes && repeat_->channelCount>0 &&
         streamIndex_.FrameCount()>0 &&
         (ReadU32(metadata_)==8u || ReadU32(metadata_)==9u || ReadU32(metadata_)==10u ||
-            ReadU32(metadata_)==11u || ReadU32(metadata_)==12u || (ReadU32(metadata_)==13u || ReadU32(metadata_)==14u)) && ReadU32(metadata_+8)==1u)active=1;
+            ReadU32(metadata_)==11u || ReadU32(metadata_)==12u || (ReadU32(metadata_)>=13u && ReadU32(metadata_)<=REPLAY_NATIVE_STATE_VERSION)) && ReadU32(metadata_+8)==1u)active=1;
     else UnloadResourceFile();
 }
 
@@ -271,7 +273,7 @@ bool DemoModeReplay::Loader(std::uint32_t id,std::uint8_t* payload,std::size_t b
     if (id==0x39100u) {
         Require(!metadata_,"Demo recording has more than one metadata chunk");
         Require(payload && bytes>=0x50u && (ReadU32(payload)==8u || ReadU32(payload)==9u ||
-            ReadU32(payload)==10u || ReadU32(payload)==11u || ReadU32(payload)==12u || (ReadU32(payload)==13u || ReadU32(payload)==14u)) &&
+            ReadU32(payload)==10u || ReadU32(payload)==11u || ReadU32(payload)==12u || (ReadU32(payload)>=13u && ReadU32(payload)<=REPLAY_NATIVE_STATE_VERSION)) &&
             ReadU32(payload+8)==1u,"Demo replay metadata is truncated or has an unsupported format");
         // Native v12 uses the previously reserved metadata word at +0C.
         // Flags: stronger opponents, cumulative timer, time-based steering.
@@ -299,7 +301,7 @@ bool DemoModeReplay::Loader(std::uint32_t id,std::uint8_t* payload,std::size_t b
         Require(metadata_,"Demo snapshot precedes its format metadata");
         snapshot.wireFormat=ReadU32(metadata_)==8u?static_cast<std::uint32_t>(REPLAY_SNAPSHOT_PAL_V8):ReadU32(payload+0x38u);
         Require((ReadU32(metadata_)==8u && snapshot.wireFormat==REPLAY_SNAPSHOT_PAL_V8) ||
-                ((ReadU32(metadata_)>=9u && ReadU32(metadata_)<=14u) &&
+                ((ReadU32(metadata_)>=9u && ReadU32(metadata_)<=REPLAY_NATIVE_STATE_VERSION) &&
                     snapshot.wireFormat==REPLAY_SNAPSHOT_NATIVE),
             "Native Demo snapshot has an unsupported reference encoding");
         const auto version=ReadU32(metadata_);
@@ -401,7 +403,7 @@ void DemoModeReplay::LoadResourceFile(GameResources& resources,const GameTime& c
         for (const auto& chunk:file->chunks)
             Loader(chunk.id,file->bytes.data()+chunk.payloadOffset,chunk.size,clock);
         Require(metadata_ && metadataBytes_>=0x50u && (ReadU32(metadata_)==8u || ReadU32(metadata_)==9u ||
-            ReadU32(metadata_)==10u || ReadU32(metadata_)==11u || ReadU32(metadata_)==12u || (ReadU32(metadata_)==13u || ReadU32(metadata_)==14u)) && ReadU32(metadata_+8)==1 &&
+            ReadU32(metadata_)==10u || ReadU32(metadata_)==11u || ReadU32(metadata_)==12u || (ReadU32(metadata_)>=13u && ReadU32(metadata_)<=REPLAY_NATIVE_STATE_VERSION)) && ReadU32(metadata_+8)==1 &&
             repeat_ && streamIndex_.FrameCount()>0,
             "Demo recording lacks complete supported metadata or its framed input stream");
         std::size_t managerNodes=0,demoNodes=0;
@@ -536,10 +538,12 @@ void DemoModeReplay::RestoreRaceParametersSnapshot(RaceParameters& parameters,
 } // namespace hp2::frontend
 
 namespace hp2::frontend {
-void DemoModeReplay::BindSessionHost(NativeApplicationHost* host)
+void DemoModeReplay::BindSessionHost(NativeApplicationHost* host,const std::filesystem::path& diagnosticDirectory)
 {
     Require(!diagnostics_ && !replayBorrower_,"Demo diagnostics already has a live owner");
     diagnostics_=std::make_unique<SessionDiagnostics>();diagnostics_->host=host;
+    if(!diagnosticDirectory.empty())diagnostics_->failureRecording=diagnosticDirectory/
+        ("ReplaySeekFailure-Native"+std::to_string(REPLAY_NATIVE_STATE_VERSION)+".rec");
 }
 
 void DemoModeReplay::SetSourcePlayerTokens(const std::array<std::uint32_t,2>& tokens)
@@ -639,8 +643,30 @@ void DemoModeReplay::RequestEraseRecording()
 
 void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
     const RaceParameters& parameters) const
+{ SaveRecordingImpl(path,parameters,false); }
+
+void DemoModeReplay::SaveReplayFailureToFile(const std::filesystem::path& path,
+    const RaceParameters& parameters) const
+{ SaveRecordingImpl(path,parameters,true); }
+
+void DemoModeReplay::PreserveFailedSeekRecording(const RaceParameters& parameters) noexcept
+{
+    if(!diagnostics_ || diagnostics_->failureRecording.empty() || diagnostics_->failureRecordingAttempted)return;
+    diagnostics_->failureRecordingAttempted=true;
+    try {SaveReplayFailureToFile(diagnostics_->failureRecording,parameters);
+        hp2::platform::RecordSessionEvent("replay.failure_recording_saved",diagnostics_->failureRecording.u8string().c_str());}
+    catch(const std::exception& error){hp2::platform::RecordSessionEvent("replay.failure_recording_not_saved",error.what());}
+    catch(...){hp2::platform::RecordSessionEvent("replay.failure_recording_not_saved","Unknown diagnostic save failure");}
+}
+
+void DemoModeReplay::SaveRecordingImpl(const std::filesystem::path& path,
+    const RaceParameters& parameters,bool forensic) const
 {
     Require(!path.empty(),"Demo recording has no explicit output filename");
+    if(forensic){auto part=path;part+=".partial";Require(!std::filesystem::exists(path) && !std::filesystem::exists(part),
+        "Replay failure destination or partial already exists; neither file was overwritten");
+        Require(replayBorrower_ && replayBorrower_->State().nativeStateVersion>=14u,
+            "Replay failure export has no completed native race owner");}
     const auto countNamed=[&](const char* name) {
         std::size_t count=0;
         if(replayBorrower_) {
@@ -651,7 +677,7 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
         return count;
     };
     // PAL13F804..13F848 requires both first named groups before file output.
-    Require(countNamed("DEMO_MODE_SNAPSHOT") && countNamed("REPLAY_MANAGER_STATE")==1,
+    Require(forensic || (countNamed("DEMO_MODE_SNAPSHOT") && countNamed("REPLAY_MANAGER_STATE")==1),
         "Demo Save requires race snapshots and one complete manager state");
     const BitStream* stream=replayBorrower_ ? replayBorrower_->State().stream:repeat_.get();
     Require(stream && stream->bytes && stream->writePosition>=stream->dataStart*8u &&
@@ -666,7 +692,9 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
         if(entry.snapshot.wireFormat==REPLAY_SNAPSHOT_PAL_V8)palFormat=true;
         else if(entry.snapshot.wireFormat==REPLAY_SNAPSHOT_NATIVE)nativeFormat=true;
         else throw std::runtime_error("Demo Save has an unsupported snapshot format");
-        const auto nativeVersion=entry.snapshot.nativeStateVersion>=14 ? 14:entry.snapshot.nativeStateVersion>=13 ? 13:0;
+        const auto version=entry.snapshot.nativeStateVersion;
+        Require(version<=REPLAY_NATIVE_STATE_VERSION,"Demo Save has an unsupported native state version");
+        const auto nativeVersion=version>=13 ? static_cast<int32_t>(version):0;
         if(stateVersion<0)stateVersion=nativeVersion;
         Require(stateVersion==nativeVersion,"Demo Save cannot mix native persistent-state versions");
         Require(entry.snapshot.clockPolicy==GAME_TIME_TIMER_LEGACY ||
@@ -707,7 +735,8 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
     // Retained PAL8 state and bytes are never refreshed or rewritten here.
     ReplaySnapshotStorage finalizedManager;
     if(nativeFormat && replayBorrower_) {
-        const auto* original=replayBorrower_->FindSnapshot("REPLAY_MANAGER_STATE");
+        const auto* original=replayBorrower_->FindSnapshot(forensic?"LAP_SNAPSHOT":"REPLAY_MANAGER_STATE");
+        Require(original,"Native recording has no initial snapshot metadata");
         const auto& recordedState=replayBorrower_->State();
         const auto managerBytes=recordedState.nativeStateVersion>=14 ?
             std::size_t{1024}+std::size_t(recordedState.snapshotsTaken)*4+
@@ -715,7 +744,9 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
         Require(managerBytes<=INT32_MAX,"Native Demo manager exceeds its file extent");
         finalizedManager.allocation.resize(std::max(std::size_t{0x9400},managerBytes));
         auto& fresh=finalizedManager.snapshot;
-        fresh=*original;fresh.bytes=finalizedManager.allocation.data();
+        fresh=*original;if(forensic){std::memset(fresh.name,0,sizeof(fresh.name));std::memcpy(fresh.name,"REPLAY_MANAGER_STATE",20);}
+        fresh.bytes=finalizedManager.allocation.data();
+        fresh.nativeStorage=&finalizedManager;
         fresh.capacity=finalizedManager.allocation.size();fresh.cursor=0;fresh.dataSize=0;
         fresh.sectionDepth=-1;fresh.result=REPLAY_SNAPSHOT_OK;
         fresh.recording=1;fresh.restoring=0;fresh.recordingChecksums=0;fresh.verifyingChecksums=0;
@@ -736,7 +767,8 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
     // host. It must not inherit a previous disc recording's race/name.
     std::array<std::uint8_t,0x50> metadata{};
     // Old files keep their layout. New PC snapshots include the persistent
-    // traction timer and v14 step RNG input; old files retain their wire layout.
+    // traction timer, v14 step RNG and v15 imported contact layer; old files
+    // retain their wire layout.
     const auto version=stateVersion>=13 ? static_cast<std::uint32_t>(stateVersion):strongerOpponents ? 12u:steeringPolicy==REPLAY_STEERING_TIME_BASED ? 11u:
         nativeFormat ? (clockPolicy==GAME_TIME_TIMER_NATIVE ? 10u:9u):8u;
     SaveDemoWord(metadata.data(),version);
@@ -799,7 +831,24 @@ void DemoModeReplay::SaveRecordingToFile(const std::filesystem::path& path,
     };
     // Final PAL13F720 writes nodes by group and insertion order rather than
     // sorting by memory address or by their source chunk offsets.
-    for(const char* group:groups) {
+    if(forensic) {
+        std::vector<const ReplaySnapshotStorage*> checkpoints;
+        const auto& state=replayBorrower_->State();
+        for(size_t i=0;i<replayBorrower_->ActiveSnapshotCount();++i){const auto* entry=replayBorrower_->ActiveSnapshotStorage(i);const auto& snapshot=entry->snapshot;
+            if((!std::strcmp(snapshot.name,"LAP_SNAPSHOT") || !std::strcmp(snapshot.name,"INSTANT_REPLAY") ||
+                !std::strcmp(snapshot.name,"HIGHLIGHT_SNAPSHOT") || !std::strcmp(snapshot.name,"DEMO_MODE_SNAPSHOT")) &&
+                snapshot.worldLoopCounter>=state.beginCapturingLoopCount && snapshot.worldLoopCounter<state.endCapturingLoopCount)checkpoints.push_back(entry);}
+        std::stable_sort(checkpoints.begin(),checkpoints.end(),[](const auto* a,const auto* b){if(a->snapshot.worldLoopCounter!=b->snapshot.worldLoopCounter)return a->snapshot.worldLoopCounter<b->snapshot.worldLoopCounter;
+            return !std::strcmp(a->snapshot.name,"LAP_SNAPSHOT") && std::strcmp(b->snapshot.name,"LAP_SNAPSHOT");});
+        Require(!checkpoints.empty() && checkpoints.front()->snapshot.worldLoopCounter==state.beginCapturingLoopCount,
+            "Replay failure export has no intact beginning checkpoint");
+        int32_t previous=std::numeric_limits<int32_t>::min();
+        for(const auto* entry:checkpoints){if(entry->snapshot.worldLoopCounter==previous)continue;previous=entry->snapshot.worldLoopCounter;
+            ReplaySnapshotStorage view;view.snapshot=entry->snapshot;std::memset(view.snapshot.name,0,sizeof(view.snapshot.name));
+            std::memcpy(view.snapshot.name,"DEMO_MODE_SNAPSHOT",19);view.snapshot.endLoopCounter=state.endCapturingLoopCount;view.snapshot.endTime=state.endCapturingTime;
+            appendSnapshot(view);}
+        appendSnapshot(finalizedManager);
+    } else for(const char* group:groups) {
         if(replayBorrower_) {
             // The ReplayManager owns the same live nodes during recording.
             for(std::size_t i=0;i<replayBorrower_->ActiveSnapshotCount();++i) {

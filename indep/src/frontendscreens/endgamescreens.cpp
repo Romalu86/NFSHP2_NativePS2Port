@@ -25,6 +25,9 @@ std::uint32_t SprintfAndHash(const char* format,std::int32_t value)
 std::int32_t GetTheRightTrackLanguageID(const TrackScenarioDefinition* track,std::int32_t direction)
 {
     Require(track,"Race caption has no actual current track descriptor");
+    // PC course names are independent of direction; the imported second
+    // physical layout is not the separately named PAL "II" course.
+    if(track->nativeAddonFlags && (direction==0 || direction==1))return track->nameLanguageIds[0];
     if (direction==0)return track->nameLanguageIds[0];
     if (direction==1)return track->nameLanguageIds[1];
     return 0;
@@ -369,7 +372,7 @@ void ResultTrackCaption(std::uint32_t screen)
             pEndGameScreens->Services().currentTrack,ResultsParameters().reverse)));
 }
 void ResultDriverColumns(std::uint32_t screen,std::int32_t row,std::int32_t driverNumber,
-    std::int32_t position,const char* fourthFormat)
+    std::int32_t position,const char* fourthFormat,const char* followingFormat=nullptr)
 {
     auto& ui=ResultsUi();auto& resources=*ui.resources;
     const auto& driver=ResultDriver(driverNumber);
@@ -380,7 +383,9 @@ void ResultDriverColumns(std::uint32_t screen,std::int32_t row,std::int32_t driv
     resources.Printf(screen,pos,"%2d",position);
     Require(ResultsSetup().cars,"Results row has no canonical car catalogue");
     const auto& car=ResultsSetup().cars->Car(static_cast<std::size_t>(driver.appearance.modelCode));
-    resources.Printf(screen,type,"%s",GetTranslatedString(*ui.language,car.GetFullName(*ui.language)));
+    const auto following=followingFormat?SprintfAndHash(followingFormat,row):fourth;
+    resources.SetFittedText(screen,type,ui.language,GetTranslatedString(*ui.language,
+        car.GetShortName(*ui.language)),following);
     resources.SetFittedText(screen,name,ui.language,player?player->settings.playerName:RaceDriverName(driver),type);
     for(const auto key:{pos,name,type,fourth}){resources.SetObjectVisibility(screen,key,1);ResultColor(screen,key,color);}
 }
@@ -458,6 +463,15 @@ public:
             }
         }
         resources.SetLanguageID(screen_,0xee0b838au,dataset.caption);
+        // Race Results displays the changing statistic in BEHIND, not the
+        // two off-canvas TIME objects. Refit only this table after publishing
+        // its actual value; a later dataset may occupy a wider column.
+        for(std::int32_t i=1;i<=8;++i) {
+            const auto key=SprintfAndHash("TYPE_%d",i);
+            auto* type=static_cast<FlailerTextChunk*>(resources.FindObject(screen_,key,1));
+            if(type && type->nativeFitBaseX)
+                resources.SetFittedText(screen_,key,ResultsUi().language,type->text,SprintfAndHash("BEHIND_%d",i));
+        }
     }
     void Tick()
     {
@@ -535,7 +549,7 @@ public:
         else resources.SetLanguageID(screen,0x3288a48cu,0x497ca);
         for(std::int32_t i=0;i<stats.count;++i) {
             const auto& row=stats.rows[static_cast<std::size_t>(i)];
-            ResultDriverColumns(screen,i+1,row.driverNumber,row.position,"TIME_%d");
+            ResultDriverColumns(screen,i+1,row.driverNumber,row.position,"TIME_%d","BEHIND_%d");
             const auto& driver=ResultDriver(row.driverNumber);const auto* player=driver.driverClass==1?ResultPlayer(driver.driverNumber):nullptr;
             ResultColor(screen,SprintfAndHash("BEHIND_%d",i+1),player?endGamePlayerColors.at(static_cast<std::size_t>(player->movement.seat)):endGameOpponentColor);
             ResultFormat(screen,SprintfAndHash("TIME_%d",i+1),true);
@@ -607,13 +621,13 @@ public:
         auto& resources=*ResultsUi().resources;
         for(std::size_t i=0;i<rows.size();++i) {
             const auto number=static_cast<std::int32_t>(i+1);const auto& row=rows[i];
-            ResultDriverColumns(screen,number,row.driver,number,"RACE_%d");
             const auto points=SprintfAndHash("RACE_%d",number),total=SprintfAndHash("TOTAL_%d",number);
             if(row.lastPosition) {
                 Require(row.lastPosition>=1 && row.lastPosition<=8,"Tournament last position exceeds its source point table");
                 resources.Printf(screen,points,"%d",eventTournamentPoints[static_cast<std::size_t>(row.lastPosition-1)]);
             } else resources.Printf(screen,points,"%s","DNF");
             resources.Printf(screen,total,"%d",row.points);resources.SetObjectVisibility(screen,total,1);
+            ResultDriverColumns(screen,number,row.driver,number,"RACE_%d");
             const auto& driver=ResultDriver(row.driver);const auto* player=driver.driverClass==1?ResultPlayer(driver.driverNumber):nullptr;
             const auto& color=player?endGamePlayerColors.at(static_cast<std::size_t>(player->movement.seat)):endGameOpponentColor;
             ResultColor(screen,total,color);
@@ -650,8 +664,9 @@ void BuildBestTimes(std::uint32_t screen,bool total)
         "Best-time display has no actual race/model/profile table owners");
     const auto model=race->entries[0]->car->driverInfo->appearance.modelCode;
     const auto carClass=ResultsSetup().cars->Car(static_cast<std::size_t>(model)).routeVehicleClass;
-    auto* records=total?frontend.GetBestTotalTimesTable(parameters.selectedScenario,carClass,parameters.reverse,parameters.totalLaps):
-        raceProfileFindBestTime(&frontend.highScores->LapView(),parameters.selectedScenario,carClass,parameters.reverse);
+    const auto recordDirection=(parameters.reverse&1)|((parameters.nativeImportedMirror&1)<<1);
+    auto* records=total?frontend.GetBestTotalTimesTable(parameters.selectedScenario,carClass,recordDirection,parameters.totalLaps):
+        raceProfileFindBestTime(&frontend.highScores->LapView(),parameters.selectedScenario,carClass,recordDirection);
     Require(records,"Best-time display has no actual five-record table");ResultTrackCaption(screen);
     std::int32_t firstPlayer=-1,firstIndex=0,bestPosition=9;const TransientStatsElement* other{};
     for(std::int32_t i=0;i<5;++i) {
@@ -663,9 +678,11 @@ void BuildBestTimes(std::uint32_t screen,bool total)
         if(!valid)continue;
         resources.Printf(screen,pos,"%2d",row);
         const auto& car=ResultsSetup().cars->Car(static_cast<std::size_t>(record.modelCode));
-        resources.Printf(screen,type,"%s",GetTranslatedString(*ui.language,car.GetFullName(*ui.language)));
-        resources.SetFittedText(screen,name,ui.language,frontend.RecordPlayerName(record.playerNameIndex),type);
         const auto text=PrintTimeToString(record.ticks,false);resources.Printf(screen,time,"%s",text.c_str());
+        ResultFormat(screen,time,true);
+        resources.SetFittedText(screen,type,ui.language,GetTranslatedString(*ui.language,
+            car.GetShortName(*ui.language)),time);
+        resources.SetFittedText(screen,name,ui.language,frontend.RecordPlayerName(record.playerNameIndex),type);
         const auto player=WhichPlayerSetRecord(&record,total);
         const auto& color=player==-1?endGameOpponentColor:endGamePlayerColors.at(static_cast<std::size_t>(player));
         if(player!=-1 && firstPlayer==-1) {
@@ -674,7 +691,6 @@ void BuildBestTimes(std::uint32_t screen,bool total)
             Require(own,"New profile record has no retained race result");bestPosition=std::min(bestPosition,own->position);
         }
         for(const auto key:{pos,name,type,time})ResultColor(screen,key,color);
-        ResultFormat(screen,time,true);
     }
     auto& seen=pEndGameScreens->ScreenCounter(total?8u:7u);
     if(!seen && firstPlayer!=-1 && bestPosition<4 && other) {

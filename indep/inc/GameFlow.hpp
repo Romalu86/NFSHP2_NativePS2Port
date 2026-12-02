@@ -160,6 +160,7 @@ private:
     bool closed_{};
     std::exception_ptr closeFailure_;
     friend void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow&,const GameFlowBindings&);
+    friend void BeginGameFlowLoadingTrackSpecific(ApplicationFrontendFlow&,const GameFlowBindings&);
     friend void BeginGameFlowUnloadingTrackSpecific(ApplicationFrontendFlow&,const GameFlowBindings&);
 };
 enum class GameFlowServiceStatus { Complete,InvalidState,InvalidBinding,MissingSourceDependency,PendingRenderCompletion };

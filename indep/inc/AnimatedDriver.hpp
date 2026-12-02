@@ -237,13 +237,17 @@ void carDriverVisualPlaybackCancel(CarDriverVisualPlayback* playback,
 namespace hp2 {
 void BuildDriverQuaternionTable(CarDriverVisual& visual,CarReplayAnimationController& animation,
     float rotations[CAR_DRIVER_VISUAL_BONE_COUNT][4],float translation[3]);
+std::uint16_t DriverSteeringWheelAngle(const CarDriverVisual& visual) noexcept;
+unsigned ImportedDriverLookBackHandMask(const EditorMarkerSolid& wheel) noexcept;
+void AttachDriverHands(const EditorMarkerAnimationTree& tree,
+    std::vector<std::array<float,16>>& matrices,const float targets[2][3],unsigned handMask=3);
 std::size_t RenderDriverVisual(CarDriverVisual& visual,const float localToWorld[16],
     const SceneLightContext* lightContext,const CarCinematicScreen& view,EcstasyFrame& frame,
-    std::uint32_t flags,std::int32_t detail);
+    std::uint32_t flags,std::int32_t detail,const float steeringAttachment[16]=nullptr,unsigned lookBackHandMask=1);
 std::size_t RenderDriverAnimationPose(DriverPoseCache& cache,CarReplayAnimationController& animation,
     const float localToWorld[16],const float rootTranslation[3],const float rotations[][4],
     std::size_t rotationCount,const SceneLightContext* lightContext,
-    const CarCinematicScreen& view,EcstasyFrame& frame,std::uint32_t flags);
+    const CarCinematicScreen& view,EcstasyFrame& frame,std::uint32_t flags,const float handTargets[2][3]=nullptr,unsigned handMask=3);
 }
 #endif
 

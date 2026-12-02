@@ -64,8 +64,27 @@ void pursuitSpikeStripSet(PursuitSpikeStrip* strip, TerrainTopology* terrain,
     strip->second[0] = second[0];
     strip->second[1] = second[1];
     strip->lifetime = lifetime;
-    pursuitGroundPoint(terrain, begin, first);
-    pursuitGroundPoint(terrain, end, second);
+    const auto* source=strip->registry && ownerSelector>=0 ? trackSourceMarkerFindKind(
+        strip->registry->sourceCourse,3,static_cast<uint32_t>(ownerSelector)):nullptr;
+    if(source && source->tree==-1 && source->event==-1) {
+        // PC roadblock markers have an authored floor. The original strip
+        // snapshot already retains ownerSelector, so restore resolves this
+        // immutable pose again rather than inventing another saved height.
+        struct Query {
+            TerrainSurface surface{};
+            explicit Query(TerrainTopology* t){terrainSurfaceInitialize(&surface,t);}
+            ~Query(){terrainSurfaceDispose(&surface);}
+        } query(terrain);
+        const auto ground=[&](float output[4],const float point[2]) {
+            terrainSurfaceReset(&query.surface);
+            const float seed[4]={point[0],point[1],source->position[2],0};
+            output[0]=point[0];output[1]=point[1];output[2]=terrainSurfaceElevation(&query.surface,seed,nullptr,nullptr,nullptr);output[3]=0;
+        };
+        ground(begin,first);ground(end,second);
+    } else {
+        pursuitGroundPoint(terrain, begin, first);
+        pursuitGroundPoint(terrain, end, second);
+    }
     // PAL24154C..2415FC separates the length vector (begin-end) from
     // the placement direction (end-begin). Preserve the original finite
     // scalar/VU operation boundaries; host sqrt/div/mul drift in the basis
@@ -137,6 +156,7 @@ void pursuitSpikeRegistryInitialize(PursuitSpikeRegistry* registry,
     registry->capacity = capacity;
     registry->terrain = terrain;
     registry->objects = objects;
+    registry->sourceCourse = nullptr;
     if (storage) memset(storage, 0, capacity * sizeof(*storage));
     if(storage || !capacity)initializeFreeStrips(registry);
 }

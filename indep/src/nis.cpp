@@ -69,6 +69,15 @@ static CollisionShape* nisCarCollision(const CarMovement* movement)
         movement->bindings.ownerMotion->collision->shape : nullptr;
 }
 
+namespace {
+struct NisSourceTerrainQuery {
+    TerrainSurface surface{};
+    explicit NisSourceTerrainQuery(TerrainTopology* topology){terrainSurfaceInitialize(&surface,topology);}
+    ~NisSourceTerrainQuery(){terrainSurfaceDispose(&surface);}
+    TerrainSurface* Get(){return &surface;}
+};
+}
+
 CarNisResult carLiveReplaySetupCars(CarFrameLiveReplay* replay)
 {
     if (!replay || !replay->cameraContext) return CAR_NIS_INVALID_BINDING;
@@ -164,7 +173,7 @@ CarNisResult carLiveReplayStart(CarFrameLiveReplay* replay, int32_t index,
     int32_t take, CarMovement* first, CarMovement* second)
 {
     if (!replay || !replay->records || !replay->cameraContext ||
-        !replay->cameraContext->registry || !first || !second)
+        !replay->cameraContext->registry || !first || !first->bindings.state || !second)
         return CAR_NIS_INVALID_BINDING;
     CarLiveReplayContext* context = replay->cameraContext;
     const CarCinematicServices* services = context->registry->environment.services;
@@ -179,6 +188,9 @@ CarNisResult carLiveReplayStart(CarFrameLiveReplay* replay, int32_t index,
     replay->infoIndex = index;
     context->first = first;
     context->second = second;
+    context->sourceArrestMarker=info->kind==2 ? carLiveReplaySelectSourceArrestMarker(
+        context->registry->environment.sourceCourse,context->registry->environment.terrain,
+        first->bindings.state->position):nullptr;
     const uint32_t expiry = static_cast<uint32_t>(context->startedWorldTicks) +
         static_cast<uint32_t>(info->frameCount) * 2u;
     std::memcpy(&replay->expiresWorldFrame, &expiry, sizeof(expiry));
@@ -242,6 +254,38 @@ CarNisResult carLiveReplaySetupForRendering(CarFrameLiveReplay* replay)
         return CAR_NIS_INVALID_BINDING;
     hp2::ScopedTerrainSurface terrain(first->bindings.environment->contact.terrain);
     return carLiveReplaySetupWithTerrain(replay,terrain.Get());
+}
+
+int32_t carNisArrestPlayerOwnsView(const Car* car,int32_t viewNumber)
+{
+    // The first NIS actor is the arrested driver. In BeACop that actor is an
+    // AI offender, while the real Player owns the second (officer) actor and
+    // its camera. Keep this decision attached to that actual NIS/view owner;
+    // no global flag, damage mutation or second-actor glass override is used.
+    if(!car || !car->driverInfo || viewNumber<0 || viewNumber>=32)return 0;
+    const auto* movement=static_cast<const CarMovement*>(car->movement);
+    if(!movement || !movement->frame || movement->bindings.owner!=car || !movement->bindings.ownerMotion)return 0;
+    const auto& environment=movement->frame->environment;
+    const auto bit=uint32_t{1}<<viewNumber;
+    const auto owns=[&](const CarFramePlayerState* player) {
+        if(!player || !player->car || !player->replay || !player->replay->active || !player->nisOverlay)return false;
+        const auto* context=player->replay->cameraContext;const auto* info=carLiveReplayCurrentInfo(player->replay);
+        const bool kind=info && ((info->kind==1 && player->nisOverlay->mode==1) ||
+            (info->kind==2 && player->nisOverlay->mode==2));
+        // StartAnimating explicitly permits a first actor without a visual
+        // driver (native traffic). Its real car/view NIS still owns the pane;
+        // an existing visual whose animation owner disappeared is rejected.
+        if(!kind || !context || !context->animating || context->first!=movement || (!context->firstDriver && car->visual) ||
+            !(context->activeViews&bit) || !(movement->bindings.ownerMotion->wheelExclusionMask&bit))return false;
+        return player->car==movement || (environment.settings && environment.settings->specialPursuit &&
+            context->second==player->car);
+    };
+    if(owns(environment.player))return 1;
+    if(!environment.settings || !environment.settings->specialPursuit || !environment.frames)return 0;
+    for(size_t i=0;i<environment.frameCount;++i) {
+        const auto* frame=environment.frames[i];if(frame && owns(frame->environment.player))return 1;
+    }
+    return 0;
 }
 
 int32_t carLiveReplayCurrentInfoIndex(const CarFrameLiveReplay* replay)
@@ -313,6 +357,7 @@ CarNisResult carLiveReplayStop(CarFrameLiveReplay* replay)
     if (result != CAR_NIS_OK) return result;
     CarLiveReplayContext* context = replay->cameraContext;
     context->second = nullptr;
+    context->sourceArrestMarker = nullptr;
     context->takeIndex = -1;
     replay->active = 0;
     context->startedWorldTicks = 0;
@@ -608,6 +653,35 @@ static const CarDriver* nisViewDriver(const CarLiveReplayContext* context,
     return nullptr;
 }
 
+const TrackSourceMarker* carLiveReplaySelectSourceArrestMarker(
+    const TrackScenarioCatalog* course,TerrainTopology* terrain,const float position[3])
+{
+    if(!course || !course->sourceMarkers || !terrain || !position)return nullptr;
+    const TrackSourceMarker* selected=nullptr;
+    bool selectedGround=false;float bestDistance=0.0f;
+    for(std::size_t i=0;i<course->sourceMarkerCount;++i) {
+        const auto& marker=course->sourceMarkers[i];
+        if(marker.sourceKind!=2 || marker.tree!=-1 || marker.event!=-1)continue;
+        const float x=position[0]-marker.position[0],y=position[1]-marker.position[1],z=position[2]-marker.position[2];
+        const float distance=(x*x+y*y)+z*z;
+        if(selectedGround && bestDistance<=distance)continue;
+        bool grounded=false;
+        if(distance<4000000.0f) {
+            // PC choose_arrest_marker tests the actual marker from ten
+            // metres above. Each candidate gets its own source layer query.
+            NisSourceTerrainQuery surface(terrain);
+            const float point[4]={marker.position[0],marker.position[1],marker.position[2]+10.0f,0};
+            const float height=terrainSurfaceElevation(surface.Get(),point,nullptr,nullptr,&grounded);
+            grounded=grounded && height<=point[2];
+        }
+        if((!selectedGround && (!selected || grounded || !(bestDistance<=distance))) ||
+            (selectedGround && grounded && !(bestDistance<=distance))) {
+            selected=&marker;bestDistance=distance;selectedGround=grounded;
+        }
+    }
+    return selected;
+}
+
 
 
 CarViewMoverResult carLiveReplaySetViewMasks(struct CarLiveReplayContext* context,int32_t viewNumber,
@@ -675,6 +749,28 @@ CarViewMoverResult carLiveReplayRegisterView(CarFrameLiveReplay* replay,CarViewM
     if (!info) return CAR_VIEW_MOVER_MISSING_RESOURCE;
     if (context->firstDriver) carReplayAnimationSelect(context->firstDriver,info->firstAnimationKey,0);
     if (context->secondDriver) carReplayAnimationSelect(context->secondDriver,info->secondAnimationKey,0);
+    if(context->sourceArrestMarker) {
+        // Explicit PC-course staging adaptation, not a PAL placement branch.
+        // PC begin_arrest_cinematic uses kind2's exact source origin/facing.
+        // Its D3DX marker_facing transform differs from the vehicle grid
+        // quaternion consumer; retain native clips and second-car spacing.
+        const auto& marker=*context->sourceArrestMarker;
+        const float x=marker.quaternion[0],y=marker.quaternion[1],z=marker.quaternion[2],w=marker.quaternion[3];
+        const float forwardX=-(1.0f-2.0f*(x*x+y*y));
+        const float forwardY=2.0f*(x*z+y*w);
+        const auto heading=vectorAtan2Angle(forwardX,forwardY);
+        NisSourceTerrainQuery terrain(nisViewEnvironment(context)->terrain);
+        float point[4]={marker.position[0],marker.position[1],marker.position[2],0},frame[16],center[4];
+        terrainSurfaceUpdate(terrain.Get(),point,13.600000381469727f,nullptr);
+        carMovementAlignTerrainPose(first->bindings.info,terrain.Get(),frame,point,heading);
+        vectorMatrixTransformPoint(center,frame,first->bindings.state->centerOfMass);
+        auto* presentation=nisViewPresentation(context,first);
+        for(int axis=0;axis<4;++axis)point[axis]-=center[axis];
+        std::memcpy(presentation->centerPosition,point,sizeof(presentation->centerPosition));
+        std::memcpy(presentation->orientation,frame,sizeof(presentation->orientation));
+        float secondPoint[4];
+        carLiveReplayPlaceSecond(context,secondPoint,second,point,heading,heading,7.599999904632568f);
+    } else {
     CarRoadPreview preview{};
     const CarRecoveryGroup* group=carDriverCurrentGroup(driver,1);
     const CarRecoveryPose* road=carDriverCurrentPose(driver,1);
@@ -761,6 +857,7 @@ CarViewMoverResult carLiveReplayRegisterView(CarFrameLiveReplay* replay,CarViewM
             blocked=carLiveReplayPlacementBlocked(context,first,second);
             terrainSurfaceDispose(&surface);
         }
+    }
     }
     CarViewMoverResult result=carLiveReplaySetViewMasks(context,mover->viewNumber,first,second,1);
     if (result!=CAR_VIEW_MOVER_OK) return result;
@@ -1042,6 +1139,12 @@ CarNisResult carLiveReplayDoSnapshot(CarFrameLiveReplay* replay,
     if (snapshot->result!=REPLAY_SNAPSHOT_OK)result=CAR_NIS_INVALID_BINDING;
     else if (snapshot->restoring && replay->active) {
         result=carLiveReplayEnsureResourcesLoaded(replay);
+        if(result==CAR_NIS_OK) {
+            const auto* info=carLiveReplayCurrentInfo(replay);
+            context.sourceArrestMarker=info && info->kind==2 && context.first && context.first->bindings.state ?
+                carLiveReplaySelectSourceArrestMarker(context.registry->environment.sourceCourse,
+                    context.registry->environment.terrain,context.first->bindings.state->position):nullptr;
+        }
         if (result==CAR_NIS_OK)result=carLiveReplayStartAnimating(replay);
     }
     replaySnapshotEndSection(snapshot);

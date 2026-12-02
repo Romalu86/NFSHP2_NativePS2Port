@@ -138,8 +138,10 @@ void replaySnapshotInitialize(ReplaySnapshot* snapshot,const char* name,const Ga
     snapshot->clockPolicy=clock->worldTimerPolicy;
     snapshot->steeringPolicy=clock->nativeTimingEnabled ? REPLAY_STEERING_TIME_BASED:REPLAY_STEERING_LEGACY;
     snapshot->nativeStrongerOpponents=0;
-    snapshot->nativeStateVersion=14;
+    snapshot->nativeStateVersion=REPLAY_NATIVE_STATE_VERSION;
     snapshot->sourcePlayerTokens[0]=0;snapshot->sourcePlayerTokens[1]=0;
+    // Preserve nativeStorage across reuse. It describes the existing host
+    // allocation, independently of the freshly initialized wire metadata.
 }
 
 uint32_t replaySnapshotChecksum(const ReplaySnapshot* snapshot,const void* values,int32_t bytes,int32_t ignored)
@@ -156,6 +158,41 @@ void replaySnapshotWriteData(ReplaySnapshot* snapshot,const void* values,int32_t
 {
     if (!TransferBinding(snapshot,values,bytes,maximumBytes))return;
     const auto end=static_cast<uint64_t>(snapshot->cursor)+static_cast<uint32_t>(bytes);
+    if(end>INT32_MAX) {
+        snapshot->overflowReported=1;snapshot->result=REPLAY_SNAPSHOT_CAPACITY;return;
+    }
+    auto* storage=snapshot->nativeStorage;
+    const bool ownedNative=snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE &&
+        snapshot->nativeStateVersion>=14 && storage;
+    if(ownedNative) {
+        // Capture itself resets live physics/perception caches. Grow this
+        // single writer before the next transfer; retrying HandleSnapshot
+        // after overflow would run those mutations a second time.
+        if(&storage->snapshot!=snapshot || storage->authoredPayload ||
+            storage->allocation.data()!=snapshot->bytes || storage->allocation.size()!=snapshot->capacity) {
+            snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;
+        }
+        if(end>snapshot->capacity) {
+            const auto inputAddress=reinterpret_cast<std::uintptr_t>(values);
+            const auto beginAddress=reinterpret_cast<std::uintptr_t>(snapshot->bytes);
+            const bool aliased=inputAddress>=beginAddress && inputAddress-beginAddress<snapshot->capacity;
+            const auto sourceOffset=aliased?static_cast<std::size_t>(inputAddress-beginAddress):0u;
+            // Preserve the original bytewise forward-copy alias behavior even
+            // if vector growth moves the allocation. Its source must already
+            // be readable in the old allocation, including width checks.
+            const auto readBytes=static_cast<std::size_t>(maximumBytes==-1?bytes:maximumBytes);
+            if(aliased && readBytes>snapshot->capacity-sourceOffset) {
+                snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;return;
+            }
+            const auto next=std::max<std::uint64_t>(end,
+                std::min<std::uint64_t>(INT32_MAX,static_cast<std::uint64_t>(snapshot->capacity)*2u));
+            try {storage->allocation.resize(static_cast<std::size_t>(next));}
+            catch(const std::bad_alloc&) {snapshot->result=REPLAY_SNAPSHOT_ALLOCATION_FAILURE;return;}
+            catch(const std::length_error&) {snapshot->result=REPLAY_SNAPSHOT_ALLOCATION_FAILURE;return;}
+            snapshot->bytes=storage->allocation.data();snapshot->capacity=storage->allocation.size();
+            if(aliased)values=snapshot->bytes+sourceOffset;
+        }
+    }
     if ((snapshot->nativeStateVersion<14 && end>REPLAY_SNAPSHOT_WRITE_LIMIT) || end>snapshot->capacity) {
         snapshot->overflowReported=1;snapshot->result=REPLAY_SNAPSHOT_CAPACITY;return;
     }
@@ -171,6 +208,15 @@ void replaySnapshotWriteData(ReplaySnapshot* snapshot,const void* values,int32_t
         if (source[index]!=extension) {
             // Source250AB0 is the noncanonical-width diagnostic. Keep a
             // readable native result; all already-written bytes remain.
+            char detail[512];uint32_t value=0;
+            std::memcpy(&value,values,static_cast<std::size_t>(std::min(maximumBytes,4)));
+            const ReplaySnapshotSection* section=snapshot->sectionDepth>=0 && snapshot->sectionDepth<REPLAY_SNAPSHOT_MAX_SECTIONS?
+                &snapshot->sections[snapshot->sectionDepth]:nullptr;
+            std::snprintf(detail,sizeof(detail),"name=%s native_version=%u section=%s ordinal=%d transfer=%d cursor=%d bytes=%d maximum=%d signed=%d value_low32=%08x",
+                snapshot->name,snapshot->nativeStateVersion,section&&section->name?section->name:"",
+                section?section->ordinal:-1,section?section->transferCount:-1,cursor,bytes,maximumBytes,signedExtension,value);
+            hp2::platform::RecordSessionEvent("replay.capture_noncanonical_width",detail);
+            std::fprintf(stderr,"REPLAY_CAPTURE_WIDTH %s\n",detail);
             snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;snapshot->cursor=cursor;return;
         }
     }
@@ -483,8 +529,19 @@ std::unique_ptr<ReplaySnapshotStorage> AllocateReplaySnapshot()
     node->allocation.resize(0x9400);
     node->snapshot.bytes=node->allocation.data();
     node->snapshot.capacity=node->allocation.size();
+    node->snapshot.nativeStorage=node.get();
     node->snapshot.worldTimer=0;node->snapshot.endTime=0;
     return node;
+}
+
+void PrepareReplaySnapshotCapture(ReplaySnapshotStorage& node)
+{
+    // An authored Demo node can reach the free list after playback. A new
+    // native capture owns new bytes; it must never overwrite that resource.
+    if(node.allocation.empty())node.allocation.resize(0x9400);
+    node.snapshot.bytes=node.allocation.data();node.snapshot.capacity=node.allocation.size();
+    node.authoredPayload=nullptr;node.authoredPayloadBytes=0;
+    node.snapshot.nativeStorage=&node;
 }
 }
 
@@ -496,7 +553,7 @@ ReplayManagerOwner::ReplayManagerOwner(hp2::frontend::DemoModeReplay& demo)
     state.owner=this;
     state.steeringPolicy=REPLAY_STEERING_TIME_BASED;
     state.nativeStrongerOpponents=hp2::applicationNativeGameplay.strongerOpponents?1:0;
-    state.nativeStateVersion=14;
+    state.nativeStateVersion=REPLAY_NATIVE_STATE_VERSION;
     state.firstSourceReferenceMismatchLoop=-1;
     state.lapSnapshotSpacing=15.0f;
     state.nextFancyDebugTime=9999999;
@@ -581,7 +638,7 @@ void ReplayManagerOwner::MarkTheBeginningOfTime(const GameTime& clock,std::size_
     if (state.beginCapturingLoopCount!=-1)return;
     state.steeringPolicy=clock.nativeTimingEnabled ? REPLAY_STEERING_TIME_BASED:REPLAY_STEERING_LEGACY;
     state.nativeStrongerOpponents=hp2::applicationNativeGameplay.strongerOpponents?1:0;
-    state.nativeStateVersion=14;
+    state.nativeStateVersion=REPLAY_NATIVE_STATE_VERSION;
     state.endCapturingLoopCount=clock.worldLoopCounter;
     state.beginCapturingLoopCount=clock.worldLoopCounter;
     state.beginCapturingTime=clock.worldTimer;state.endCapturingTime=clock.worldTimer;
@@ -780,6 +837,7 @@ ReplaySnapshot* ReplayManagerOwner::TakeSnapshot(const char* name)
     hp2::Require(owner.clock,"Replay capture has no actual race clock");
     if(owner.freeSnapshots.empty())owner.freeSnapshots.push_back(AllocateReplaySnapshot());
     auto node=std::move(owner.freeSnapshots.front());owner.freeSnapshots.erase(owner.freeSnapshots.begin());
+    PrepareReplaySnapshotCapture(*node);
     if(state.nativeStateVersion>=14 && !std::strcmp(name,"REPLAY_MANAGER_STATE")) {
         const auto required=std::size_t{1024}+std::size_t(state.snapshotsTaken)*4+std::size_t(state.specialEventCount)*16;
         hp2::Require(required<=INT32_MAX,"Native replay manager exceeds its wire extent");
@@ -808,8 +866,19 @@ ReplaySnapshot* ReplayManagerOwner::TakeSnapshot(const char* name)
         snapshot->cursor=0;snapshot->recording=1;
         HandleSnapshot(*snapshot);
         snapshot->dataSize=snapshot->cursor;snapshot->recording=0;
+        // An owned native capture may already have changed live simulation
+        // state. Never discard it silently and remove its timeline marker.
+        // Allocation/extent failures must stop this attempt visibly.
+        if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=14 && snapshot->nativeStorage)
+            hp2::Require(snapshot->result==REPLAY_SNAPSHOT_OK,
+                "Native replay snapshot capture failed: name="+std::string(snapshot->name)+
+                " result="+std::to_string(static_cast<int>(snapshot->result))+
+                " cursor="+std::to_string(snapshot->cursor)+" capacity="+std::to_string(snapshot->capacity));
         hp2::Require(snapshot->overflowReported || snapshot->result==REPLAY_SNAPSHOT_OK,
-            "Replay snapshot capture failed in an actual participant");
+            "Replay snapshot capture failed in an actual participant: name="+std::string(snapshot->name)+
+            " result="+std::to_string(static_cast<int>(snapshot->result))+
+            " cursor="+std::to_string(snapshot->cursor)+" capacity="+std::to_string(snapshot->capacity)+
+            " native_version="+std::to_string(snapshot->nativeStateVersion));
     } catch (...) {
         // The real PAL list node cannot remain published after a failed
         // transfer. Return this allocation to its owner and restore the
@@ -1020,6 +1089,7 @@ void ReplayManagerOwner::DoChecksumSnapshot(const char* name)
         hp2::Require(!FindSnapshot(name),"Replay checksum snapshot name is already active");
         if(owner.freeSnapshots.empty())owner.freeSnapshots.push_back(AllocateReplaySnapshot());
         auto node=std::move(owner.freeSnapshots.front());owner.freeSnapshots.erase(owner.freeSnapshots.begin());
+        PrepareReplaySnapshotCapture(*node);
         auto* snapshot=&node->snapshot;owner.snapshots.push_back(std::move(node));
         try {
             replaySnapshotInitialize(snapshot,name,owner.clock);

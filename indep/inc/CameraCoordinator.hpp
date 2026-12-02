@@ -123,6 +123,11 @@ int32_t carViewRegionContains(const CarViewAuthoredCamera* camera,const CarMovem
 #ifdef __cplusplus
 }
 #include <memory>
+// Imported track world-space banks share the immutable frame already used
+// by terrain/route/scenery. Common local portraits and recorded NIS keep
+// the existing three-argument native decoder and their own space contract.
+int carViewCameraResourcesLoadBundle(CarViewCameraResources* resources,
+    const uint8_t* bytes,size_t size,const hp2::NativeTrackWorldFrame& frame);
 namespace hp2 {
 // Retain the actual decoded record behind a currently published semantic
 // view. An empty result means that this catalogue does not publish the view.
@@ -166,6 +171,9 @@ struct CarViewMoverEnvironment {
     const CarAirborneCameraSettings* airborneSettings;
     const struct CarRecordedCameraSettings* recordedSettings;
     const CarViewMoverSettings* settings;
+    /* Optional immutable source-course poses. Original tracks leave this
+     * null; imported arrest staging borrows the loaded Track owner. */
+    const struct TrackScenarioCatalog* sourceCourse;
 };
 
 #ifdef __cplusplus
@@ -345,6 +353,8 @@ public:
     };
 
     CameraDataItems(const std::uint8_t* bytes, std::size_t size);
+    CameraDataItems(const std::uint8_t* bytes, std::size_t size,
+        const NativeTrackWorldFrame* trackWorldFrame);
     explicit CameraDataItems(const std::vector<std::uint8_t>& bytes)
         : CameraDataItems(bytes.data(), bytes.size()) {}
     CameraDataItems(const CameraDataItems& other) noexcept;

@@ -121,10 +121,19 @@ float* driverPointAlongVelocity(float output[4],const VehicleState* state,float 
     return output;
 }
 
-int32_t driverRoadSelectionValid(const CarRecoverySelection* selection)
+int32_t driverRoadSelectionValid(const CarRecoverySelection* selection,
+    const CarRecoveryPointRegistry* registry)
 {
+    if(!selection)return 0;
     const CarRecoveryGroup* group = selection->group;
-    if (!group || !selection->pose || group->id < 0 || 70 <= group->id) return 0;
+    const bool imported=registry && registry->route && (registry->route->sourceRoadFlags&2u);
+    const int32_t limit=imported?((registry->route->sourceRoadFlags&16u)?255:100):70;
+    if (!group || !selection->pose || group->id < 0 || limit <= group->id) return 0;
+    if(imported) {
+        bool owned=false;
+        for(size_t i=0;i<registry->groupCount;++i)if(registry->groups+i==group){owned=true;break;}
+        if(!owned)return 0;
+    }
     for (int32_t index = 0; index < group->poseCount; ++index)
         if (&group->poses[index] == selection->pose) return 1;
     return 0;
@@ -302,13 +311,16 @@ int32_t carRecoverySelectPose(CarRecoverySelection* selection, const CarRecovery
     for (size_t index = 0; index < registry->groupCount; ++index) {
         const CarRecoveryGroup* group = &registry->groups[index];
         if (group->category != (categoryMode == 0 ? 0 : 1)) continue;
-        if (categoryMode != 0 && categoryMode != 1 && (group->id < 60) != lowerIds) continue;
+        if (categoryMode != 0 && categoryMode != 1 &&
+            trackRouteTrafficGroupForward(registry->route,group->id) != lowerIds) continue;
         if (group->flags & 4u) continue;
         const CarRecoveryPose* pose = carRecoveryFindInGroup(registry, group, point, maximumDistance,
                                                            routeDistance, flags);
         if (!pose) continue;
-        const float distance = flags & 32u ? carRecoveryDistance(registry->route, pose, point, routeDistance) :
-                                           pointDistance(pose, point);
+        const float planarDistance = flags & 32u ? carRecoveryDistance(registry->route, pose, point, routeDistance) :
+                                                  pointDistance(pose, point);
+        const float distance=flags&CAR_RECOVERY_USE_ELEVATION?
+            std::hypot(planarDistance,pose->position[2]-point[2]):planarDistance;
         if (distance < maximumDistance) {
             maximumDistance = distance;
             selectedGroup = group;

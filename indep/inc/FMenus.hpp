@@ -810,6 +810,8 @@ private:
     std::uint32_t screen_;
 };
 const char* FigureOutRaceObjective(RaceScreenServices& services,std::int32_t player);
+std::string FormatRaceControlHints(RaceScreenServices& services,std::uint32_t screen,std::uint32_t textKey,
+    const char* format,std::uint32_t legacyButton,std::int32_t player=0);
 extern FlailerScreenConfig fPreRaceBlurbScreen;
 extern FlailerScreenConfig fPreRace2PBeACopScreen;
 void EnableStartRaceScreens(StartRaceScreens& owner);

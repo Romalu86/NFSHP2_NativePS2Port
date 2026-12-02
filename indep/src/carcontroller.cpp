@@ -168,7 +168,7 @@ void carDriverDispose(CarDriver* driver)
     case CAR_DRIVER_REAL:if (driver->owner.real) realControllerDispose(driver->owner.real);free(driver->owner.real);break;
     case CAR_DRIVER_AI:if (driver->owner.ai) aiDriverDispose(driver->owner.ai);free(driver->owner.ai);break;
     case CAR_DRIVER_TRAFFIC:if (driver->owner.traffic) trafficDriverDispose(driver->owner.traffic);free(driver->owner.traffic);break;
-    case CAR_DRIVER_COP:free(driver->owner.cop);break;
+    case CAR_DRIVER_COP:if(driver->owner.cop)copDriverDispose(driver->owner.cop);free(driver->owner.cop);break;
     case CAR_DRIVER_NULL:free(driver->nullOwner);break;
     }
     CarMovement* movement=driver->environment->movement;
@@ -239,6 +239,10 @@ CarDriverResult carDriverChange(CarDriver* driver,Car* car,CarDriverKind kind)
         driver->owner.cop=(CopDriver*)calloc(1,sizeof(*driver->owner.cop));
         if (!driver->owner.cop) {result=CAR_DRIVER_ALLOCATION_FAILURE;break;}
         result=copDriverInitialize(driver->owner.cop,movement,environment->pursuit);
+        if(result==CAR_DRIVER_OK && movement->bindings.route->nativePreparedPaths){
+            driver->owner.cop->preparedRoadSpeeds=driverPreparedRoadSpeedsCreate(environment->physics);
+            if(!driver->owner.cop->preparedRoadSpeeds)result=CAR_DRIVER_ALLOCATION_FAILURE;
+        }
         driver->movementView=&driver->owner.cop->base.recovery;
         break;
     }

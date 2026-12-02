@@ -9,7 +9,7 @@ struct CarDriverCharacter;
 extern "C" {
 #endif
 
-enum { RACE_DRIVER_LIMIT = 14, PLAYER_NAME_CAPACITY = 16 };
+enum { RACE_ORIGINAL_DRIVER_LIMIT = 14, RACE_DRIVER_LIMIT = 32, PLAYER_NAME_CAPACITY = 16 };
 
 typedef enum PlayerHudFlag {
     PLAYER_HUD_SPLIT_TIME = 0x004,
@@ -88,6 +88,11 @@ typedef struct RaceDriverInfo {
     int8_t behaviorProfile;
     int8_t startingPosition;
     const struct CarDriverCharacter* character;
+    /* Native59 PC navigation identity, independently selected from the
+     * original AIRacers NPC records. Zero means no PC NPC profile. PAL
+     * personality, pace, appearance and action state remain independent. */
+    uint8_t nativePCNavigationProfile;
+    uint8_t nativePCNavigationSkill;
 } RaceDriverInfo;
 
 typedef struct RaceParameters {
@@ -150,6 +155,25 @@ typedef struct RaceParameters {
     int32_t authoredRaceOption254;
     int32_t eventGame;
     int32_t unlockedRewardCarCount;
+    /* Native track addon region; zero preserves the original ID-derived
+     * vehicle pools,1..5 explicitly selects an existing authored column. */
+    int32_t nativeTrackWeightPlusOne;
+    /* Explicit PC track direction bit1. reverse remains the native0/1
+     * authored layout selector; the imported world frame consumes this
+     * separate mirror choice without changing car physics or input. */
+    int32_t nativeImportedMirror;
+    /* Native replay21: reflected imported traffic banks use the native
+     * handedness arrangement. Legacy recordings retain their original
+     * group/pose identities through0. Native25 arrangement2 uses a paired
+     * swap only for a reflected world; prepared24 arrangement0/1 retains
+     * its old all-swap pose domain. Native26 arrangement3 selects explicitly
+     * authored addon traffic tables. This is not a user physics setting. */
+    int32_t nativeImportedTrafficFrame;
+    /* Native replay23 selects the derived dense PS2 ground-road view.
+     * Recordings through22 retain the raw imported pose-index domain. */
+    int32_t nativeImportedGroundDensity;
+    /* Native24 prepared PS2 route/traffic/air guidance identity. */
+    int32_t nativeImportedPreparedPaths;
 } RaceParameters;
 
 RaceDriverInfo* raceParametersGetDriverInfo(RaceParameters* parameters, int32_t index);
@@ -159,6 +183,10 @@ void raceParametersClearEliminatedDrivers(RaceParameters* parameters);
 void raceParametersResetStartingPositions(RaceParameters* parameters);
 int32_t raceParametersGetNumEliminated(const RaceParameters* parameters);
 int32_t raceParametersIsFreeRun(const RaceParameters* parameters);
+/* FRED owns this source-profile table and fresh roster selection. A retained
+ * valid pair is not rerolled. Callers admit this only for fresh PC tracks. */
+int32_t raceDriverPCNavigationSkill(int32_t profileId);
+void raceParametersAssignPCNavigationProfiles(RaceParameters* parameters);
 
 void playerSettingsToggleScoring(PlayerSettings* settings);
 struct ApplicationLaunchOptions;

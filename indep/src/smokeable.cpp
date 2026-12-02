@@ -1,6 +1,7 @@
 #include "indep/inc/Smokeable.hpp"
 #include "indep/inc/WorldObject.hpp"
 #include "indep/inc/Scenery.hpp"
+#include "indep/inc/Track.hpp"
 #include "indep/inc/Car.hpp"
 #include "indep/inc/eMath.hpp"
 #include "bware/inc/bWare.hpp"
@@ -10,12 +11,21 @@
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/AcidFX.hpp"
 #include "indep/inc/Replay.hpp"
+#include "indep/inc/Contact.hpp"
+#include "indep/inc/VoronoiClip.hpp"
 
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <climits>
 #include <cstring>
 #include <new>
 #include <type_traits>
+#include <vector>
+
+// Imported definitions store kilograms and joules. The native chassis and
+// contact solver use metric tons, with the same distance and time units.
+static constexpr float sourceMassToNative=0.001f;
 
 /* Native storage for the original expandable SlotPool. These are ownership
  * adapters, not another physical object, replay owner or original function. */
@@ -474,7 +484,29 @@ CollisionSystemResult collisionPlacedObjectInitialize(CollisionSystem* system, C
         if(system)system->result=COLLISION_SYSTEM_MISSING_OWNER;
         return COLLISION_SYSTEM_MISSING_OWNER;
     }
-    collisionShapeInitialize(system->space,&placement->shape,-1,2);
+    if(placement->sourcePlacementOrientation && placement->sourceGroundPending) {
+        hp2::Require(!placement->occupied && !placement->activeObject,
+            "Pending source prop already has a physical owner");
+        // PC advance_boom returns before initialize_shape_body while its
+        // set_ground_delay projection remains unresolved. Fully resident
+        // native source grids make this precomputed full-course result
+        // stable; its original marker rendering is retained independently.
+        return COLLISION_SYSTEM_OK;
+    }
+    const auto* registry=system->objects;
+    size_t placementIndex=0;
+    if(registry && registry->placements)
+        while(placementIndex<registry->placementCount && &registry->placements[placementIndex]!=placement)++placementIndex;
+    if(!registry || !registry->placements || placementIndex>=registry->placementCount || placementIndex>INT16_MAX) {
+        system->result=COLLISION_SYSTEM_OWNER_FAILURE;
+        return system->result;
+    }
+    // PAL21FEF8..21FF10 passes ~(authored placement index) to the static
+    // CollisionBody constructor. These distinct negative IDs also retain
+    // the source signed-ID tie break1D6B74..1D6B88 for equal X bounds.
+    // Giving every virgin -1 reverses tied objects when snapshots recreate
+    // them, changing promotion IDs, contact order and simulation RNG.
+    collisionShapeInitialize(system->space,&placement->shape,-1-static_cast<int32_t>(placementIndex),2);
     placement->shape.active=0;
     placement->shape.geometry=placement->definition->geometry;
     placement->shape.vehicle.position=placement->frame+12;
@@ -482,21 +514,49 @@ CollisionSystemResult collisionPlacedObjectInitialize(CollisionSystem* system, C
     // orientation, then220078 sets only its position. Its authored scenery
     // render frame is a different input consumed when it becomes dynamic.
     rotationMatrixIdentity(placement->staticOrientation);
+    if(placement->sourcePlacementOrientation) {
+        float offset[4];
+        for(int column=0;column<3;++column)for(int row=0;row<3;++row)
+            placement->staticOrientation[column*4+row]=placement->frame[column*4+row];
+        vectorMatrixTransformPoint(offset,placement->staticOrientation,placement->definition->centerOfMass);
+        for(int axis=0;axis<3;++axis)placement->staticPosition[axis]=placement->frame[12+axis]+offset[axis];
+        placement->staticPosition[3]=1.0f;
+        placement->shape.vehicle.position=placement->staticPosition;
+    }
     placement->shape.vehicle.orientation=placement->staticOrientation;
     memset(&placement->participant,0,sizeof(placement->participant));
     placement->participant.shape=&placement->shape;
+    placement->participant.placement=placement;
     placement->activeObject=NULL;
     placement->occupied=1;
     // VirginSmokeable ctor PAL21FFA4/21FFAC exposes the same scenery
     // instance that its destructor hides; a copied flag cannot affect draw.
     if(placement->scenery)placement->scenery->flags&=static_cast<uint16_t>(~0x10u);
-    collisionShapeSetBounds(system->space,&placement->shape,placement->minimum,placement->maximum);
+    if(placement->sourcePlacementOrientation) {
+        // The scenery box describes the visible mesh. The collision system
+        // must publish the real rotated collision hull, including its COM.
+        float minimum[3]={FLT_MAX,FLT_MAX,FLT_MAX};
+        float maximum[3]={-FLT_MAX,-FLT_MAX,-FLT_MAX};
+        const auto& hull=*placement->definition->geometry;
+        for(int i=0;i<hull.vertexCount;++i) {
+            float point[4];
+            vectorMatrixTransformPoint(point,placement->staticOrientation,hull.vertices[i].vector);
+            for(int axis=0;axis<3;++axis) {
+                point[axis]+=placement->staticPosition[axis];
+                minimum[axis]=std::min(minimum[axis],point[axis]);
+                maximum[axis]=std::max(maximum[axis],point[axis]);
+            }
+        }
+        placement->staticMinimumZ=minimum[2];
+        placement->staticMaximumZ=maximum[2];
+        collisionShapeSetBounds(system->space,&placement->shape,minimum,maximum);
+    } else collisionShapeSetBounds(system->space,&placement->shape,placement->minimum,placement->maximum);
     return COLLISION_SYSTEM_OK;
 }
 
 CollisionParticipant* collisionObjectParticipant(const CollisionSystem* system, const CollisionShape* shape)
 {
-    if (shape->id>=0 && shape->id<COLLISION_ID_COUNT) return system->participants[shape->id];
+    if (shape->id>=0 && shape->id<system->space->ids.size) return system->participants[shape->id];
     if (system->objects)
         for (size_t i=0;i<system->objects->placementCount;++i)
             if (&system->objects->placements[i].shape==shape) return &system->objects->placements[i].participant;
@@ -537,8 +597,14 @@ CollisionBreakable* collisionBreakableConstruct(CollisionSystem* system,
         return NULL;
     }
     CollisionObjectRegistry* registry=system->objects;
-    if(requestedId>=COLLISION_ID_COUNT || requestedId < -1 ||
-        (requestedId>=0 && (system->space->ids.occupied[requestedId>>3]&(1u<<(requestedId&7))))) {
+    if(requestedId < -1 || requestedId>INT16_MAX ||
+        (requestedId>=system->space->ids.size && !system->space->importedStorage)) {
+        system->result=COLLISION_SYSTEM_OWNER_FAILURE;return NULL;
+    }
+    if(requestedId>=0 && !collisionSpaceEnsureIdCapacity(system->space,requestedId+1)) {
+        system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;return NULL;
+    }
+    if(requestedId>=0 && (system->space->ids.occupied[requestedId>>3]&(1u<<(requestedId&7)))) {
         system->result=COLLISION_SYSTEM_OWNER_FAILURE;return NULL;
     }
     const int32_t id=requestedId<0?collisionIdAcquire(&system->space->ids):requestedId;
@@ -617,16 +683,17 @@ void collisionBreakableSetTransform(CollisionBreakable* object, const float fram
 
 CollisionParticipant* collisionBreakablePromote(CollisionSystem* system, CollisionParticipant* participant)
 {
-    CollisionPlacedObject* placement=NULL;
-    for (size_t i=0;i<system->objects->placementCount;++i)
-        if (&system->objects->placements[i].participant==participant) placement=&system->objects->placements[i];
-    if (!placement) {system->result=COLLISION_SYSTEM_MISSING_OWNER;return NULL;}
+    auto* placement=participant->placement;
+    if (!placement || &placement->participant!=participant) {
+        system->result=COLLISION_SYSTEM_MISSING_OWNER;
+        return nullptr;
+    }
     // The member PAL220194 checks bIsSlotPoolFull before its factory. The
     // wrapper PAL21FE90 still destroys the old virgin on a NULL result;
     // MaybeCreateWitnesses PAL1D79EC then skips this contact and continues.
     // Ordinary factories/fracture/replay use the expandable allocator instead.
     CollisionBreakable* object=nullptr;
-    if (collisionObjectRegistryFreeSlots(system->objects)) {
+    if (placement->sourcePlacementOrientation || collisionObjectRegistryFreeSlots(system->objects)) {
         object=collisionBreakableCreate(system,placement->definition,placement->topology,placement->modelKey);
         if (!object)return nullptr; // retain genuine native owner failures
     }
@@ -635,7 +702,7 @@ CollisionParticipant* collisionBreakablePromote(CollisionSystem* system, Collisi
         TerrainSurface surface;terrainSurfaceInitialize(&surface,placement->topology);
         bool found;float normal[4];
         const float elevation=terrainSurfaceElevation(&surface,frame+12,NULL,normal,&found);
-        if (found) {
+        if (found && !placement->sourcePlacementOrientation) {
             const float bottom=object->shape.localMinimum[2]+object->definition->centerOfMass[2];
             const float projected=bottom*normal[2];
             const float lift=(elevation-(frame[14]+projected))+0.05f;
@@ -688,11 +755,51 @@ void collisionBreakableSleep(CollisionBreakable* object)
 
 
 
+static bool prepareActivation(CollisionBreakable* object)
+{
+    auto* system=object->system;
+    if(!system->contactAudio) {
+        system->result=COLLISION_SYSTEM_MISSING_OWNER;
+        return false;
+    }
+    if(collisionAudioPlaySmokeable(system->contactAudio,object->body.motion.position,
+        object->definition,object->modelKey)!=WORLD_AUDIO_OK) {
+        system->result=COLLISION_SYSTEM_OWNER_FAILURE;
+        return false;
+    }
+    auto* event=system->objectEffectsEnabled?
+        collisionObjectNewEffect(system,COLLISION_EFFECT_OBJECT_ACTIVATION,&object->participant):nullptr;
+    if(event) {
+        event->materialIndex=object->definition->materialIndex;
+        memcpy(event->point,object->body.motion.position,sizeof(event->point));
+    }
+    return true;
+}
+
+void collisionBreakableActivateFromEnergy(CollisionBreakable* object,const RigidBody* other)
+{
+    if(!object || !other || !object->placement || !object->placement->sourcePlacementOrientation ||
+       object->simulating || object->activationImpulse==0.0f)return;
+    // The imported freeze value is compared with the other body's energy.
+    // Use the native rigid body's kinetic energy before solving the contact.
+    double energy=0.0;
+    for(int axis=0;axis<3;++axis) {
+        const double speed=other->linearVelocity[axis];
+        energy+=other->mass*speed*speed+
+            double(other->angularVelocity[axis])*other->motion.angularMomentum[axis];
+    }
+    if(energy*0.5<object->activationImpulse*sourceMassToNative || !prepareActivation(object))return;
+    collisionBreakableWake(object);
+    object->activationImpulse=0.0f;
+    collisionBreakableStartActivationEffects(object);
+}
+
 float collisionBreakableImpulseFraction(CollisionBreakable* object, const float impulse[4], const float lever[4])
 {
     float fraction=1.0f;
     if (!object->simulating) {
         if (object->activationImpulse!=0.0f) {
+            if(object->placement && object->placement->sourcePlacementOrientation)return fraction;
             float arm[4],moment[4];
             for (int lane=0;lane<4;++lane) arm[lane]=lever[lane]+object->definition->centerOfMass[lane];
             for (int lane=0;lane<3;++lane) {
@@ -704,21 +811,7 @@ float collisionBreakableImpulseFraction(CollisionBreakable* object, const float 
             const float strength=maximumFinite(length3(moment),length3(impulse));
             if (strength<object->activationImpulse) return fraction;
             fraction=object->activationImpulse/strength;
-            if (!object->system->contactAudio) {
-                object->system->result=COLLISION_SYSTEM_MISSING_OWNER;
-                return fraction;
-            }
-            if (collisionAudioPlaySmokeable(object->system->contactAudio,object->body.motion.position,
-                    object->definition,object->modelKey)!=WORLD_AUDIO_OK) {
-                object->system->result=COLLISION_SYSTEM_OWNER_FAILURE;
-                return fraction;
-            }
-            CollisionEffect* event=object->system->objectEffectsEnabled ?
-                collisionObjectNewEffect(object->system,COLLISION_EFFECT_OBJECT_ACTIVATION,&object->participant) : NULL;
-            if (event) {
-                event->materialIndex=object->definition->materialIndex;
-                memcpy(event->point,object->body.motion.position,sizeof(event->point));
-            }
+            if(!prepareActivation(object))return fraction;
             float opposing[4],centerLever[4];
             for (int lane=0;lane<4;++lane) {
                 opposing[lane]=impulse[lane]*(-fraction);
@@ -750,6 +843,27 @@ static int hasCarContact(const CollisionSystem* system, const CollisionParticipa
         if (pair->impact && (pair->first==participant || pair->second==participant)
                 && (pair->first->movement || pair->second->movement)) return 1;
     return 0;
+}
+
+static bool importedBreakableHasCurrentContact(const CollisionBreakable* object)
+{
+    if(!object->placement || !object->placement->sourcePlacementOrientation ||
+        !object->terrain.topology || object->terrain.topology->nativePreparedInputVersion<50u)return true;
+    const auto* system=object->system;
+    // PAL ConsiderSleeping admits a retained Collision. Its 0.3s lifetime
+    // can outlast actual support while an imported prop is rising from a
+    // bounce. PC source bodies continue their physical update in that state.
+    // Verify the same contact geometry before adapting it to native sleep;
+    // never alter the physical witness cache or simulation random sequence.
+    for(const auto* pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next) {
+        if(!pair->impact || (pair->first!=&object->participant && pair->second!=&object->participant))continue;
+        auto witness=pair->witness;auto random=*system->randomState;
+        const auto result=collisionWitnessQuery(&witness,collisionResponseShapeFrame(pair->first->shape),
+            collisionResponseShapePosition(pair->first->shape),collisionResponseShapeFrame(pair->second->shape),
+            collisionResponseShapePosition(pair->second->shape),&random);
+        if(result==2 || (std::isfinite(witness.distance) && witness.distance<=system->tuning->contactDistance))return true;
+    }
+    return false;
 }
 
 void collisionBreakableAdvance(CollisionSystem* system, CollisionBreakable* object, float elapsed)
@@ -787,7 +901,8 @@ void collisionBreakableAdvance(CollisionSystem* system, CollisionBreakable* obje
                     firstImpact=pair->impact;break;
                 }
             if (firstImpact && 0.5f<secondsSince(system->nowTicks,firstImpact->createdTicks)
-                    && length3(object->body.linearVelocity)<1.5f && length3(object->body.angularVelocity)<4.0f)
+                    && length3(object->body.linearVelocity)<1.5f && length3(object->body.angularVelocity)<4.0f
+                    && importedBreakableHasCurrentContact(object))
                 collisionBreakableSleep(object);
         }
         collisionBreakableUpdateTerrain(object);
@@ -887,21 +1002,21 @@ static int alreadyRetired(CollisionBreakable* const* retired,size_t count,const 
 void worldServicesCullBreakables(CollisionSystem* system)
 {
     if (!system->objects) return;
-    CollisionBreakable* retired[COLLISION_ID_COUNT];
-    size_t count=0;
+    std::vector<CollisionBreakable*> retired;
+    retired.reserve(static_cast<size_t>(system->space->ids.size));
     for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
         if (shape->kind!=1) continue;
         CollisionParticipant* participant=collisionObjectParticipant(system,shape);
         CollisionBreakable* object=participant->breakable;
         if ((!object->definition->retainWhenDistant && speed(object->body.linearVelocity)>1000.0f) ||
-                fabsf(object->body.motion.orientation[0])>50.0f) retired[count++]=object;
+                fabsf(object->body.motion.orientation[0])>50.0f) retired.push_back(object);
     }
     if (collisionObjectRegistryFreeSlots(system->objects)<10) {
         for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
             if (shape->kind!=1) continue;
             CollisionParticipant* participant=collisionObjectParticipant(system,shape);
             CollisionBreakable* object=participant->breakable;
-            if (alreadyRetired(retired,count,object) || object->simulating || object->definition->retainWhenDistant) continue;
+            if (alreadyRetired(retired.data(),retired.size(),object) || object->simulating || object->definition->retainWhenDistant) continue;
             float age=0;
             if (object->activatedTicks && object->activatedTicks!=INT32_MAX) {
                 const uint32_t bits=(uint32_t)system->nowTicks-(uint32_t)object->activatedTicks;
@@ -909,10 +1024,10 @@ void worldServicesCullBreakables(CollisionSystem* system)
                 age=(float)ticks*0.0002500000118743628f;
             }
             if (age>45.0f && worldGetDistanceToClosestPlayer3D(system->world,object->body.motion.position)>120.0f)
-                retired[count++]=object;
+                retired.push_back(object);
         }
     }
-    for (size_t index=0;index<count;++index) collisionBreakableDestroy(system,retired[index]);
+    for (CollisionBreakable* object:retired) collisionBreakableDestroy(system,object);
 }
 
 void worldServicesPeriodicObjectCull(CollisionSystem* system)
@@ -973,19 +1088,30 @@ struct SceneGroup {
 };
 } // namespace
 
-CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology& topology)
-    : CollisionObjectData(track,&topology) {}
+CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology& topology,
+    const NativeTrackWorldFrame& frame)
+    : CollisionObjectData(track,&topology,frame) {}
 
-CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology* topology)
+CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track, TerrainTopology* topology,
+    const NativeTrackWorldFrame& frame)
     : geometry_(ReadCollisionResources(track, true))
 {
-    std::vector<Chunk> definitionChunks, placementChunks;
+    std::vector<Chunk> definitionChunks, placementChunks, sourceAudioChunks, sourceGroundChunks;
+    bool importedPlacementFrames=false,providerDeclarationSeen=false;
     std::map<std::int32_t,SceneGroup> scene;
     const auto visit = [&](const auto& self, std::size_t start, std::size_t size, unsigned depth) -> void {
         Require(depth <= 32, "Collision scene nesting exceeds 32 levels");
         for (const auto& chunk : ReadChunks(track, start, size)) {
-            if (chunk.id == 0x34026u) definitionChunks.push_back(chunk);
+            if(chunk.id==0x34204u) {
+                Require(!providerDeclarationSeen,"Collision scene repeats its native track provider");
+                providerDeclarationSeen=true;const auto* data=track.data()+chunk.payloadOffset;
+                TrackResourceInfo provider{};
+                DecodeNativeTrackProvider(data,chunk.size,provider);
+                importedPlacementFrames=true;
+            } else if (chunk.id == 0x34026u) definitionChunks.push_back(chunk);
             else if (chunk.id == 0x34027u) placementChunks.push_back(chunk);
+            else if (chunk.id == 0x34028u) sourceGroundChunks.push_back(chunk);
+            else if (chunk.id == 0x38041u) sourceAudioChunks.push_back(chunk);
             else if (chunk.id == 0x34003u) {
                 const auto dataStart = (chunk.payloadOffset + 15u) & ~std::size_t(15u);
                 Require(chunk.endOffset - dataStart >= 12, "Truncated scene model header");
@@ -1022,6 +1148,11 @@ CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track,
             definition->body.mass = real(bytes + 32);
             Require(definition->body.mass > 0.0f, "Collision object has nonpositive mass");
             for (int lane = 0; lane < 16; ++lane) definition->body.inertia[lane] = real(bytes + 48 + lane * 4);
+            if(importedPlacementFrames) {
+                definition->body.mass*=sourceMassToNative;
+                for(int row=0;row<3;++row)for(int column=0;column<3;++column)
+                    definition->body.inertia[row*4+column]*=sourceMassToNative;
+            }
             auto& out = definition->native;
             out.name = definition->name.c_str();
             out.body = &definition->body;
@@ -1058,6 +1189,39 @@ CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track,
             definitions_.push_back(std::move(definition));
         }
     }
+    Require(sourceAudioChunks.size()<=1,"Repeated source prop audio catalogue");
+    if(!sourceAudioChunks.empty()) {
+        Require(importedPlacementFrames,"Source prop audio has no explicit imported placement provider");
+        const auto& chunk=sourceAudioChunks.front();Require(chunk.size>=48,"Source prop audio header is truncated");
+        const auto* header=track.data()+chunk.payloadOffset;const auto count=ReadU32(header+12);
+        Require(ReadU32(header)==0x314d4350u && ReadU32(header+4)==1 && ReadU32(header+8)==64 &&
+            count<=(chunk.size-48)/64 && 48+std::size_t(count)*64==chunk.size,
+            "Source prop audio layout/extent is invalid");
+        const auto bank=text(header+16,32);Require(!bank.empty(),"Source prop audio bank name is empty");
+        std::copy(bank.begin(),bank.end(),sourceAudioBank_.begin());std::set<std::uint32_t> audioKeys;
+        for(std::uint32_t index=0;index<count;++index) {
+            const auto* row=header+48+std::size_t(index)*64;const auto key=ReadU32(row);
+            Require(audioKeys.insert(key).second,"Source prop audio repeats a definition key");
+            CollisionSourceAudioDefinition audio{};audio.bankName=sourceAudioBank_.data();
+            const auto signedWord=[](const std::uint8_t* p){const auto word=ReadU32(p);std::int32_t result;std::memcpy(&result,&word,4);return result;};
+            audio.materialCode=signedWord(row+4);audio.eventCount=ReadU32(row+8);
+            Require(audio.materialCode>=0 && audio.eventCount>=1 && audio.eventCount<=4,"Source prop audio material/event count is invalid");
+            for(std::uint32_t event=0;event<4;++event){audio.events[event]=signedWord(row+12+event*4);
+                if(event<audio.eventCount)Require(audio.events[event]>=0,"Source prop audio has a negative authored event");}
+            audio.cutoff=signedWord(row+28);audio.falloffRadius=signedWord(row+32);audio.maximum=signedWord(row+36);
+            audio.gain=real(row+40);audio.flags=ReadU32(row+44);
+            Require(audio.cutoff>0 && audio.cutoff<=46340 && audio.falloffRadius>=audio.cutoff && audio.falloffRadius<=46340 &&
+                audio.maximum>=0 && audio.maximum<=127 && audio.gain>=0 && audio.gain<=1 && !(audio.flags&~1u),
+                "Source prop audio attenuation/gain is outside its authored domain");
+            // One source catalogue carries both real course layouts. Decode
+            // every row, bind only the definitions owned by this active layout.
+            for(auto& definition:definitions_)if(definition->key==key) {
+                definition->sourceAudio=audio;definition->native.sourceAudio=&definition->sourceAudio;break;
+            }
+        }
+        for(const auto& definition:definitions_)Require(definition->native.sourceAudio,
+            "Active imported prop definition has no authored impact sound mapping");
+    }
     for (const auto& definition : definitions_) {
         for (std::size_t child = 0; child < definition->native.fragmentCount; ++child) {
             definition->fragments[child] = Find(definition->fragmentKeys[child]);
@@ -1085,6 +1249,7 @@ CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track,
                     "Collision scenery instance references an unknown model");
             CollisionPlacedObject placement{};
             placement.definition = definition;
+            placement.sourcePlacementOrientation=importedPlacementFrames;
             Require(topology!=nullptr,"Collision placement requires its actual terrain topology");
             placement.topology = topology;
             placement.sceneryFlags = static_cast<std::uint16_t>(half(instance + 14));
@@ -1108,6 +1273,49 @@ CollisionObjectData::CollisionObjectData(const std::vector<std::uint8_t>& track,
             placement.maximum[0] = static_cast<float>(half(instance + 6));
             placement.maximum[1] = static_cast<float>(half(instance + 8));
             placements_.push_back(placement);
+        }
+    }
+    Require(sourceGroundChunks.size()<=1,"Source prop ground state repeats its owner");
+    if(importedPlacementFrames && !sourceGroundChunks.empty()) {
+        const auto& chunk=sourceGroundChunks.front();Require(chunk.size>=16,"Source prop ground state header is truncated");
+        const auto* data=track.data()+chunk.payloadOffset;const auto count=ReadU32(data+8);
+        Require(ReadU32(data)==0x31504750u && ReadU32(data+4)==1 && ReadU32(data+12)==32 &&
+            count==placements_.size() && chunk.size==16+std::size_t(count)*32,
+            "Source prop ground state schema/placement extent is invalid");
+        for(std::size_t index=0;index<count;++index) {
+            const auto* row=data+16+index*32;auto& placement=placements_[index];
+            const auto kind=ReadU32(row+4),pending=ReadU32(row+8);
+            Require(ReadU32(row)==index && kind==0 && pending<=1 && ReadU32(row+12)==0,
+                "Source prop ground state identity/kind/pending flag is invalid");
+            const float graphics[3]{real(row+16),real(row+20),real(row+24)};
+            (void)real(row+28); // Authored vertical extent retained for provenance.
+            if(pending)Require(placement.frame[12]==graphics[2] && placement.frame[13]==-graphics[0] &&
+                placement.frame[14]==graphics[1],"Pending source prop lost its original marker pose");
+            placement.sourceGroundPending=static_cast<int32_t>(pending);
+        }
+    }
+    if(importedPlacementFrames && frame.reflectLegacyY) {
+        // Recenter once in the retained canonical local frame above. Reflect
+        // the complete existing feature graph and its Voronoi planes without
+        // rebuilding adjacency/cross products under an opposite handedness.
+        // Immutable geometry borrowers have not yet been published.
+        for(auto& hull:geometry_) {
+            auto& geometry=hull->Geometry();
+            for(int i=0;i<geometry.vertexCount;++i)frame.Point(geometry.vertices[i].vector);
+            for(int i=0;i<geometry.faceCount;++i)frame.Vector(geometry.faces[i].vector);
+            for(int i=0;i<geometry.edgeCount;++i) {
+                auto& value=geometry.edges[i].encodedDirection[1];
+                Require(value!=INT16_MIN,"Reflected prop direction exceeds signed native range");
+                value=static_cast<int16_t>(-static_cast<int32_t>(value));
+            }
+            for(int i=0;i<geometry.planeCount;++i)frame.Vector(geometry.planes[i].normal);
+        }
+        for(auto& definition:definitions_) {
+            frame.Point(definition->native.centerOfMass);
+            frame.Matrix(definition->body.inertia);
+        }
+        for(auto& placement:placements_) {
+            frame.Matrix(placement.frame);frame.Bounds(placement.minimum,placement.maximum);
         }
     }
 }
@@ -1304,7 +1512,7 @@ SmokeableScene::SmokeableScene(CollisionSystem& collision,CollisionObjectData& d
         if (parameters.mode==2 && (placement.sceneryFlags&1u))continue;
         Require(collisionPlacedObjectInitialize(&collision,&placement)==COLLISION_SYSTEM_OK,
             "Final authored placement failed its canonical collision registration");
-        ++s.spawned;
+        if(placement.occupied)++s.spawned;
     }
 }
 
@@ -1331,7 +1539,7 @@ void SmokeableScene::DoSnapshot(ReplaySnapshot& snapshot,ChopperMunitionRegistry
                 snapshot.result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
             }
             auto& placement=registry.placements[index];
-            if(collisionPlacedObjectInitialize(&collision,&placement)!=COLLISION_SYSTEM_OK) {
+            if(placement.sourceGroundPending || collisionPlacedObjectInitialize(&collision,&placement)!=COLLISION_SYSTEM_OK) {
                 snapshot.result=REPLAY_SNAPSHOT_INVALID_BINDING;break;
             }
             ++state.spawned;virginSmokeableDoSnapshot(placement,snapshot);
@@ -1346,8 +1554,13 @@ void SmokeableScene::DoSnapshot(ReplaySnapshot& snapshot,ChopperMunitionRegistry
             if(snapshot.result!=REPLAY_SNAPSHOT_OK)break;
             const auto* definition=state.data->Find(definitionKey);
             if(!definition)definition=inGameObjects.Find(definitionKey);
-            if(id>=COLLISION_ID_COUNT || type<0 || type>3 || !definition) {
+            const bool importedIds=snapshot.wireFormat==REPLAY_SNAPSHOT_NATIVE &&
+                snapshot.nativeStateVersion>=18 && collision.space->importedStorage;
+            if(id>INT16_MAX || (!importedIds && id>=COLLISION_ID_COUNT) || type<0 || type>3 || !definition) {
                 snapshot.result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
+            }
+            if(!collisionSpaceEnsureIdCapacity(collision.space,static_cast<int32_t>(id)+1)) {
+                snapshot.result=REPLAY_SNAPSHOT_INVALID_BINDING;break;
             }
             auto* object=recreateSmokeable(collision,munitions,type,static_cast<int32_t>(id),*definition,model);
             if(!object) {snapshot.result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
@@ -1370,6 +1583,10 @@ void SmokeableScene::DoSnapshot(ReplaySnapshot& snapshot,ChopperMunitionRegistry
             if(shape->kind!=1)continue;
             auto* participant=collisionObjectParticipant(&collision,shape);
             Require(participant && participant->breakable,"Smokeable snapshot lost a live body");
+            if(shape->id>=COLLISION_ID_COUNT &&
+                (snapshot.wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot.nativeStateVersion<18)) {
+                snapshot.result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;break;
+            }
             auto* object=participant->breakable;
             uint32_t id=static_cast<uint16_t>(shape->id),key=hashString(object->definition->name),model=object->modelKey;
             int32_t type=object->munition?(object->munition->kind==CHOPPER_MUNITION_ROCKET?1:

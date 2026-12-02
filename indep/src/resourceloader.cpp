@@ -83,7 +83,7 @@ struct LoadedFrontendResources final {
     std::uint64_t flailerBundle{};
     bool profilesBound{};
     LoadedFrontendResources(const std::vector<std::uint8_t>& bytes,ResourceRegistry& shared,
-        const ResourceFrontendBindings& bindings,ResourceFileKind kind)
+        const ResourceFrontendBindings& bindings,ResourceFileKind kind,const NativeTrackWorldFrame& frame={})
         :registry(shared),profiles(bindings.profiles),renderer(bindings.renderer),
          events(kind==ResourceFileKind::Frontend ?
              std::make_unique<frontend::EventTreeResources>(bytes,bindings.demo.ActivationWord()!=0) : nullptr)
@@ -94,7 +94,7 @@ struct LoadedFrontendResources final {
             "Frontend profiles still borrow another event-tree resource");
         try {
             const auto previousScreenCount=registry.Flailer().ScreenCount();
-            flailerBundle=registry.Flailer().AppendBundle(bytes);
+            flailerBundle=registry.Flailer().AppendBundle(bytes,frame);
             for (auto i=previousScreenCount;i<registry.Flailer().ScreenCount();++i)
                 screens.push_back(&registry.Flailer().ScreenAt(i));
             if (events) {profiles.BindEventProgress(*events);profilesBound=true;}
@@ -231,23 +231,27 @@ struct LoadedTrackResources final {
     // PAL1691FC..169210 publishes TrackPath reverse==1 before InitTrackRoutes.
     // The path and preprocessed road must consume that same direction.
     LoadedTrackResources(const std::vector<std::uint8_t>& bytes,ResourceRegistry& registry,
-        const RaceParameters& parameters,CarSoundBindings& audio,WorldParticleSystem& particles)
-        :track(bytes),terrain(track.Authored()),route(track.Authored(),parameters.reverse==1),
-         recovery(track.Authored(),&route.Native(),parameters.reverse==1),
-         lights(track.Authored(),registry.Lights()),
-         models(track.Authored(),&registry.Models()),objects(track.Authored(),terrain.Topology()),
-         scenery(track.Authored(),registry.Models(),parameters.reverse==1),
-         navigation(track.Authored()),events(track.Authored()),
-         effects(track.Authored(),&registry.Effects()),sound(audio),sun(registry.Sun())
+        const RaceParameters& parameters,CarSoundBindings& audio,WorldParticleSystem& particles,
+        const NativeTrackWorldFrame& frame)
+        :track(bytes,frame),terrain(track.Authored(),1024,frame),route(track.Authored(),parameters.reverse==1,frame),
+         recovery(track.Authored(),&route.Native(),parameters.reverse==1,frame),
+         lights(track.Authored(),registry.Lights(),frame),
+         models(track.Authored(),&registry.Models(),frame),objects(track.Authored(),terrain.Topology(),frame),
+         scenery(track.Authored(),registry.Models(),parameters.reverse==1 && !(route.Native().sourceRoadFlags&4u),
+            terrain.Topology().importedGroundCount!=0,frame),
+         navigation(track.Authored(),frame,&terrain.Topology(),&route.Native(),&scenery),events(track.Authored(),frame),
+         effects(track.Authored(),&registry.Effects(),frame),sound(audio),sun(registry.Sun())
     {
         Require(track.CurrentInfo()!=nullptr,"Loaded track has no actual34200 owner");
+        terrain.Topology().importedRenderNavigation=&navigation.Native();
+        scenery.BindSourceStartLines(track,terrain.Topology());
         Require(!audio.race || (audio.race->services && audio.race->services->settings==&parameters),
             "Track and audio must borrow the same canonical race parameters");
         Require(registry.Effects().Particles()==&particles,
             "GLOBALB authored emitters must already borrow this same CPU particle owner");
         Require(effects.Register(registry.Effects()),"Track FX catalogue is already registered");
         try {
-            for (const auto& chunk:ReadChunks(track.Authored()))sun.LoadChunk(track.Authored(),chunk);
+            for (const auto& chunk:ReadChunks(track.Authored()))sun.LoadChunk(track.Authored(),chunk,frame);
             Require(effects.BindParticles(particles)==WORLD_SERVICES_OK,"Actual static FX emitter publication failed");
             Require(carSoundBindTrackBank(sound,track)==WORLD_AUDIO_OK,"Track sound-bank binding failed");
             Require(weatherManBindClock(sound.clock)==WEATHER_MAN_OK,"Track weather has no actual game clock");
@@ -259,6 +263,7 @@ struct LoadedTrackResources final {
     }
     void Release()
     {
+        terrain.Topology().importedRenderNavigation=nullptr;
         if (soundActive) {
             Require(soundScapeUnloadResources(track)==WORLD_AUDIO_OK,"Actual SoundScape resource retirement failed");
             soundActive=false;
@@ -309,12 +314,13 @@ bool validateTrackVisualChunks(const std::vector<std::uint8_t>& bytes)
 void validateTrackChunks(const std::vector<std::uint8_t>& bytes)
 {
     for (const auto& chunk:ReadChunks(bytes))switch (chunk.id) {
-    case 0:case 0x80036000u:case 0x35020u:case 0x35021u:case 0x34250u:
-    case 0x80034020u:case 0x34026u:case 0x34027u:case 0x80034000u:case 0x80034100u:
-    case 0x34146u:case 0x80034147u:case 0x80034800u:case 0x34121u:case 0x34122u:
-    case 0x34130u:case 0x34131u:case 0x34132u:case 0x34133u:case 0x34200u:
+    case 0:case 0x80036000u:case 0x35020u:case 0x35021u:case 0x35022u:case 0x34250u:
+    case 0x80034020u:case 0x34026u:case 0x34027u:case 0x34028u:case 0x80034000u:case 0x80034100u:
+    case 0x34146u:case 0x3414bu:case 0x80034147u:case 0x80034800u:case 0x34803u:case 0x34804u:case 0x34121u:case 0x34122u:
+    case 0x34130u:case 0x34131u:case 0x34132u:case 0x34133u:case 0x34134u:case 0x34135u:
+    case 0x34136u:case 0x34137u:case 0x34138u:case 0x34200u:
     case 0x80034405u:case 0x80034425u:case 0x80034410u:case 0x80034415u:case 0x34492u:
-    case 0x80034500u:case 0x80038000u:case 0x34202u:
+    case 0x80034500u:case 0x80038000u:case 0x34202u:case 0x34204u:case 0x34205u:
     case 0x80034015u:case 0x80034019u:case 0x34106u:break;
     default:throw std::runtime_error("Track ResourceFile chunk has no actual CPU provider");
     }
@@ -522,6 +528,8 @@ std::size_t ResourceLoader::ServiceResourceLoading()
             file.data=DecodeComp(file.data);
         decodedBytes=file.data.size();
         bool animations=false,cameras=false;
+        const NativeTrackWorldFrame identityFrame{};
+        const auto& trackWorldFrame=file.bindings.trackWorldFrame?*file.bindings.trackWorldFrame:identityFrame;
         const bool trackVisual=file.bindings.kind==ResourceFileKind::TrackCommon || file.bindings.kind==ResourceFileKind::TrackAuxiliary;
         // Validate every top-level provider once before publication. Complete
         // bundle kinds do not need a second discarded ReadChunks vector.
@@ -532,7 +540,8 @@ std::size_t ResourceLoader::ServiceResourceLoading()
         else for (const auto& chunk:ReadChunks(file.data)) {
             if (file.bindings.kind==ResourceFileKind::Car) {
                 switch (chunk.id) {
-                case 0:case 0x34013u:case 0x80034020u:case 0x34026u:case 0x34030u:case 0x80034000u:break;
+                // TrackRouteEditorResources below also owns native material banks.
+                case 0:case 0x34013u:case 0x3401eu:case 0x80034020u:case 0x34026u:case 0x34030u:case 0x80034000u:break;
                 default:throw std::runtime_error("Car ResourceFile chunk has no actual CPU loader");
                 }
             } else {
@@ -554,7 +563,7 @@ std::size_t ResourceLoader::ServiceResourceLoading()
         }
         if ((file.bindings.kind==ResourceFileKind::Frontend || trackVisual) && !file.data.empty()) {
             auto frontend=std::make_unique<LoadedFrontendResources>(file.data,service.registry,
-                *file.bindings.frontend,file.bindings.kind);
+                *file.bindings.frontend,file.bindings.kind,trackWorldFrame);
             file.resources.models=&service.registry.Models();file.resources.frontendEvents=frontend->events.get();
             file.frontendData=std::move(frontend);
         }
@@ -565,7 +574,7 @@ std::size_t ResourceLoader::ServiceResourceLoading()
             file.resources.animations=&file.animationData->Animations();
         }
         if (trackVisual && !file.data.empty()) {
-            file.collisionObjects=std::make_unique<CollisionObjectData>(file.data,file.bindings.terrain);
+            file.collisionObjects=std::make_unique<CollisionObjectData>(file.data,file.bindings.terrain,trackWorldFrame);
             file.resources.collisionObjects=file.collisionObjects.get();
             Require(carViewCameraResourcesLoadBundle(file.bindings.cameras,file.data.data(),file.data.size()),
                 "Track common camera resources failed actual decoding");
@@ -590,8 +599,8 @@ std::size_t ResourceLoader::ServiceResourceLoading()
         }
         if (file.bindings.kind==ResourceFileKind::Track) {
             auto track=std::make_unique<LoadedTrackResources>(file.data,service.registry,
-                *file.bindings.parameters,*file.bindings.sound,*file.bindings.particles);
-            Require(carViewCameraResourcesLoadBundle(file.bindings.cameras,file.data.data(),file.data.size()),
+                *file.bindings.parameters,*file.bindings.sound,*file.bindings.particles,trackWorldFrame);
+            Require(carViewCameraResourcesLoadBundle(file.bindings.cameras,file.data.data(),file.data.size(),trackWorldFrame),
                 "Track camera resources failed actual decoding");
             for (const auto& chunk:ReadChunks(file.data)) {
                 if (chunk.id==0x80034405u)file.trackCameraGroups|=1u;

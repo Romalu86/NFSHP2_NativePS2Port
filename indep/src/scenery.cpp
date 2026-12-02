@@ -1,4 +1,5 @@
 #include "indep/inc/Scenery.hpp"
+#include "indep/inc/Track.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "bware/inc/bChunk.hpp"
@@ -6,6 +7,10 @@
 #include "indep/inc/eMath.hpp"
 #include "indep/inc/eLight.hpp"
 #include "indep/inc/Texture.hpp"
+#include "indep/inc/CameraMover.hpp"
+#include "indep/inc/Car.hpp"
+#include "indep/inc/CarDriver.hpp"
+#include "indep/inc/TrackRoute.hpp"
 #include "bware/inc/bWare.hpp"
 #include "bware/inc/bMath.hpp"
 #include <algorithm>
@@ -148,6 +153,13 @@ int32_t sceneryVisibleZoneFindNextFreeIndex(SceneryVisibleZone* zone)
 
 namespace hp2 {
 namespace {
+bool sourceWorldPathView(const CarCinematicScreen& view)
+{
+    // Only the concrete active native world-path camera owns this scenic
+    // PVS. Chase, Bumper, NIS, reflection and every stock track stay native.
+    return view.id>=1 && view.id<=3 && view.last &&
+        view.last->methods==&carCinematicPathMethods && view.last->ownedObject;
+}
 std::int16_t sceneryHalf(const std::uint8_t* data)
 {
     const auto bits=ReadU16(data);std::int16_t result;
@@ -174,6 +186,7 @@ struct SceneryResources::PausedView {
         std::uint64_t bindingRevision{};
         std::uint32_t mask{},renderEggs{};
         std::int32_t worldFrames{},applicationState{};
+        std::int32_t sourceRenderOrdinal{-1};
         std::array<int,4> targetState{};
         bool maximumDetail{};
         std::array<bool,5> materialState{};
@@ -187,7 +200,7 @@ struct SceneryResources::PausedView {
 
         auto Values() const noexcept {
             return std::tie(view,target,environment,specular,frontendEnvironment,bindingRevision,
-                mask,renderEggs,worldFrames,applicationState,targetState,maximumDetail,materialState,reflectionBlend,
+                mask,renderEggs,worldFrames,applicationState,sourceRenderOrdinal,targetState,maximumDetail,materialState,reflectionBlend,
                 environmentMatrix,cameraMatrix,eye,forward,viewScales,sun,ambient,sunlightDirection,
                 sunlightColor,ambientSearchLimit);
         }
@@ -197,6 +210,7 @@ struct SceneryResources::PausedView {
     } inputs;
     std::vector<const LightGroup*> lightGroups;
     std::vector<EcstasyDrawCommand> commands;
+    std::vector<std::shared_ptr<const EcstasyDrawTransformBlock>> transformOwners;
     std::uint64_t alphaGroups{};
     std::int32_t zone{};
     SceneryNativeRenderStatistics statistics;
@@ -210,6 +224,10 @@ struct SceneryResources::SectionStorage {
     // track flip. Decode the physical render matrix once at track load;
     // facade billboards remain camera-facing and are evaluated each view.
     std::vector<std::array<float,16>> staticRenderFrames;
+    // Exact34027 addresses are physical spawners. Their initial scenery
+    // matrix can later be replaced by a moving WorldObject and must not
+    // become an immutable airborne obstacle at the initial position.
+    std::vector<std::uint8_t> physicalSpawners;
     // XY footprint of the actual level-0 model, cached at load time;
     // no borrowed geometry pointer survives a resource reload.
     std::vector<std::array<float,4>> staticFineFootprints;
@@ -229,9 +247,18 @@ struct SceneryResources::SectionStorage {
     std::vector<uint8_t> header;
 };
 
+const std::array<float,16>* SceneryResources::StaticRenderFrame(const ScenerySection& section,std::size_t instance) const noexcept
+{
+    if(section.number>=sectionStorageByNumber_.size())return nullptr;
+    const auto* storage=sectionStorageByNumber_[section.number];
+    if(!storage || &storage->native!=&section || instance>=storage->staticRenderFrames.size() ||
+        storage->physicalSpawners[instance])return nullptr;
+    return &storage->staticRenderFrames[instance];
+}
+
 SceneryResources::SceneryResources(const std::vector<std::uint8_t>& bundle,
-    EditorMarkerResources& modelResources,bool reverse)
-    :models_(&modelResources)
+    EditorMarkerResources& modelResources,bool reverse,bool importedTrack,const NativeTrackWorldFrame& frame)
+    :worldFrame_(frame),importedTrack_(importedTrack),models_(&modelResources)
 {
     // Only physical spawners receive InitSmokeables basis preparation.
     // Other scenery can intentionally contain scale. Collect addresses
@@ -274,6 +301,7 @@ SceneryResources::SceneryResources(const std::vector<std::uint8_t>& bundle,
                             std::memcpy(&zone->polygon[vertex][axis],&bits,4);
                             if (vertex<polygon)Require(std::isfinite(zone->polygon[vertex][axis]),"VisibleZone polygon is not finite");
                         }
+                    for(auto& point:zone->polygon)frame.Point(point);
                     auto* node=zone.get();node->previous=native_.lastVisibleZone;
                     if (node->previous)node->previous->next=node;
                     else native_.firstVisibleZone=node;
@@ -337,6 +365,20 @@ SceneryResources::SceneryResources(const std::vector<std::uint8_t>& bundle,
                 Require(instance.modelIndex>=0 && static_cast<size_t>(instance.modelIndex)<storage->models.size(),
                     "Scenery instance has an invalid model index");
                 for(int lane=0;lane<9;++lane)instance.rotation[lane]=sceneryHalf(data+28+lane*2);
+                if(frame.reflectLegacyY) {
+                    const auto low=instance.minimum[1];
+                    Require(low!=INT16_MIN && instance.maximum[1]!=INT16_MIN,
+                        "Reflected scenery bounds exceed their signed native domain");
+                    instance.minimum[1]=static_cast<int16_t>(-static_cast<int32_t>(instance.maximum[1]));
+                    instance.maximum[1]=static_cast<int16_t>(-static_cast<int32_t>(low));
+                    frame.Point(instance.position);
+                    for(unsigned column=0;column<3;++column)for(unsigned row=0;row<3;++row)
+                        if((column==1)!=(row==1)) {
+                            auto& value=instance.rotation[column*3+row];
+                            Require(value!=INT16_MIN,"Reflected scenery basis exceeds signed native domain");
+                            value=static_cast<int16_t>(-static_cast<int32_t>(value));
+                        }
+                }
             }
             section.models=storage->models.data();section.modelCount=storage->models.size();
             section.instances=storage->instances.data();section.instanceCount=storage->instances.size();
@@ -353,6 +395,7 @@ SceneryResources::SceneryResources(const std::vector<std::uint8_t>& bundle,
                         node.minimum[axis]=static_cast<float>(sceneryHalf(data+axis*2));
                         node.maximum[axis]=static_cast<float>(sceneryHalf(data+(axis+3)*2));
                     }
+                    frame.Bounds(node.minimum.data(),node.maximum.data());
                     node.count=sceneryHalf(data+12);
                     for(std::size_t child=0;child<node.children.size();++child)
                         node.children[child]=sceneryHalf(data+14+child*2);
@@ -363,10 +406,13 @@ SceneryResources::SceneryResources(const std::vector<std::uint8_t>& bundle,
             // LoaderScenery performs the reverse flip before the track-load
             // completion calls InitSmokeables. Finalize that same generation
             // before either matrix or footprint cache is created.
+            storage->physicalSpawners.resize(storage->instances.size());
             for(std::size_t index=0;index<storage->instances.size();++index)
                 if(smokeableInstances.count({static_cast<std::int32_t>(section.number),
-                    static_cast<std::int32_t>(index)}))
+                    static_cast<std::int32_t>(index)})) {
+                    storage->physicalSpawners[index]=1;
                     sceneryNormalizeSmokeableRotation(storage->instances[index].rotation);
+                }
             // Cache only invariant native transforms; do not reuse a pose
             // for a camera-facing billboard or a source view-only Z offset.
             storage->staticRenderFrames.resize(storage->instances.size());
@@ -429,6 +475,176 @@ SceneryResources::~SceneryResources()
     native_.firstVisibleZone=native_.lastVisibleZone=nullptr;
 }
 
+void SceneryResources::BindSourceStartLines(const TrackScenarioData& track,TerrainTopology& terrain)
+{
+    sourceStartLines_.clear();sourceStartLineVertices_=sourceStartLineMissingGround_=0;
+    sourceTerrain_=importedTrack_ && terrain.importedBoundaryOrderCount ? &terrain:nullptr;
+    sourceCompetingOwners_.fill(0);
+    if(sourceTerrain_) {
+        std::uint64_t selected=0;
+        for(std::size_t ordinal=0;ordinal<terrain.importedBoundaryOrderCount;++ordinal) {
+            const auto compartment=terrain.importedBoundaryOrder[ordinal];
+            Require(compartment<64,"Source scenery order exceeds explicit owner bitset");
+            selected|=std::uint64_t{1}<<compartment;
+        }
+        for(const auto* section:loadedSections_)for(std::size_t model=0;model<section->modelCount;++model) {
+            const auto* solid=section->models[model].levels[0].solid;if(!solid || !solid->geometry)continue;
+            for(const auto& strip:solid->geometry->strips)if(strip.pcTrack && strip.pcTrack->sourceCompartment<64) {
+                const auto& sourceStrip=*strip.pcTrack;const auto owner=sourceStrip.sourceCompartment;
+                for(const auto aliases:sourceStrip.overlapOwners)
+                    sourceCompetingOwners_[owner]|=aliases&selected&~(std::uint64_t{1}<<owner);
+            }
+        }
+        // Adjacent source compartments deliberately render together. Shared
+        // triangles alone do not make them mutually exclusive variants.
+        const auto count=terrain.importedBoundaryOrderCount;
+        for(std::size_t ordinal=0;ordinal<count;++ordinal) {
+            const std::uint32_t owners[]{terrain.importedBoundaryOrder[(ordinal+count-1)%count],
+                terrain.importedBoundaryOrder[ordinal],terrain.importedBoundaryOrder[(ordinal+1)%count]};
+            for(const auto owner:owners)for(const auto other:owners)
+                sourceCompetingOwners_[owner]&=~(std::uint64_t{1}<<other);
+        }
+    }
+    const auto* info=track.CurrentInfo();if(!info || !info->nativeAddonFlags)return;
+    const auto& catalogue=track.Catalog();
+    for(std::size_t index=0;index<catalogue.sourceMarkerCount;++index) {
+        const auto& marker=catalogue.sourceMarkers[index];
+        if(marker.sourceKind!=5 || marker.tree!=-1 || marker.event!=-1)continue;
+        SourceStartLine line;std::copy_n(marker.position,3,line.position.begin());
+        TerrainSurface query{};terrainSurfaceInitialize(&query,&terrain);
+        struct Retire {TerrainSurface& surface;~Retire(){terrainSurfaceDispose(&surface);}} retire{query};
+        const auto sample=[&](std::array<float,3>& point,bool fresh) {
+            if(fresh)terrainSurfaceReset(&query);
+            float p[4]{point[0],point[1],point[2],0};bool found=false;
+            const auto height=terrainSurfaceElevation(&query,p,nullptr,nullptr,&found);
+            if(found)point[2]=height;return found;
+        };
+        if(!sample(line.position,true))continue;
+        // Source quaternion_matrix's five explicit intermediate stores,
+        // followed by load_start_line's four graphics/physics Z sign flips.
+        const double x=marker.quaternion[0],y=marker.quaternion[1],z=marker.quaternion[2],w=marker.quaternion[3];
+        const double xx=2*x*x,yy=2*y*y,zz=2*z*z,xy=2*y*x,zw=2*w*z;
+        const float xz=float(2*z*x),xw=float(2*w*x),yz=float(2*z*y),yw=float(2*w*y),diagonal=float(1-xx);
+        float r[9]{float(1-yy-zz),float(xy-zw),float(yw+xz),float(zw+xy),float(1-xx-zz),float(yz-xw),
+            float(xz-yw),float(yz+xw),float(double(diagonal)-yy)};
+        for(const auto i:{2,5,6,7})r[i]=-r[i];
+        const auto transform=[&](const std::array<float,3>& local) {
+            std::array<float,3> pc{};
+            for(std::size_t a=0;a<3;++a)pc[a]=float(double(local[0])*r[a]+double(local[1])*r[3+a]+double(local[2])*r[6+a]);
+            std::array<float,3> offset{{-pc[2],-pc[0],pc[1]}};worldFrame_.Vector(offset.data());
+            return std::array<float,3>{{line.position[0]+offset[0],line.position[1]+offset[1],line.position[2]+offset[2]}};
+        };
+        std::array<float,3> step{{-r[2]*1.5f,-r[0]*1.5f,r[1]*1.5f}};worldFrame_.Vector(step.data());
+        float positive=0,negative=0;auto point=line.position;
+        for(unsigned count=0;count<20;++count){if(!sample(point,false))break;positive+=1.5f;for(unsigned a=0;a<3;++a)point[a]+=step[a];}
+        point=line.position;terrainSurfaceReset(&query);
+        for(unsigned count=0;count<20;++count){if(!sample(point,false))break;negative-=1.5f;for(unsigned a=0;a<3;++a)point[a]-=step[a];}
+        const float span=std::fabs(positive-negative);if(!(span>4))continue;
+        const auto cells=static_cast<std::size_t>((double(span)-4)*0.666666686534881591796875);
+        Require(cells<=37,"Source start-line probing exceeded its original20-step bounds");
+        float localX=negative+2;
+        const auto beginPacket=[&] {
+            EditorMarkerSolidGeometry::Strip packet;packet.flags=0x4000u;packet.textureIndex=-1;
+            packet.pcTrack=std::make_shared<EditorMarkerSolidGeometry::PcTrackStrip>();auto& state=*packet.pcTrack;
+            state.technique=5;state.uvCount=0;state.alphaCompare=0;state.depthCompare=4;state.depthWrite=0;
+            state.sourceBlend=5;state.destinationBlend=6;state.blendEnabled=true;state.textureEnabled=false;
+            for(auto& sampler:state.samplers)sampler={1,1,2,2,2,0,1,0};
+            line.packets.push_back(std::move(packet));
+        };
+        const auto quad=[&](const std::array<std::array<float,3>,4>& corners,std::uint32_t argb) {
+            if(line.packets.empty() || line.packets.back().positions.size()==48)beginPacket();
+            auto& packet=line.packets.back();const auto first=packet.positions.size();
+            for(const auto offset:{0u,1u,3u,4u})packet.drawDisableMask|=std::uint64_t(1)<<(first+offset);
+            const std::array<std::uint8_t,4> color{{std::uint8_t(argb>>16),std::uint8_t(argb>>8),std::uint8_t(argb),std::uint8_t(argb>>24)}};
+            for(const auto v:{0u,1u,2u,2u,0u,3u}) {
+                packet.positions.push_back(corners[v]);packet.textureCoordinates.push_back({});packet.colors.push_back(0);
+                packet.sourceColors.push_back(color);packet.pcTrack->extraUv.push_back({});++sourceStartLineVertices_;
+            }
+        };
+        const auto corner=[&](float across,float ahead) {
+            auto p=transform({{across,0,ahead}});if(!sample(p,true))++sourceStartLineMissingGround_;
+            p[2]+=0.04f;return p;
+        };
+        for(std::size_t cell=0;cell<cells;++cell) {
+            const float next=localX+1.5f;
+            quad({{corner(localX,1.5f),corner(next,1.5f),corner(next,0),corner(localX,0)}},cell&1?0x4fffffffu:0x9f0f0f1fu);
+            quad({{corner(localX,-1.5f),corner(next,-1.5f),corner(next,0),corner(localX,0)}},cell&1?0x9f0f0f1fu:0x4fffffffu);
+            localX=next;
+        }
+        for(auto& packet:line.packets){packet.PrepareNativeTopology();packet.StampNativeVertexRevision();}
+        if(!line.packets.empty())sourceStartLines_.push_back(std::move(line));
+    }
+}
+
+std::size_t SceneryResources::RenderSourceStartLines(const CarCinematicScreen& view,EcstasyFrame& frame) const
+{
+    Require(view.view,"Source start line has no actual camera");std::size_t vertices=0;
+    for(const auto& line:sourceStartLines_) {
+        double squared=0;for(unsigned a=0;a<3;++a){const double d=view.view->current.eye[a]-line.position[a];squared+=d*d;}
+        if(squared>300.0*300.0)continue;
+        for(const auto& packet:line.packets){vertices+=packet.positions.size();frame.RenderSourceGouraud(packet,eMathIdentityMatrix,view);}
+    }
+    return vertices;
+}
+
+std::int32_t SceneryResources::SourceRenderOrdinal(const CarCinematicScreen& view)
+{
+    Require(sourceTerrain_ && view.view && view.id>=0 &&
+        static_cast<std::size_t>(view.id)<sourceRenderOrdinals_.size(),
+        "Source scenery view leaves its retained window owners");
+    TerrainSurface context{};context.topology=sourceTerrain_;
+    context.importedBoundaryOrdinal=sourceRenderOrdinals_[static_cast<std::size_t>(view.id)];
+    const TerrainSurface* followed=nullptr;
+    const CarMovement* followedMovement=nullptr;
+    const Car* followedCar=nullptr;
+    // Main advances only screen.last, the same owner used by RenderMovers.
+    // A world flyby must not inherit a hidden lower P1 camera's occurrence.
+    if(auto* car=carCinematicGetCarToFollow(view.last)) {
+        const auto* movement=car->Movement();
+        if(movement && movement->bindings.environment) {
+            const auto* surface=movement->bindings.environment->contact.terrain;
+            if(surface && surface->topology==sourceTerrain_ && surface->importedBoundaryOrdinal>=0) {
+                followed=surface;followedMovement=movement;followedCar=car;
+            }
+        }
+    }
+    auto& previousCar=sourceRenderCars_[static_cast<std::size_t>(view.id)];
+    if(sourceTerrain_->nativePreparedInputVersion>=62u && previousCar!=followedCar) {
+        // A world flyby's occurrence belongs to its eye. On handover to a
+        // car, start with that body's placed occurrence even if the old eye
+        // shares its compartment ID at a different point in the route.
+        context.importedBoundaryOrdinal=followed?followed->importedBoundaryOrdinal:-1;
+    }
+    previousCar=followedCar;
+    // PC draw_opaque_track follows the player's retained stream occurrence,
+    // including NIS/rear views. A standalone camera query owns its own ordinal.
+    if(followed && sourceTerrain_->nativePreparedInputVersion>=54u && followedMovement->bindings.state) {
+        // PC track_step owns a retained player occurrence independently of
+        // body-ground cache resets. Its director position comes from the
+        // followed car provider, not a tire/height query or the camera eye.
+        if(context.importedBoundaryOrdinal<0)context.importedBoundaryOrdinal=followed->importedBoundaryOrdinal;
+        const auto* state=followedMovement->bindings.state;
+        const auto& location=followedMovement->routeLocation;
+        const float along=location.node?state->velocity[0]*location.direction[0]+state->velocity[1]*location.direction[1]:1.0f;
+        if(!terrainImportedBoundaryAdvance(&context,state->position,along>=-1.0f)) {
+            // Explicit body placement can replace the source occurrence.
+            // Transfer that local window only if it actually contains the
+            // car; ordinary off-road motion retains the existing window.
+            TerrainSurface placed{};placed.topology=sourceTerrain_;
+            placed.importedBoundaryOrdinal=followed->importedBoundaryOrdinal;
+            if(terrainImportedBoundaryAdvance(&placed,state->position,along>=-1.0f))
+                context.importedBoundaryOrdinal=placed.importedBoundaryOrdinal;
+        }
+    }
+    else if(followed)context.importedBoundaryOrdinal=followed->importedBoundaryOrdinal;
+    else terrainImportedBoundaryUpdate(&context,view.view->current.eye,1);
+    Require(context.importedBoundaryOrdinal>=0 &&
+        static_cast<std::size_t>(context.importedBoundaryOrdinal)<sourceTerrain_->importedBoundaryOrderCount,
+        "Source scenery has no actual compartment occurrence");
+    sourceRenderOrdinals_[static_cast<std::size_t>(view.id)]=context.importedBoundaryOrdinal;
+    return context.importedBoundaryOrdinal;
+}
+
 const SceneryVisibleZone* SceneryResources::CollectSections(const CarCinematicScreen& view,
     std::vector<std::int16_t>& output,std::size_t capacity,std::size_t* sourceCount)
 {
@@ -442,7 +658,49 @@ const SceneryVisibleZone* SceneryResources::CollectSections(const CarCinematicSc
             native_.sections[number] && output.size()<capacity)
             output.push_back(static_cast<std::int16_t>(number));
     };
-    if (!zone) {
+    if(sourceTerrain_) {
+        // Original PC race_track_draw.cpp: opaque/surface current, previous,
+        // next; reflections current only; directory always. Native ownership
+        // is the exact ordered PCW1 occurrence, not a nearest section number.
+        const auto ordinal=static_cast<std::size_t>(SourceRenderOrdinal(view));
+        const auto count=sourceTerrain_->importedBoundaryOrderCount;
+        bool forward=true;
+        if(auto* car=carCinematicGetCarToFollow(view.last)) {
+            const auto* movement=car->Movement();
+            const auto* driver=car->Driver();
+            const auto* pose=driver?carDriverCurrentPose(driver,0):nullptr;
+            if(pose && movement && movement->bindings.state) {
+                const auto* heading=movement->bindings.state->orientation;
+                forward=pose->direction[0]*heading[0]+pose->direction[1]*heading[1]>=0;
+            }
+        }
+        const auto append=[&](std::size_t at) {
+            const auto number=static_cast<std::int32_t>(sourceTerrain_->importedBoundaryOrder[at]);
+            if(std::find(output.begin(),output.end(),number)==output.end())put(number);
+        };
+        const bool reflection=view.id>=4 && view.id<10;
+        const auto next=(ordinal+1)%count,previous=(ordinal+count-1)%count;
+        if(!reflection)append(forward?next:previous);
+        append(ordinal);
+        if(!reflection)append(forward?previous:next);
+        if(sourceWorldPathView(view)) {
+            // A real world-space cinematic can see past the player's three
+            // stream occurrences. Borrow only this selected layout's actual
+            // compartments intersecting its captured native frustum. Keep
+            // the current/previous/next prefix and existing surface-alias
+            // priority; never activate other layouts or the complete family.
+            for(std::size_t at=0;at<count;++at) {
+                const auto number=static_cast<std::size_t>(sourceTerrain_->importedBoundaryOrder[at]);
+                if(number>=sectionStorageByNumber_.size())continue;
+                const auto* storage=sectionStorageByNumber_[number];
+                if(!storage || storage->cullNodes.empty())continue;
+                const auto& bounds=storage->cullNodes.front();
+                if(ecstasyClassifySourceBounds(bounds.minimum.data(),bounds.maximum.data(),view.matrices.worldToScreenClip))
+                    append(at);
+            }
+        }
+        for(std::int32_t number=90;number<100;++number)put(number);
+    } else if (!zone) {
         for (std::size_t index=0;index<native_.loadedSectionCount;++index) {
             const auto number=native_.loadedSections[index]->number;
             if (number<100 && output.size()<capacity)output.push_back(static_cast<std::int16_t>(number));
@@ -453,7 +711,11 @@ const SceneryVisibleZone* SceneryResources::CollectSections(const CarCinematicSc
     }
     if(sourceCount)*sourceCount=output.size();
     const float distanceScale=nativeViewDistanceScale(view.id);
-    if(zone && distanceScale>1.0f && output.size()<capacity) {
+    // The PC course's ordered occurrence window selects its active scenery,
+    // including alternative surfaces/closures that can share world space.
+    // A viewing-distance multiplier cannot activate every other occurrence.
+    // Shared geometry may stay resident; only its source-selected owners draw.
+    if(!sourceTerrain_ && zone && distanceScale>1.0f && output.size()<capacity) {
         // Authored PVS is a console draw-distance limit, not a resource-load
         // boundary: every section below is already owned by this live track.
         // Preserve the exact PVS prefix and append nearby physical sections in
@@ -675,11 +937,90 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     const auto camera=view.view->current;
     const auto viewId=view.id;
     const auto sourcePixelScale=view.sourcePixelScale;
+    // PC source draw_opaque_track uses the followed player's retained
+    // compartment occurrence, independently of a distant cinematic camera.
+    // Extra native viewing distance retains unique geometry; only exact
+    // cross-compartment surface aliases need this source ownership decision.
+    std::uint64_t sourceSelectedMask=0,sourceActiveMask=0;
+    std::array<std::uint64_t,64> sourceEarlierOwners{};
+    std::int32_t sourceRenderOrdinal=-1;
+    if(sourceTerrain_) {
+        sourceRenderOrdinal=SourceRenderOrdinal(view);
+        const auto count=sourceTerrain_->importedBoundaryOrderCount;
+        Require(sourceRenderOrdinal>=0 && static_cast<std::size_t>(sourceRenderOrdinal)<count,
+            "Source scenery has no actual compartment occurrence");
+        std::array<std::size_t,64> priority;priority.fill(SIZE_MAX);
+        const auto current=static_cast<std::size_t>(sourceRenderOrdinal);
+        for(std::size_t ordinal=0;ordinal<count;++ordinal) {
+            const auto compartment=sourceTerrain_->importedBoundaryOrder[ordinal];
+            Require(compartment<64,"Source scenery compartment exceeds its explicit bitset");
+            sourceSelectedMask|=std::uint64_t{1}<<compartment;
+            const auto ahead=(ordinal+count-current)%count,behind=(current+count-ordinal)%count;
+            const auto distance=std::min(ahead,behind);
+            priority[compartment]=std::min(priority[compartment],distance*2+(ahead>behind));
+            // Reflection draws source current only. Main/rear/cinematic
+            // draws retain the source current/previous/next triple.
+            if(ordinal==current || (!(viewId>=4 && viewId<10) && distance<=1))
+                sourceActiveMask|=std::uint64_t{1}<<compartment;
+        }
+        for(std::size_t owner=0;owner<64;++owner)for(std::size_t other=0;other<64;++other)
+            if(priority[other]<priority[owner] || (priority[other]==priority[owner] && other<owner))
+                sourceEarlierOwners[owner]|=std::uint64_t{1}<<other;
+    }
     std::array<float,16> worldToScreenClip;
     std::copy_n(view.matrices.worldToScreenClip,16,worldToScreenClip.begin());
     const float distanceScale=nativeViewDistanceScale(view.id);
     nativeRenderStatistics_={};
     auto* resources=models_->resourceRegistry;
+    if(sourceTerrain_ && resources && resources->Lights().sourceTrackFogRegions) {
+        const auto& regions=*resources->Lights().sourceTrackFogRegions;
+        const auto ordinal=static_cast<size_t>(sourceRenderOrdinal);
+        Require(regions.size()==sourceTerrain_->importedBoundaryOrderCount && ordinal<regions.size() &&
+            regions[ordinal].compartment==sourceTerrain_->importedBoundaryOrder[ordinal],
+            "Source fog occurrence belongs to another track layout");
+        const auto& region=regions[ordinal];
+        const std::array<std::array<float,4>,2> target{{region.fog,region.skyFog}};
+        auto& fog=sourceFogViews_[static_cast<size_t>(viewId)];
+        const bool reset=fog.occurrence<0 || worldFrames<fog.lastFrame;
+        if(reset)fog=SourceFogView{};
+        // Source fog::configure/apply uses its authored ramp-frame span.
+        // Native World frames are fixed simulation steps; presentation FPS
+        // and a paused view must not accelerate the transition.
+        const auto steps=reset?int64_t{1}:std::max<int64_t>(0,static_cast<int64_t>(worldFrames)-fog.lastFrame);
+        for(size_t mode=0;mode<2;++mode) {
+            // configure publishes the source color immediately; only its
+            // density and sky scale use race_fog_transition's sine ramp.
+            for(size_t channel=0;channel<3;++channel)fog.current[mode][channel]=target[mode][channel];
+            auto& current=fog.current[mode][3];auto& transition=fog.transition[mode];auto& step=fog.rampFrame[mode];
+            for(int64_t tick=0;tick<steps && region.rampFrames>0;++tick) {
+                if(current==target[mode][3]) {
+                    step=1;transition[1]=transition[2]=0.0f;
+                    break; // Further unchanged steps have the same state.
+                }
+                if(step==region.rampFrames-1) {current=target[mode][3];continue;}
+                if(std::fabs(transition[1])<0.00000000001f) {
+                    transition[0]=current;transition[1]=target[mode][3]-current;
+                    transition[2]=transition[1]/static_cast<float>(region.rampFrames);
+                }
+                float phase=0.0f;
+                if(transition[1]!=0.0f) {
+                    const float position=static_cast<float>(step)*transition[2]+transition[0];
+                    phase=1.0f-(target[mode][3]-position)/transition[1]-0.5f;
+                }
+                const float weight=std::fabs(phase)>0.0f?
+                    (std::sin(phase*3.1415927410125732421875f)+1.0f)*0.5f:0.0f;
+                if(std::fabs(weight*transition[1])>0.0f)current=weight*transition[1]+transition[0];
+                else if(step==region.rampFrames/2)current=0.5f*transition[1]+transition[0];
+                step=static_cast<int32_t>(static_cast<uint32_t>(step)+1u);
+            }
+        }
+        fog.occurrence=sourceRenderOrdinal;fog.lastFrame=worldFrames;
+        frame.sourceViewFog_[static_cast<size_t>(viewId)]=fog.current;
+        frame.sourceViewFog_[static_cast<size_t>(viewId)][0][3]=std::clamp(fog.current[0][3],0.0f,1.2011224031448364f);
+        frame.sourceViewFog_[static_cast<size_t>(viewId)][1][3]=
+            std::clamp(4.0f*fog.current[0][3]*fog.current[1][3],0.0f,1.2011224031448364f);
+        frame.sourceViewFogEnabled_[static_cast<size_t>(viewId)]=true;
+    }
     std::unique_ptr<PausedView>* paused=nullptr;
     std::optional<PausedView::Inputs> pauseInputs;
     const auto start=frame.commands_.size();
@@ -698,6 +1039,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         inputs.bindingRevision=root->bindingRevision;
         inputs.mask=viewMask;inputs.renderEggs=ecstasyCaptureNativeRenderEggState();
         inputs.worldFrames=worldFrames;inputs.applicationState=frame.ApplicationState();
+        inputs.sourceRenderOrdinal=sourceRenderOrdinal;
         inputs.targetState={{view.target->id,view.target->width,view.target->height,view.target->opaqueOnly}};
         inputs.maximumDetail=nativeRenderSettings().maximumDetail;
         inputs.materialState={{frame.zWriteEnabled_,frame.dashboardProjection_,frame.inGameMaterials_,
@@ -717,6 +1059,8 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             if(view.id==1)currentZoneNumber=cached.zone;
             nativeRenderStatistics_=cached.statistics;
             if(!emitGeometry)return;
+            frame.capturedTransformBlocks_.insert(frame.capturedTransformBlocks_.end(),
+                cached.transformOwners.begin(),cached.transformOwners.end());
             frame.commands_.insert(frame.commands_.end(),cached.commands.begin(),cached.commands.end());
             for(auto index=start;index<frame.commands_.size();++index)
                 if(auto& group=frame.commands_[index].alphaGroup)group+=startAlphaGroup;
@@ -760,26 +1104,33 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     auto& draws=drawScratch_;
     auto& chunks=sectionCaptureScratch_;
     auto& preparedLights=lightContextScratch_;
+    auto& groups=sectionGroupScratch_;
     draws.clear();preparedLights.clear();
     struct ClearPreparation {
         std::vector<RenderSectionCapture>& chunks;
         std::vector<std::optional<SceneLightContext>>& lights;
-        std::size_t chunksUsed{};
+        std::vector<RenderSectionGroup>& groups;
+        std::size_t chunksUsed{},groupsUsed{};
         ~ClearPreparation() {
             for(std::size_t index=0;index<chunksUsed;++index) {
                 auto& chunk=chunks[index];
                 chunk.draws.clear();chunk.nodes.clear();chunk.lods={};chunk.visited=0;
             }
             lights.clear();
+            for(std::size_t index=0;index<groupsUsed;++index) {
+                auto& group=groups[index];group.storage=nullptr;
+                group.ordinals.clear();group.nearState.clear();
+            }
         }
-    } clear{chunks,preparedLights};
+    } clear{chunks,preparedLights,groups};
+    const auto classifyBounds=importedTrack_?ecstasyClassifySourceBounds:ecstasyClassifyBounds;
     const auto classify=[&](const std::int16_t* minimum,const std::int16_t* maximum) {
         float lo[3],hi[3];
         for (std::size_t axis=0;axis<3;++axis) {lo[axis]=static_cast<float>(minimum[axis]);hi[axis]=static_cast<float>(maximum[axis]);}
         // SetupSceneryCullInfo10F878 copies eView+0x50, the source
         // CalculateLocalToScreenClip matrix; TreeCull150410 and
         // DrawAScenery14FE84 both consume that retained cull matrix.
-        return ecstasyClassifyBounds(lo,hi,worldToScreenClip.data());
+        return classifyBounds(lo,hi,worldToScreenClip.data());
     };
     // Zone selection is the original owner-side operation: it relinks the
     // PVS list and publishes currentZoneNumber. Workers never visit that list.
@@ -793,7 +1144,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // outside this view. Classify that same root once before deciding whether
     // useful visible work warrants waking the pool; the tree walk reuses the
     // exact result. No PVS list, admission, LOD or near-state rule changes.
-    std::vector<std::int32_t> rootClips(sectionScratch_.size(),0);
+    auto& rootClips=rootClipScratch_;rootClips.assign(sectionScratch_.size(),0);
     for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
         const auto number=sectionScratch_[ordinal];
         const auto& section=*native_.sections[number];
@@ -804,7 +1155,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             section.record34104Count==storage->cullNodes.size(),
             "Scenery cull tree no longer belongs to its loaded section");
         const auto& root=storage->cullNodes.front();
-        const auto clip=ecstasyClassifyBounds(root.minimum.data(),root.maximum.data(),worldToScreenClip.data());
+        const auto clip=classifyBounds(root.minimum.data(),root.maximum.data(),worldToScreenClip.data());
         rootClips[ordinal]=clip;
         if(clip) {
             ++validSections;
@@ -825,6 +1176,25 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             Require(instance.modelIndex>=0 && static_cast<std::size_t>(instance.modelIndex)<section.modelCount,
                 "Scenery instance has no actual model");
             auto& model=section.models[instance.modelIndex];
+            if(importedTrack_ && model.levels[0].solid) {
+                const auto* geometry=model.levels[0].solid->geometry;
+                if(viewId>=4 && viewId<10 && geometry && !geometry->strips.empty()) {
+                    const auto& source=geometry->strips.front().pcTrack;
+                    // PC draw_reflection_layers selects only the original
+                    // opaque/alpha1..5 layers. High-quality LOD layers6..11
+                    // are additive main-view detail, not reflection inputs.
+                    if(source && source->sourceCompartment<64 && source->layer>=6)return;
+                }
+                // These entries are render methods of the imported scene, not
+                // independent PS2 LOD alternatives. Rejecting a small method
+                // can remove a road surface while its adjacent layer remains.
+                const bool identity=(instance.flags&0x200u)!=0;
+                RenderDraw draw{&model.levels[0],storage.staticRenderFrames[index],clip,identity};
+                draw.nativeExtended=extendedSection;
+                if(journalSample)++lods[0];
+                output.push_back(draw);
+                return;
+            }
             const float delta[3]={instance.position[0]-camera.eye[0],instance.position[1]-camera.eye[1],
                 instance.position[2]-camera.eye[2]};
             const float radius=model.radius+4.0f;
@@ -887,7 +1257,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             Require(item.index<section.record34104Count && ++visited<=section.record34104Count,
                 "Scenery culling tree contains an invalid index or repeated cycle");
             const auto& node=storage.cullNodes[item.index];
-            const auto clip=rootNode ? rootClip:item.clip==1 ? ecstasyClassifyBounds(node.minimum.data(),
+            const auto clip=rootNode ? rootClip:item.clip==1 ? classifyBounds(node.minimum.data(),
                 node.maximum.data(),worldToScreenClip.data()):item.clip;
             rootNode=false;
             if(!clip)continue;
@@ -913,13 +1283,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     } else {
         if(chunks.size()<sectionScratch_.size())chunks.resize(sectionScratch_.size());
         clear.chunksUsed=sectionScratch_.size();
-        struct SectionGroup {
-            SectionStorage* storage{};
-            std::vector<std::size_t> ordinals;
-            std::vector<std::uint8_t> nearState;
-        };
-        std::vector<SectionGroup> groups;
-        groups.reserve(sectionScratch_.size());
+        if(groups.size()<sectionScratch_.size())groups.resize(sectionScratch_.size());
         for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
             const auto number=sectionScratch_[ordinal];
             const auto& section=*native_.sections[number];
@@ -930,17 +1294,19 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 chunks[ordinal].visited=1;continue;
             }
             auto* storage=sectionStorageByNumber_[number];
-            auto group=std::find_if(groups.begin(),groups.end(),
-                [storage](const SectionGroup& item){return item.storage==storage;});
-            if(group==groups.end()) {
-                groups.push_back({storage,{},{}});group=std::prev(groups.end());
+            const auto groupEnd=groups.begin()+static_cast<std::ptrdiff_t>(clear.groupsUsed);
+            auto group=std::find_if(groups.begin(),groupEnd,
+                [storage](const RenderSectionGroup& item){return item.storage==storage;});
+            if(group==groupEnd) {
+                group=groups.begin()+static_cast<std::ptrdiff_t>(clear.groupsUsed++);
+                group->storage=storage;
                 if(viewId==1)group->nearState=storage->nearDetailState;
             }
             // Repeated PVS sections stay in one job and see the same evolving
             // local hysteresis. Each occurrence keeps its source output slot.
             group->ordinals.push_back(ordinal);
         }
-        RunNativeSceneJobs(groups.size(),[&](std::size_t groupIndex) {
+        RunNativeSceneJobs(clear.groupsUsed,[&](std::size_t groupIndex) {
             auto& group=groups[groupIndex];
             for(const auto ordinal:group.ordinals) {
                 auto& chunk=chunks[ordinal];
@@ -950,8 +1316,10 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         },2);
         // Every reader drains before this ordered owner commit. Each real
         // section has one hysteresis writer even for repeated PVS entries.
-        if(viewId==1)for(auto& group:groups)
+        if(viewId==1)for(std::size_t index=0;index<clear.groupsUsed;++index) {
+            auto& group=groups[index];
             std::copy(group.nearState.begin(),group.nearState.end(),group.storage->nearDetailState.begin());
+        }
         for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
             auto& chunk=chunks[ordinal];
             if(journalSample) {
@@ -1007,6 +1375,41 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         }
         draws.resize(output);
     }
+    // Native leaves retain their original traversal order. Imported PC
+    // scenery instead uses its actual RenderMethod layer/program sequence.
+    // PC race_track_draw first draws LOD+opaque for each next/current/previous
+    // compartment, then each compartment's surfaces in that same live order.
+    // Static exporter module order is not the active PCW/pass context.
+    const auto importedOrder=[](const RenderDraw& draw)->const EditorMarkerSolidGeometry::PcTrackStrip* {
+        if(!draw.model || !draw.model->solid || !draw.model->solid->geometry)return nullptr;
+        const auto& strips=draw.model->solid->geometry->strips;
+        return !strips.empty() && strips.front().pcTrack ? strips.front().pcTrack.get():nullptr;
+    };
+    std::array<std::size_t,64> sourceSectionOrder{};sourceSectionOrder.fill(SIZE_MAX);
+    for(std::size_t index=0;index<sectionScratch_.size();++index) {
+        const auto number=sectionScratch_[index];
+        if(number>=0 && number<64)sourceSectionOrder[static_cast<std::size_t>(number)]=index;
+    }
+    const auto sourceDrawOrder=[&](const EditorMarkerSolidGeometry::PcTrackStrip& source) {
+        const bool compartment=source.sourceCompartment<sourceSectionOrder.size();
+        const bool opaque=source.layer==0 || source.layer==6;
+        const auto section=compartment?sourceSectionOrder[source.sourceCompartment]:std::size_t(0);
+        Require(!compartment || section!=SIZE_MAX,"Source draw has no selected compartment order");
+        // Directory methods retain their existing authored ordering after the
+        // compartment surface pass. Within a source layer/program, stable
+        // sorting retains every original strip and instance tie.
+        return std::array<std::size_t,4>{{compartment?(opaque?0u:1u):2u,section,
+            compartment && opaque?(source.layer==6?0u:1u):0u,source.order}};
+    };
+    for(auto first=draws.begin();first!=draws.end();) {
+        if(!importedOrder(*first)){++first;continue;}
+        auto last=first;while(last!=draws.end() && importedOrder(*last))++last;
+        std::stable_sort(first,last,[&](const RenderDraw& a,const RenderDraw& b) {
+            return sourceTerrain_?sourceDrawOrder(*importedOrder(a))<sourceDrawOrder(*importedOrder(b)):
+                importedOrder(a)->order<importedOrder(b)->order;
+        });
+        first=last;
+    }
     if(!emitGeometry) {
         // Visibility and the near-LOD history above are sampled at each
         // logical step, even when this step cannot be presented. Retain the
@@ -1024,6 +1427,13 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // StuffScenery publishes in the exact leaf traversal order. Fully inside
     // entries set eModel flag4; intersecting entries use strip-level culling.
     std::optional<SceneLightContext> worldContext;
+    const EcstasyDrawTransform* worldTransform=nullptr;
+    const auto prepareWorldContext=[&](const float matrix[16]) {
+        if(worldContext)return;
+        Require(resources,"Scenery light context lost its canonical resource registry");
+        worldContext=frame.SetupWorldLightContext(*resources,view);
+        worldTransform=frame.CaptureTransform(matrix,view,&*worldContext);
+    };
     const auto cpus=NativeSceneEffectiveHardwareConcurrency();
     const bool prepareInParallel=draws.size()>=128 && cpus>1;
     if(prepareInParallel) {
@@ -1066,7 +1476,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         if(draw.identity || (draw.model->solid && (draw.model->solid->renderFlags&0x1c0u))) {
             Require(resources,"Scenery light context lost its canonical resource registry");
             if(draw.identity) {
-                if(!worldContext)worldContext=frame.SetupWorldLightContext(*resources,view);
+                if(!worldContext)prepareWorldContext(draw.matrix.data());
                 context=&*worldContext;
             } else {
                 // PAL150F9C calls elSetupLightContext for IsLit models;
@@ -1083,8 +1493,29 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 }
             }
         }
+        const auto commandStart=target.commands_.size();
         target.RenderModel(*draw.model,draw.matrix.data(),view,draw.clip==2 ? 4u:0u,1.0f,worldFrames,context,
-            nullptr,true,prepared);
+            nullptr,true,prepared,draw.identity ? worldTransform:nullptr);
+        for(auto index=commandStart;index<target.commands_.size();++index) {
+            auto& command=target.commands_[index];
+            if(!command.strip || !command.strip->pcTrack)continue;
+            const auto& track=*command.strip->pcTrack;
+            if(track.overlapOwners.empty() && track.footprintOwners.empty())continue;
+            Require(sourceTerrain_ && track.sourceCompartment<64 &&
+                (track.overlapOwners.empty() || track.overlapOwners.size()==command.strip->positions.size()) &&
+                (track.footprintOwners.empty() || track.footprintOwners.size()==command.strip->positions.size()),
+                "Source surface aliases lost their view/strip owner");
+            const auto own=std::uint64_t{1}<<track.sourceCompartment;
+            Require(sourceSelectedMask&own,"Source surface belongs to an unselected course compartment");
+            if(sourceActiveMask&own)continue;
+            for(std::size_t triangle=2;triangle<command.strip->positions.size();++triangle) {
+                const auto aliases=track.overlapOwners.empty()?0:track.overlapOwners[triangle]&sourceSelectedMask;
+                const auto footprint=track.footprintOwners.empty()?0:track.footprintOwners[triangle];
+                if((aliases&sourceActiveMask) || (aliases&sourceEarlierOwners[track.sourceCompartment]) ||
+                    (footprint&sourceActiveMask&sourceCompetingOwners_[track.sourceCompartment]))
+                    command.pcTrackDisableMask|=std::uint64_t{1}<<triangle;
+            }
+        }
     };
 
     for(std::size_t first=0;first<draws.size();) {
@@ -1098,20 +1529,27 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         auto last=first;
         std::size_t stripCount=0;
         bool needsWorldContext=false;
+        std::size_t worldDrawIndex=first;
         while(last<draws.size()) {
             const auto& prepared=stripVisibilityScratch_[last];
             if(!prepared.solid || prepared.solid!=draws[last].model->solid)break;
             for(const auto& run:prepared.strips)stripCount+=run.count;
-            needsWorldContext|=draws[last].identity && !prepared.strips.empty();
+            if(draws[last].identity && !prepared.strips.empty()) {
+                needsWorldContext=true;worldDrawIndex=last;
+            }
             ++last;
         }
-        if(last-first<64 || stripCount<1024) {
+        // Budget by useful strip work, not a fixed CPU cap. Small views must
+        // not wake a large pool to move a few cache-resident command pages;
+        // sufficiently large ranges can use every CPU available to the process.
+        const auto captureWorkers=std::min<std::size_t>(cpus,stripCount/2048u+(stripCount%2048u!=0));
+        if(last-first<16 || captureWorkers<2) {
             while(first<last)captureDraw(frame,first++);
             continue;
         }
         if(needsWorldContext && !worldContext) {
             Require(resources,"Scenery light context lost its canonical resource registry");
-            worldContext=frame.SetupWorldLightContext(*resources,view);
+            prepareWorldContext(draws[worldDrawIndex].matrix.data());
         }
         EcstasyFrame::StaticTextureIndex textures;
         std::unordered_set<const EditorMarkerSolidGeometry*> geometries;
@@ -1125,7 +1563,19 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 if(inserted)entry->second=textureInfoForDescriptor(binding.texture);
             }
         }
-        const auto workers=std::min<std::size_t>(cpus,(last-first+31u)/32u);
+        // Balance actual visible strip work, rather than equal numbers of
+        // instances. A detailed car/building must not serialize one worker
+        // while workers assigned many tiny placements have already finished.
+        auto& ranges=frame.sceneryCaptureRanges_;ranges.clear();
+        const auto shares=captureWorkers*4u;
+        const auto budget=std::max<std::size_t>(256,stripCount/shares+(stripCount%shares!=0));
+        std::size_t rangeFirst=first,rangeWork=0;
+        for(auto index=first;index<last;++index) {
+            for(const auto& run:stripVisibilityScratch_[index].strips)rangeWork+=run.count;
+            if(rangeWork>=budget) {ranges.emplace_back(rangeFirst,index+1);rangeFirst=index+1;rangeWork=0;}
+        }
+        if(rangeFirst<last)ranges.emplace_back(rangeFirst,last);
+        const auto workers=ranges.size();
         auto& scratch=frame.sceneryCaptureScratch_;
         while(scratch.size()<workers)scratch.push_back(std::make_unique<EcstasyFrame>());
         for(std::size_t index=0;index<workers;++index) {
@@ -1153,19 +1603,20 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         };
         try {
             RunNativeSceneJobs(workers,[&](std::size_t job) {
-                const auto begin=first+(last-first)*job/workers;
-                const auto end=first+(last-first)*(job+1)/workers;
+                const auto begin=ranges[job].first;
+                const auto end=ranges[job].second;
                 for(auto index=begin;index<end;++index)captureDraw(*scratch[job],index);
-            },2,static_cast<unsigned>(workers));
+            },2,static_cast<unsigned>(captureWorkers));
             std::size_t produced=0;
             for(std::size_t index=0;index<workers;++index)produced+=scratch[index]->commands_.size();
             frame.commands_.reserve(frame.commands_.size()+produced);
             for(std::size_t index=0;index<workers;++index) {
                 auto& worker=*scratch[index];
-                for(auto& command:worker.commands_) {
-                    if(command.alphaGroup)command.alphaGroup+=frame.nextAlphaGroup_;
-                    frame.commands_.push_back(std::move(command));
-                }
+                // Retain once per snapshot block, never once per strip.
+                frame.capturedTransformBlocks_.insert(frame.capturedTransformBlocks_.end(),
+                    worker.capturedTransformBlocks_.begin(),worker.capturedTransformBlocks_.end());
+                for(auto& command:worker.commands_)if(command.alphaGroup)command.alphaGroup+=frame.nextAlphaGroup_;
+                frame.commands_.insert(frame.commands_.end(),worker.commands_.begin(),worker.commands_.end());
                 frame.nextAlphaGroup_+=worker.nextAlphaGroup_;
             }
         } catch(...) {release();throw;}
@@ -1184,6 +1635,15 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             cached.inputs=*pauseInputs;
             cached.lightGroups=resources->Lights().Groups();
             cached.commands.assign(frame.commands_.begin()+start,frame.commands_.end());
+            cached.transformOwners.clear();
+            std::unordered_set<const EcstasyDrawTransform*> referencedTransforms;
+            for(const auto& command:cached.commands)if(command.transform)referencedTransforms.insert(command.transform);
+            for(const auto& owner:frame.capturedTransformBlocks_) {
+                bool referenced=false;
+                for(const auto& transform:owner->transforms)referenced|=referencedTransforms.erase(&transform)!=0;
+                if(referenced)cached.transformOwners.push_back(owner);
+            }
+            Require(referencedTransforms.empty(),"Paused scenery lost a captured transform owner");
             for(auto& command:cached.commands)if(command.alphaGroup)command.alphaGroup-=startAlphaGroup;
             cached.alphaGroups=frame.nextAlphaGroup_-startAlphaGroup;
             cached.zone=currentZoneNumber;
@@ -1195,7 +1655,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         const auto written=std::snprintf(detail,sizeof(detail),
             "view=%d world_frame=%d eye=(%.3f,%.3f,%.3f) forward=(%.4f,%.4f,%.4f) "
             "fov=%.3f source_focal=%.3f output_focal=%.3f pvs_zone=%d pvs_fallback=%d "
-            "loaded_sections=%zu selected_sections=%zu candidate_instances=%zu tree_nodes=%zu "
+            "source_window_ordinal=%d loaded_sections=%zu selected_sections=%zu candidate_instances=%zu tree_nodes=%zu "
             "visible_instances=%zu lod=(%zu,%zu,%zu) commands=%zu sections=",
             view.id,worldFrames,static_cast<double>(camera.eye[0]),static_cast<double>(camera.eye[1]),
             static_cast<double>(camera.eye[2]),static_cast<double>(camera.forward[0]),
@@ -1203,7 +1663,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             static_cast<double>(view.fieldOfViewDegrees),static_cast<double>(view.sourcePixelScale),
             static_cast<double>(view.pixelScale),
             selectedZone?static_cast<std::int32_t>(selectedZone->authoredParameters[0]):-1,
-            selectedZone?0:1,native_.loadedSectionCount,sectionScratch_.size(),journalInstances,journalNodes,
+            selectedZone || sourceTerrain_?0:1,sourceRenderOrdinal,native_.loadedSectionCount,sectionScratch_.size(),journalInstances,journalNodes,
             draws.size(),journalLods[0],journalLods[1],journalLods[2],frame.Commands().size()-commandBegin);
         auto used=written>0 ? std::min(static_cast<std::size_t>(written),sizeof(detail)-1):0;
         for(const auto number:sectionScratch_) {

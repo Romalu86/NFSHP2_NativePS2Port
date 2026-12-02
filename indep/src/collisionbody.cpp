@@ -11,12 +11,18 @@
 #include "indep/inc/Collision.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/World.hpp"
+#include "bware/inc/bWare.hpp"
 
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
 #include <new>
+#include <algorithm>
+#include <vector>
+#include <cmath>
+#include <cstdio>
+#include <iterator>
 
 // PAL InitCollision21E5C8 creates an expandable32-slot bSlotPool.
 // Malloc258158..258178 expands by (32>>2)+1 without moving live slots.
@@ -25,9 +31,79 @@ struct CollisionImpactBlock {
     CollisionImpact impacts[(32>>2)+1]{};
 };
 
+// Explicit PC import storage. Published physical owners never move when a
+// denser imported mesh outgrows the initial PAL pools. Growth follows the
+// original bSlotPool quarter-plus-one allocation rule, not a gameplay limit.
+struct CollisionPairBlock {CollisionPairBlock* next{};CollisionPair slots[(256>>2)+1]{};};
+struct CollisionContactBlock {CollisionContactBlock* next{};CollisionQueuedContact slots[(48>>2)+1]{};};
+struct CollisionTerrainBlock {CollisionTerrainBlock* next{};CollisionTerrainShape slots[(160>>2)+1]{};};
+
+size_t collisionSystemTerrainSlotCount(const CollisionSystem* system)
+{return system->terrainCapacity+system->terrainExtraCapacity;}
+CollisionTerrainShape* collisionSystemTerrainSlot(CollisionSystem* system,size_t index)
+{
+    if(index<system->terrainCapacity)return &system->terrainShapes[index];
+    index-=system->terrainCapacity;
+    for(auto* block=system->terrainBlocks;block;block=block->next) {
+        if(index<std::size(block->slots))return &block->slots[index];
+        index-=std::size(block->slots);
+    }
+    return nullptr;
+}
+size_t collisionSystemPairSlotCount(const CollisionSystem* system)
+{return system->pairCapacity+system->pairExtraCapacity;}
+size_t collisionSystemContactSlotCount(const CollisionSystem* system)
+{return system->contactCapacity+system->contactExtraCapacity;}
+
+void collisionSystemEnableImportedStorage(CollisionSystem* system)
+{
+    if(system && system->space)system->space->importedStorage=true;
+}
+
+int32_t collisionSpaceEnsureIdCapacity(CollisionSpace* space,int32_t requested)
+{
+    if(!space || requested<0)return 0;
+    if(requested<=space->ids.size)return 1;
+    // Shape IDs and native snapshot transfers are signed16, independent of
+    // pointer size. Reject an unrepresentable owner before any publication.
+    if(!space->importedStorage || requested>32767)return 0;
+    const int32_t old=space->ids.size;
+    const int32_t count=std::max(requested,std::min(32767,old+(old>>2)+1));
+    auto byId=space->byId;byId.resize(count,nullptr);
+    auto occupied=space->occupied;occupied.resize((count+7)/8,0);
+    std::vector<uint8_t> bits((static_cast<size_t>(count)*count+7)/8,0);
+    // Repack only on actual growth. Original206 masks keep their exact
+    // stride; no quadratic maximum-sized bitmap is reserved at startup.
+    for(int32_t first=0;first<old;++first)for(int32_t second=0;second<old;++second) {
+        const size_t before=static_cast<size_t>(first)*old+second;
+        if(space->pairBits[before>>3]&(1u<<(before&7))) {
+            const size_t after=static_cast<size_t>(first)*count+second;
+            bits[after>>3]|=static_cast<uint8_t>(1u<<(after&7));
+        }
+    }
+    std::vector<CollisionParticipant*> participants;
+    if(space->collisionSystem){participants=space->collisionSystem->participants;participants.resize(count,nullptr);}
+    space->byId.swap(byId);space->occupied.swap(occupied);space->pairBits.swap(bits);
+    if(space->collisionSystem)space->collisionSystem->participants.swap(participants);
+    space->ids.size=count;space->ids.occupied=space->occupied.data();
+    return 1;
+}
+
+static CollisionTerrainShape* freeTerrainSlot(CollisionSystem* system)
+{
+    for(size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+        auto* slot=collisionSystemTerrainSlot(system,i);if(!slot->occupied)return slot;
+    }
+    if(!system->space->importedStorage)return nullptr;
+    auto** tail=&system->terrainBlocks;while(*tail)tail=&(*tail)->next;
+    auto* block=new(std::nothrow) CollisionTerrainBlock{};if(!block)return nullptr;
+    *tail=block;system->terrainExtraCapacity+=std::size(block->slots);
+    return &block->slots[0];
+}
+
 CollisionShape* collisionBodyById(const CollisionSpace* space, int16_t id)
 {
-    if (!space || id < 0 || id >= COLLISION_ID_COUNT) return nullptr;
+    if (!space || id < 0 || id >= space->ids.size) return nullptr;
     return space->byId[id];
 }
 
@@ -49,6 +125,8 @@ void collisionIdRelease(CollisionIdPool* pool, int32_t id)
 
 int32_t collisionIdAcquire(CollisionIdPool* pool)
 {
+    if(pool->nextFree>=pool->size && pool->owner)
+        collisionSpaceEnsureIdCapacity(pool->owner,pool->size+1);
     const int32_t id = pool->nextFree;
     if (id >= pool->size) return -1;
     collisionIdMark(pool, id);
@@ -117,18 +195,85 @@ static const float* frameOf(const CollisionShape* shape)
     return shape->bodyMode ? shape->body->motion.orientation : shape->vehicle.orientation;
 }
 
+// Native failure diagnostics only. Distinguish the original candidate/cache
+// limits from the imported finite-face pool; never turn a missing contact
+// into a successful collision step or change the source limits here.
+static CollisionSystemResult terrainCapacityFailure(CollisionSystem* system,const char* stage,
+    const CollisionShape* shape,const TerrainTopology* topology,size_t requested,size_t capacity)
+{
+    size_t ground=0,edges=0,finite=0,cache=0;
+    for(size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+        const auto& t=*collisionSystemTerrainSlot(system,i);if(!t.occupied)continue;
+        if(t.participant.importedFiniteFace)++finite;
+        else if(t.importedOwner)++edges;
+        else ++ground;
+    }
+    if(topology)for(size_t i=0;i<topology->cacheCapacity;++i)if(topology->cache[i].occupied)++cache;
+    const float* position=shape ? positionOf(shape):nullptr;
+    char detail[768]{};
+    std::snprintf(detail,sizeof(detail),
+        "stage=%s shape=%d label=%s position=(%.6f,%.6f,%.6f) requested=%zu limit=%zu terrain=%zu/%zu ground=%zu edges=%zu finite=%zu cache=%zu/%zu",
+        stage,shape?shape->id:-1,shape?shape->label:"none",
+        position?position[0]:0.0f,position?position[1]:0.0f,position?position[2]:0.0f,
+        requested,capacity,ground+edges+finite,collisionSystemTerrainSlotCount(system),ground,edges,finite,
+        cache,topology?topology->cacheCapacity:0);
+    hp2::platform::RecordSessionEvent("collision.terrain_capacity",detail);
+    std::fprintf(stderr,"COLLISION_TERRAIN_CAPACITY %s\n",detail);
+    return system->result=COLLISION_SYSTEM_TERRAIN_CAPACITY;
+}
+
+static constexpr uint32_t kImportedFiniteFaceTag=0x80000000u;
+static bool importedSweptBounds(const CollisionShape* shape,float minimum[3],float maximum[3]);
+
+static bool importedTerrainPairAllows(const CollisionParticipant* first,const CollisionParticipant* second)
+{
+    const auto* fixed=first->importedFiniteFace?first:second->importedFiniteFace?second:nullptr;
+    if(fixed) {
+        const auto* moving=fixed==first?second:first;
+        if(moving->importedFiniteFace || !moving->shape->active || !moving->terrain ||
+           moving->terrain->topology!=fixed->importedFiniteTopology)return false;
+        float minimum[3],maximum[3];
+        return importedSweptBounds(moving->shape,minimum,maximum) &&
+            terrainImportedFiniteFaceAllows(moving->terrain,fixed->importedFiniteFace,minimum,maximum);
+    }
+    fixed=first->shape->kind==3 && first->polygon?first:
+        second->shape->kind==3 && second->polygon?second:nullptr;
+    if(!fixed)return true;
+    // Both terrain constructors embed shape first and bind this exact
+    // participant. A resident polygon can have been admitted by a different
+    // car/floor; the global XY broadphase must not bypass source admission.
+    static_assert(offsetof(CollisionTerrainShape,shape)==0,"Terrain shape lost its embedded collision owner");
+    const auto* terrain=reinterpret_cast<const CollisionTerrainShape*>(fixed->shape);
+    const auto* topology=terrain->topology;
+    if(!topology || !topology->importedGroundCount || topology->nativePreparedInputVersion<51u)return true;
+    const auto* moving=fixed==first?second:first;
+    if(&terrain->participant!=fixed || !terrain->occupied || terrain->polygon!=fixed->polygon ||
+       !moving->shape->active || !moving->terrain || moving->terrain->topology!=topology)return false;
+    if(fixed->polygon->encoded)return terrainImportedLayerAllows(moving->terrain,fixed->polygon);
+    if(terrain->importedOwner!=moving->shape || terrain->importedEdgeIndex>=topology->importedEdgeCount)return false;
+    const auto& edge=topology->importedEdges[terrain->importedEdgeIndex];
+    const auto layer=moving->terrain->importedGroundLayer;
+    if(layer && (edge.sourceFlags&15u) && layer!=(edge.sourceFlags&15u))return false;
+    float minimum[3],maximum[3];
+    return importedSweptBounds(moving->shape,minimum,maximum) &&
+        terrainImportedBoundaryEdgeAllows(moving->terrain,&edge,minimum,maximum);
+}
+
 void collisionSpaceInitialize(CollisionSpace* space)
 {
-    memset(space, 0, sizeof(*space));
+    *space=CollisionSpace{};
     space->root.next = space->root.previous = &space->root;
     space->ids.size = COLLISION_ID_COUNT;
-    space->ids.occupied = space->occupied;
+    space->byId.assign(COLLISION_ID_COUNT,nullptr);
+    space->occupied.assign((COLLISION_ID_COUNT+7)/8,0);
+    space->pairBits.assign(COLLISION_PAIR_BYTES,0);
+    space->ids.occupied = space->occupied.data();space->ids.owner=space;
 }
 
 uint32_t collisionPairMask(const CollisionSpace* space, const CollisionShape* first, const CollisionShape* second)
 {
     if (first->id < 0 || second->id < 0) return 0;
-    const int32_t bit = first->id * COLLISION_ID_COUNT + second->id;
+    const size_t bit = static_cast<size_t>(first->id) * space->ids.size + second->id;
     return space->pairBits[bit >> 3] & (1u << (bit & 7));
 }
 
@@ -149,7 +294,7 @@ CollisionShape* collisionShapeInitialize(CollisionSpace* space, CollisionShape* 
     space->root.next->previous = shape;
     space->root.next = shape;
     shape->minimum[0] = shape->minimum[1] = shape->maximum[0] = shape->maximum[1] = -9999999.0f;
-    shape->locks = shape->contactCount = shape->pairCount = shape->dirty = 0;
+    shape->locks=0;shape->contactCount=0;shape->pairCount=0;shape->dirty=0;
     return shape;
 }
 
@@ -388,7 +533,7 @@ static const CarCollisionPolicy unboundCarPolicy={1,1};
 static void changePairMask(CollisionSystem* system, const CollisionShape* first,
                             const CollisionShape* second, int present)
 {
-    const int32_t bit=first->id*COLLISION_ID_COUNT+second->id;
+    const size_t bit=static_cast<size_t>(first->id)*system->space->ids.size+second->id;
     const uint8_t mask=(uint8_t)(1u<<(bit&7));
     if (present) system->space->pairBits[bit>>3]|=mask;
     else system->space->pairBits[bit>>3]&=(uint8_t)~mask;
@@ -400,11 +545,12 @@ void collisionSystemInitialize(CollisionSystem* system, CollisionSpace* space,
                                CollisionImpact* impacts, size_t impactCapacity,
                                const CollisionSolverTuning* tuning)
 {
-    memset(system,0,sizeof(*system));
+    *system=CollisionSystem{};
     memset(pairs,0,pairCapacity*sizeof(*pairs));
     memset(contacts,0,contactCapacity*sizeof(*contacts));
     memset(impacts,0,impactCapacity*sizeof(*impacts));
     system->space=space;
+    system->participants.assign(space->ids.size,nullptr);space->collisionSystem=system;
     system->pairs=pairs;system->pairCapacity=pairCapacity;
     system->contacts=contacts;system->contactCapacity=contactCapacity;
     system->impacts=impacts;system->impactCapacity=impactCapacity;
@@ -451,7 +597,7 @@ CollisionSystemResult collisionCarShapeInitialize(CollisionSystem* system, Colli
 CollisionSystemResult collisionSystemBind(CollisionSystem* system, CollisionParticipant* participant)
 {
     const int32_t id=participant->shape->id;
-    if (id<0 || id>=COLLISION_ID_COUNT) return COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
+    if (id<0 || id>=system->space->ids.size) return COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
     if (participant->movement) {
         if (!participant->movement->initialized || participant->movement->result!=CAR_MOVEMENT_OK)
             return COLLISION_SYSTEM_MISSING_OWNER;
@@ -607,12 +753,24 @@ float collisionParticipantImpulseFraction(const CollisionParticipant* participan
     return 1.0f;
 }
 
-CollisionPair* collisionPairCreate(CollisionSystem* system, CollisionParticipant* first, CollisionParticipant* second)
+static CollisionPair* collisionPairAllocateRetained(CollisionSystem* system,CollisionParticipant* first,CollisionParticipant* second)
 {
-    size_t slot=0;
-    while (slot<system->pairCapacity && system->pairs[slot].occupied) ++slot;
-    if (slot==system->pairCapacity) {system->result=COLLISION_SYSTEM_PAIR_CAPACITY;return NULL;}
-    CollisionPair* pair=&system->pairs[slot];
+    if((first->shape->kind==3 && first->polygon && !first->polygon->encoded &&
+        first->importedTerrainOwner && first->importedTerrainOwner!=second->shape) ||
+       (second->shape->kind==3 && second->polygon && !second->polygon->encoded &&
+        second->importedTerrainOwner && second->importedTerrainOwner!=first->shape))return NULL;
+    CollisionPair* pair=nullptr;
+    for(size_t slot=0;slot<system->pairCapacity;++slot)if(!system->pairs[slot].occupied){pair=&system->pairs[slot];break;}
+    auto** tail=&system->pairBlocks;
+    while(!pair && *tail) {
+        for(auto& slot:(*tail)->slots)if(!slot.occupied){pair=&slot;break;}
+        tail=&(*tail)->next;
+    }
+    if(!pair && system->space->importedStorage) {
+        auto* block=new(std::nothrow) CollisionPairBlock{};
+        if(block){*tail=block;system->pairExtraCapacity+=std::size(block->slots);pair=&block->slots[0];}
+    }
+    if(!pair){system->result=COLLISION_SYSTEM_PAIR_CAPACITY;return nullptr;}
     memset(pair,0,sizeof(*pair));
     collisionWitnessInitialize(&pair->witness,first->shape->geometry,second->shape->geometry);
     pair->first=first;pair->second=second;pair->occupied=1;
@@ -624,6 +782,12 @@ CollisionPair* collisionPairCreate(CollisionSystem* system, CollisionParticipant
     return pair;
 }
 
+CollisionPair* collisionPairCreate(CollisionSystem* system,CollisionParticipant* first,CollisionParticipant* second)
+{
+    if(!importedTerrainPairAllows(first,second))return nullptr;
+    return collisionPairAllocateRetained(system,first,second);
+}
+
 void collisionPairDestroy(CollisionSystem* system, CollisionPair* pair)
 {
     collisionSystemRemoveImpact(system,pair);
@@ -633,15 +797,17 @@ void collisionPairDestroy(CollisionSystem* system, CollisionPair* pair)
     changePairMask(system,pair->second->shape,pair->first->shape,0);
     CollisionParticipant* owners[2]={pair->first,pair->second};
     for (int side=0;side<2;++side) if (owners[side]->polygon && !owners[side]->shape->pairCount) {
-        for (size_t index=0;index<system->terrainCapacity;++index)
-            if (&system->terrainShapes[index].participant==owners[side])
-                collisionTerrainShapeDispose(system,&system->terrainShapes[index]);
+        for (size_t index=0;index<collisionSystemTerrainSlotCount(system);++index) {
+            auto* terrain=collisionSystemTerrainSlot(system,index);
+            if (&terrain->participant==owners[side])collisionTerrainShapeDispose(system,terrain);
+        }
     }
     pair->occupied=0;
 }
 
 int32_t collisionPairObsolete(const CollisionSystem* system, const CollisionPair* pair)
 {
+    if(!importedTerrainPairAllows(pair->first,pair->second))return 1;
     if (pair->impact) return 0;
     const CollisionShape* first=pair->first->shape;
     const CollisionShape* second=pair->second->shape;
@@ -652,6 +818,7 @@ int32_t collisionPairObsolete(const CollisionSystem* system, const CollisionPair
 
 void collisionPairQueueContact(CollisionSystem* system, CollisionPair* pair)
 {
+    if(!importedTerrainPairAllows(pair->first,pair->second))return;
     if (!collisionParticipantEligible(system,pair->first) || !collisionParticipantEligible(system,pair->second)) return;
     CollisionShape* first=pair->first->shape;
     CollisionShape* second=pair->second->shape;
@@ -679,10 +846,18 @@ void collisionPairQueueContact(CollisionSystem* system, CollisionPair* pair)
             owners[side]->carState->lastCollisionTimeTicks=system->nowTicks;
         owners[side]->carState->collisionTicks=system->nowTicks;
     }
-    size_t slot=0;
-    while (slot<system->contactCapacity && system->contacts[slot].occupied) ++slot;
-    if (slot==system->contactCapacity) {system->result=COLLISION_SYSTEM_CONTACT_CAPACITY;return;}
-    CollisionQueuedContact* contact=&system->contacts[slot];
+    CollisionQueuedContact* contact=nullptr;
+    for(size_t slot=0;slot<system->contactCapacity;++slot)if(!system->contacts[slot].occupied){contact=&system->contacts[slot];break;}
+    auto** tail=&system->contactBlocks;
+    while(!contact && *tail) {
+        for(auto& slot:(*tail)->slots)if(!slot.occupied){contact=&slot;break;}
+        tail=&(*tail)->next;
+    }
+    if(!contact && system->space->importedStorage) {
+        auto* block=new(std::nothrow) CollisionContactBlock{};
+        if(block){*tail=block;system->contactExtraCapacity+=std::size(block->slots);contact=&block->slots[0];}
+    }
+    if(!contact){system->result=COLLISION_SYSTEM_CONTACT_CAPACITY;return;}
     contact->view.first=first;contact->view.second=second;contact->pair=pair;
     contact->view.time=collisionContactFindTime(system,contact);
     contact->createdFrame=system->frame;contact->occupied=1;
@@ -717,6 +892,8 @@ CollisionImpact* collisionPairImpact(CollisionSystem* system, CollisionPair* pai
     return pair->impact;
 }
 
+static bool importedSweptBounds(const CollisionShape* shape,float minimum[3],float maximum[3]);
+
 void collisionSystemFindPairs(CollisionSystem* system, CollisionParticipant* participant)
 {
     if (!collisionParticipantEligible(system,participant)) return;
@@ -735,7 +912,18 @@ void collisionSystemFindPairs(CollisionSystem* system, CollisionParticipant* par
                 && !collisionPairMask(system->space,shape,other)) {
             CollisionParticipant* partner=collisionObjectParticipant(system,other);
             if (partner && collisionParticipantEligible(system,partner)) {
-                if (other->kind==2) partner=collisionBreakablePromote(system,partner);
+                if (other->kind==2) {
+                    const auto* placement=partner->placement;
+                    if(placement && placement->sourcePlacementOrientation) {
+                        float minimum[3],maximum[3];
+                        if(!importedSweptBounds(shape,minimum,maximum) ||
+                           placement->staticMaximumZ<minimum[2] || maximum[2]<placement->staticMinimumZ) {
+                            other=next;
+                            continue;
+                        }
+                    }
+                    partner=collisionBreakablePromote(system,partner);
+                }
                 if (partner && collisionShapesOverlap(shape,partner->shape,0.0f))
                     collisionPairCreate(system,participant,partner);
             }
@@ -759,7 +947,7 @@ void collisionSystemDispose(CollisionSystem* system)
         CollisionObjectRegistry* registry=system->objects;
         // Concrete munitions embed their own physical base, outside the
         // generic32-slot pool. The actual collision ID map sees both owners.
-        for (size_t id=0;id<COLLISION_ID_COUNT;++id) {
+        for (size_t id=0;id<system->participants.size();++id) {
             CollisionParticipant* participant=system->participants[id];
             if (participant && participant->breakable)
                 collisionBreakableDestroy(system,participant->breakable);
@@ -778,8 +966,14 @@ void collisionSystemDispose(CollisionSystem* system)
         registry->effectCount=0;
         collisionObjectRegistryDisposeStorage(registry);
     }
-    for (size_t i=0;i<system->terrainCapacity;++i)
-        if (system->terrainShapes[i].occupied) collisionTerrainShapeDispose(system,&system->terrainShapes[i]);
+    for (size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+        auto* terrain=collisionSystemTerrainSlot(system,i);
+        if(terrain->occupied)collisionTerrainShapeDispose(system,terrain);
+    }
+    while(system->terrainBlocks){auto* block=system->terrainBlocks;system->terrainBlocks=block->next;delete block;}
+    while(system->pairBlocks){auto* block=system->pairBlocks;system->pairBlocks=block->next;delete block;}
+    while(system->contactBlocks){auto* block=system->contactBlocks;system->contactBlocks=block->next;delete block;}
+    system->terrainExtraCapacity=system->pairExtraCapacity=system->contactExtraCapacity=0;
     CollisionShape* shape=system->space->root.next;
     while (shape!=&system->space->root) {
         CollisionShape* next=shape->next;
@@ -803,6 +997,7 @@ void collisionSystemDispose(CollisionSystem* system)
     }
     system->space->root.next=system->space->root.previous=&system->space->root;
     system->space->maximumWidth=0.0f;
+    system->space->collisionSystem=nullptr;
     system->world=NULL;system->randomState=NULL;system->objects=NULL;
     system->terrainEffects=NULL;
     system->terrainShapes=NULL;system->terrainCapacity=0;
@@ -833,7 +1028,7 @@ CollisionSystemResult collisionTerrainShapeInitialize(CollisionSystem* system,
         return COLLISION_SYSTEM_MISSING_OWNER;
     // Both the ordinary terrain broadphase and replay restoration create
     // static bodies. Never overwrite another live shape during restoration.
-    if (id < 0 || id >= COLLISION_ID_COUNT || system->space->byId[id] || system->participants[id])
+    if (id < 0 || id >= system->space->ids.size || system->space->byId[id] || system->participants[id])
         return COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
     memset(terrain,0,sizeof(*terrain));
     terrain->topology=topology;
@@ -843,7 +1038,7 @@ CollisionSystemResult collisionTerrainShapeInitialize(CollisionSystem* system,
         // decoded-polygon cache can be exhausted on wide, busy tracks; an
         // unsuccessful static body must not consume one of the 206 IDs.
         collisionIdRelease(&system->space->ids,id);
-        return COLLISION_SYSTEM_TERRAIN_CAPACITY;
+        return terrainCapacityFailure(system,"polygon_cache",nullptr,topology,topology->cacheCapacity+1,topology->cacheCapacity);
     }
     collisionShapeInitialize(system->space,&terrain->shape,id,3);
     collisionGeometryBind(&terrain->geometry,terrain->vertices,4,terrain->edges,4,
@@ -871,38 +1066,219 @@ CollisionSystemResult collisionTerrainShapeInitialize(CollisionSystem* system,
 void collisionTerrainShapeDispose(CollisionSystem* system, CollisionTerrainShape* terrain)
 {
     CollisionShape* shape=&terrain->shape;
+    // Imported finite receivers are temporary broadphase owners. Retire
+    // their width through the same existing operation as a Car destructor,
+    // before unlinking the shape; otherwise a departed wide receiver leaves
+    // an ever-retained search range. The original stock path is unchanged.
+    if(system->space->importedStorage)collisionSpaceUpdateWidth(system->space,shape,0.0f);
     shape->previous->next=shape->next;
     shape->next->previous=shape->previous;
     collisionIdRelease(&system->space->ids,shape->id);
     system->space->byId[shape->id]=NULL;
     system->participants[shape->id]=NULL;
     --system->space->shapeCount;
-    terrainTopologyRelease(terrain->topology,terrain->polygon);
+    if(!terrain->importedOwner && !terrain->participant.importedFiniteFace)terrainTopologyRelease(terrain->topology,terrain->polygon);
     terrain->occupied=0;
+}
+
+static bool importedSweptBounds(const CollisionShape* shape,float minimum[3],float maximum[3])
+{
+    if(!shape || !shape->geometry || shape->geometry->vertexCount<=0)return false;
+    for(int a=0;a<3;++a){minimum[a]=INFINITY;maximum[a]=-INFINITY;}
+    const float* frames[2]={frameOf(shape),shape->previousFrame};
+    const float* positions[2]={positionOf(shape),shape->previousPosition};
+    const int samples=shape->previousPosition[3]==1.0f?2:1;
+    for(int sample=0;sample<samples;++sample)for(int i=0;i<shape->geometry->vertexCount;++i) {
+        const auto* v=shape->geometry->vertices[i].vector;const auto* m=frames[sample];
+        for(int a=0;a<3;++a) {
+            const float p=((m[a]*v[0]+m[4+a]*v[1])+m[8+a]*v[2])+positions[sample][a];
+            if(!std::isfinite(p))return false;
+            minimum[a]=std::min(minimum[a],p);maximum[a]=std::max(maximum[a],p);
+        }
+    }
+    return true;
+}
+
+static CollisionSystemResult importedTerrainInitialize(CollisionSystem* system,CollisionTerrainShape* terrain,
+    TerrainTopology* topology,const TerrainPolygon& polygon,CollisionShape* owner,uint32_t edgeIndex,int32_t id,
+    const TerrainImportedFiniteFace* finiteFace=nullptr)
+{
+    if(id<0 || id>=system->space->ids.size || system->space->byId[id])return COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
+    *terrain={};terrain->topology=topology;terrain->importedOwner=owner;terrain->importedEdgeIndex=edgeIndex;
+    terrain->importedPolygon=polygon;terrain->polygon=&terrain->importedPolygon;
+    collisionShapeInitialize(system->space,&terrain->shape,id,3);
+    collisionGeometryBind(&terrain->geometry,terrain->vertices,4,terrain->edges,4,terrain->faces,2,terrain->planes,32);
+    collisionGeometryFromTerrainPolygon(&terrain->geometry,terrain->polygon,origin);
+    terrain->shape.geometry=&terrain->geometry;terrain->shape.vehicle.position=(float*)origin;
+    terrain->shape.vehicle.velocity=(float*)origin;terrain->shape.vehicle.orientation=(float*)identity;
+    terrain->shape.resourceData=terrain->polygon;terrain->shape.active=0;
+    terrain->participant.shape=&terrain->shape;terrain->participant.polygon=terrain->polygon;
+    terrain->participant.importedTerrainOwner=owner;terrain->participant.importedFiniteFace=finiteFace;
+    terrain->participant.importedFiniteTopology=finiteFace?topology:nullptr;terrain->occupied=1;
+    collisionShapeSetBounds(system->space,&terrain->shape,polygon.minimum,polygon.maximum);
+    const auto result=collisionSystemBind(system,&terrain->participant);
+    if(result!=COLLISION_SYSTEM_OK)collisionTerrainShapeDispose(system,terrain);
+    return result;
+}
+
+static void importedTerrainRetire(CollisionSystem* system,CollisionTerrainShape* terrain)
+{
+    for(auto* pair=system->pairRoot.next;pair!=&system->pairRoot;) {
+        auto* next=pair->next;
+        if(pair->first==&terrain->participant || pair->second==&terrain->participant)collisionPairDestroy(system,pair);
+        pair=next;
+    }
+    if(terrain->occupied)collisionTerrainShapeDispose(system,terrain);
+}
+
+void collisionSystemPrepareImportedTerrain(CollisionSystem* system)
+{
+    if(!system || !system->space)return;
+    for(size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+        auto& terrain=*collisionSystemTerrainSlot(system,i);if(!terrain.occupied || !terrain.importedOwner)continue;
+        if(system->contactRoot.next!=&system->contactRoot){system->result=COLLISION_SYSTEM_OWNER_FAILURE;return;}
+        float minimum[3],maximum[3];TerrainPolygon clipped{};
+        if(!importedSweptBounds(terrain.importedOwner,minimum,maximum) ||
+           !terrainImportedEdgeClip(&terrain.topology->importedEdges[terrain.importedEdgeIndex],minimum[2],maximum[2],&clipped)) {
+            importedTerrainRetire(system,&terrain);continue;
+        }
+        const auto* owner=system->participants[terrain.importedOwner->id];
+        const auto& edge=terrain.topology->importedEdges[terrain.importedEdgeIndex];
+        if(!owner || owner->shape!=terrain.importedOwner || !owner->terrain ||
+            (terrain.topology->nativePreparedInputVersion>=51u &&
+             (owner->terrain->topology!=terrain.topology ||
+              (owner->terrain->importedGroundLayer && (edge.sourceFlags&15u) &&
+               owner->terrain->importedGroundLayer!=(edge.sourceFlags&15u)))) ||
+            !terrainImportedBoundaryEdgeAllows(owner->terrain,&edge,minimum,maximum)) {
+            importedTerrainRetire(system,&terrain);continue;
+        }
+        if(clipped.vertices[0][2]==terrain.importedPolygon.vertices[0][2] &&
+           clipped.vertices[2][2]==terrain.importedPolygon.vertices[2][2])continue;
+        // The prior queue is empty. This per-body geometry stays at the same
+        // address, and no old feature witness survives its clipped Z change.
+        terrain.importedPolygon=clipped;
+        collisionGeometryFromTerrainPolygon(&terrain.geometry,terrain.polygon,origin);
+        for(auto* pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next)
+            if(pair->first==&terrain.participant || pair->second==&terrain.participant)
+                collisionWitnessInitialize(&pair->witness,pair->first->shape->geometry,pair->second->shape->geometry);
+    }
+}
+
+static void findImportedTerrainPairs(CollisionSystem* system,CollisionParticipant* participant)
+{
+    auto* surface=participant->terrain;auto* topology=surface->topology;
+    if(!topology->importedEdgeCount)return;
+    float minimum[3],maximum[3];
+    if(!importedSweptBounds(participant->shape,minimum,maximum)){system->result=COLLISION_SYSTEM_MISSING_OWNER;return;}
+    if(surface->topology->importedBoundaryOrderCount && surface->importedBoundaryOrdinal<0)
+        terrainImportedBoundaryUpdate(surface,positionOf(participant->shape),surface->importedBoundaryForward!=0);
+    const auto count=terrainImportedEdgesCollect(topology,minimum,maximum,nullptr,0);
+    std::vector<uint32_t> indices(count);
+    if(terrainImportedEdgesCollect(topology,minimum,maximum,indices.data(),indices.size())!=count) {
+        system->result=COLLISION_SYSTEM_OWNER_FAILURE;return;
+    }
+    const uint32_t layer=surface->importedGroundLayer;
+    for(const auto index:indices) {
+        const auto& edge=topology->importedEdges[index];if(layer && (edge.sourceFlags&15u) && layer!=(edge.sourceFlags&15u))continue;
+        if(!terrainImportedBoundaryEdgeAllows(surface,&edge,minimum,maximum))continue;
+        bool exists=false;for(size_t slot=0;slot<collisionSystemTerrainSlotCount(system);++slot) {
+            const auto& t=*collisionSystemTerrainSlot(system,slot);
+            if(!t.occupied || t.participant.importedFiniteFace || t.importedOwner!=participant->shape)continue;
+            if(t.importedEdgeIndex==index){exists=true;break;}
+            // Adjacent source compartments can author the same wall. Keep
+            // every ownership record, but admit its identical physical plane
+            // only once for this body after all source activation tests.
+            const auto& previous=topology->importedEdges[t.importedEdgeIndex];
+            if(previous.materialIndex==edge.materialIndex &&
+                std::equal(previous.first,previous.first+3,edge.first) &&
+                std::equal(previous.second,previous.second+3,edge.second) &&
+                std::equal(previous.inward,previous.inward+3,edge.inward)){exists=true;break;}
+        }
+        if(exists)continue;
+        const auto* position=positionOf(participant->shape);
+        const float now=(position[0]-edge.first[0])*edge.inward[0]+(position[1]-edge.first[1])*edge.inward[1];
+        const float before=participant->shape->previousPosition[3]==1.0f?
+            (participant->shape->previousPosition[0]-edge.first[0])*edge.inward[0]+(participant->shape->previousPosition[1]-edge.first[1])*edge.inward[1]:now;
+        if(now<0.0f && before<0.0f)continue; // Directed source boundary: entry from outside is permitted.
+        TerrainPolygon clipped{};if(!terrainImportedEdgeClip(&edge,minimum[2],maximum[2],&clipped))continue;
+        if(!collisionShapeCrossesPlane(participant->shape,clipped.plane,clipped.plane[3]))continue;
+        auto* terrain=freeTerrainSlot(system);
+        if(!terrain){terrainCapacityFailure(system,"imported_edges",participant->shape,topology,collisionSystemTerrainSlotCount(system)+1,collisionSystemTerrainSlotCount(system));return;}
+        const auto id=collisionIdAcquire(&system->space->ids);
+        if(id<0){system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;return;}
+        const auto result=importedTerrainInitialize(system,terrain,topology,clipped,participant->shape,index,id);
+        if(result!=COLLISION_SYSTEM_OK){system->result=result;return;}
+        if(!collisionPairCreate(system,participant,&terrain->participant))return;
+    }
+}
+
+static void findImportedFiniteTerrainPairs(CollisionSystem* system,CollisionParticipant* participant)
+{
+    auto* surface=participant->terrain;auto* topology=surface->topology;
+    if(!topology->importedFiniteFaceCount)return;
+    float minimum[3],maximum[3];
+    if(!importedSweptBounds(participant->shape,minimum,maximum)){system->result=COLLISION_SYSTEM_MISSING_OWNER;return;}
+    const auto count=terrainImportedFiniteFacesCollect(topology,minimum,maximum,nullptr,0);
+    std::vector<uint32_t> indices(count);
+    if(terrainImportedFiniteFacesCollect(topology,minimum,maximum,indices.data(),indices.size())!=count) {
+        system->result=COLLISION_SYSTEM_OWNER_FAILURE;return;
+    }
+    for(const auto index:indices) {
+        const auto& face=topology->importedFiniteFaces[index];
+        if(!terrainImportedFiniteFaceAllows(surface,&face,minimum,maximum) ||
+            !collisionShapeCrossesPlane(participant->shape,face.polygon.plane,face.polygon.plane[3]))continue;
+        CollisionTerrainShape* terrain=nullptr;
+        for(size_t slot=0;slot<collisionSystemTerrainSlotCount(system);++slot) {
+            auto& candidate=*collisionSystemTerrainSlot(system,slot);
+            if(candidate.occupied && candidate.participant.importedFiniteFace==&face && candidate.topology==topology) {
+                terrain=&candidate;break;
+            }
+        }
+        if(!terrain) {
+            terrain=freeTerrainSlot(system);
+            if(!terrain){terrainCapacityFailure(system,"imported_finite_faces",participant->shape,topology,collisionSystemTerrainSlotCount(system)+1,collisionSystemTerrainSlotCount(system));return;}
+            const auto id=collisionIdAcquire(&system->space->ids);
+            if(id<0){system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;return;}
+            const auto result=importedTerrainInitialize(system,terrain,topology,face.polygon,nullptr,kImportedFiniteFaceTag|index,id,&face);
+            if(result!=COLLISION_SYSTEM_OK){system->result=result;return;}
+            terrain->participant.importedFiniteFace=&face;terrain->participant.importedFiniteTopology=topology;
+        }
+        if(!collisionPairMask(system->space,participant->shape,&terrain->shape) &&
+            !collisionPairCreate(system,participant,&terrain->participant))return;
+    }
 }
 
 void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipant* participant)
 {
     if (!participant->terrain) return;
-    TerrainPolygon* candidates[48];
+    TerrainPolygon* nativeCandidates[48];
+    std::vector<TerrainPolygon*> importedCandidates;
     size_t count=0;
     TerrainSurface* surface=participant->terrain;
+    const bool imported=surface->topology->importedGroundCount!=0;
+    if(imported){collisionSystemEnableImportedStorage(system);importedCandidates.reserve(surface->polygonCount);}
     CollisionShape* shape=participant->shape;
     for (size_t index=0;index<surface->polygonCount;++index) {
         TerrainPolygon* polygon=surface->polygons[index];
+        if(!terrainImportedLayerAllows(surface,polygon))continue;
         // The original candidate predicate is (not resident && XY overlap &&
         // crosses plane). Only check the resident terrain owner for polygons
         // inside the moving shape's XY interval. On wide tracks this avoids
         // scanning the fixed terrain cache for every distant polygon, while
-        // preserving the source's polygon order, 48-entry limit and contacts.
+        // preserving the source's polygon order. Only imported meshes use
+        // a growable candidate list; stock retains its first48 selection.
         if (!vectorBoundsOverlaps2(shape->minimum,shape->maximum,polygon->minimum,polygon->maximum)) continue;
         int exists=0;
-        for (size_t current=0;current<system->terrainCapacity;++current)
-            if (system->terrainShapes[current].occupied && system->terrainShapes[current].polygon==polygon) exists=1;
+        for (size_t current=0;current<collisionSystemTerrainSlotCount(system);++current) {
+            const auto* slot=collisionSystemTerrainSlot(system,current);
+            if(slot->occupied && slot->polygon==polygon)exists=1;
+        }
         if (exists) continue;
         if (!collisionShapeCrossesPlane(shape,polygon->plane,polygon->plane[3])) continue;
-        if (count<48) candidates[count++]=polygon;
+        if(imported){importedCandidates.push_back(polygon);++count;}
+        else if (count<48) nativeCandidates[count++]=polygon;
     }
+    auto** candidates=imported?importedCandidates.data():nativeCandidates;
     /* Cache allocation order is not resource order. Match the source's stable
      * encoded-polygon ordering before creating native owners. */
     for (size_t i=1;i<count;++i) {
@@ -912,18 +1288,21 @@ void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipa
         candidates[j]=value;
     }
     for (size_t i=0;i<count;++i) {
-        size_t slot=0;
-        while (slot<system->terrainCapacity && system->terrainShapes[slot].occupied) ++slot;
-        if (slot==system->terrainCapacity) {system->result=COLLISION_SYSTEM_TERRAIN_CAPACITY;return;}
+        auto* terrain=freeTerrainSlot(system);
+        if (!terrain) {terrainCapacityFailure(system,"ground_shapes",shape,surface->topology,collisionSystemTerrainSlotCount(system)+1,collisionSystemTerrainSlotCount(system));return;}
         const int32_t id=collisionIdAcquire(&system->space->ids);
         if (id<0) {system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;return;}
-        const CollisionSystemResult result=collisionTerrainShapeInitialize(system,&system->terrainShapes[slot],
+        const CollisionSystemResult result=collisionTerrainShapeInitialize(system,terrain,
                                                                            surface->topology,candidates[i],id);
         if (result!=COLLISION_SYSTEM_OK) {system->result=result;return;}
     }
+    findImportedTerrainPairs(system,participant);
+    if(system->result==COLLISION_SYSTEM_OK)findImportedFiniteTerrainPairs(system,participant);
 }
 
 #include "indep/inc/CarInfo.hpp"
+#include "indep/inc/Ecstasy.hpp"
+#include "indep/inc/Flags.hpp"
 #include "indep/inc/Timer.hpp"
 #include "bware/inc/bWare.hpp"
 #include <cstdio>
@@ -964,8 +1343,33 @@ CarCollisionBody::CarCollisionBody(CollisionSystem& system,Car& car,VehicleState
             // These are the six actual PAL GP9134..9148 constants. The
             // missing-resource branch really allocates this primitive.
             fallback_=std::make_unique<CollisionBox>();
-            const float maximum[3]={2.1649999618530273f,0.9710000157356262f,0.6240000128746033f};
-            const float minimum[3]={-2.2170000076293945f,-0.9710000157356262f,-0.20000000298023224f};
+            float maximum[3]={2.1649999618530273f,0.9710000157356262f,0.6240000128746033f};
+            float minimum[3]={-2.2170000076293945f,-0.9710000157356262f,-0.20000000298023224f};
+            if(type.originalModelCode<0 && type.bodyCategory==2 && IsRestoredTrafficModel(type.modelCode) &&
+                (applicationNativeGameplay.restoreCutTraffic || applicationNativeGameplay.trafficVehicles)) {
+                // Explicit PC restored-content adaptation, not a PAL branch:
+                // these optional unused traffic bodies have no authored CV.
+                // Keep the existing native box, but size it from the retained
+                // source body instead of the unrelated sports-car primitive.
+                Require(system.world,"Restored traffic collision has no canonical World resource owner");
+                const auto* render=WorldCarBindings(*system.world).render;
+                Require(render && render->resources,"Restored traffic collision has no canonical model registry");
+                EditorMarkerModel body{};
+                struct ReleaseBody {EditorMarkerModel& model;~ReleaseBody(){editorMarkerModelDispose(&model);}} release{body};
+                const auto key=hashString((type.baseName+"_A").c_str());
+                editorMarkerModelInitialize(&body,&render->resources->Models(),key);
+                Require(body.solid && body.key==key && body.solid->geometry,
+                    "Restored traffic collision has no loaded source body solid");
+                // Body rendering/culling uses these eSolid bounds directly;
+                // its separate pivot is not applied to the body mesh. Apply
+                // the same COM translation as an authored CV's Recenter.
+                editorMarkerModelBounds(&body,minimum,maximum);
+                for(unsigned axis=0;axis<3;++axis) {
+                    Require(isfinite(minimum[axis]) && isfinite(maximum[axis]) && minimum[axis]<maximum[axis] &&
+                        isfinite(type.centerOfMass[axis]),"Restored traffic body bounds are invalid");
+                    minimum[axis]-=type.centerOfMass[axis];maximum[axis]-=type.centerOfMass[axis];
+                }
+            }
             collisionBoxInitialize(fallback_.get(),maximum,minimum);
             shape_.geometry=&fallback_->geometry;
         }
@@ -1007,6 +1411,9 @@ CarCollisionBody::~CarCollisionBody()
 void collisionShapeSnapshot(CollisionShape* shape,ReplaySnapshot* snapshot)
 {
     if (!shape || !snapshot) {if(snapshot)snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;}
+    if(shape->id>=COLLISION_ID_COUNT && (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<18)) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+    }
     uint8_t flags=static_cast<uint8_t>(shape->locks+(static_cast<uint8_t>(shape->dirty)<<4));
     replaySnapshotMoveData(snapshot,&flags,1,1,0);
     if (snapshot->restoring && snapshot->result==REPLAY_SNAPSHOT_OK) {
@@ -1029,7 +1436,29 @@ void collisionDynamicShapeSnapshot(CollisionParticipant* participant,ReplaySnaps
     replaySnapshotBeginSection(snapshot,&shape,"DynamicCollisionBody");
     collisionShapeSnapshot(&shape,snapshot);
     replaySnapshotMoveInteger(snapshot,&shape.bodyMode,1);
-    if(snapshot->recording || snapshot->restoring)terrainSurfaceReset(participant->terrain);
+    if(snapshot->recording || snapshot->restoring) {
+        // Native cache invalidation must not erase the authored PC contact
+        // layer: it separates stacked roads even when lastGround is retired.
+        auto& surface=*participant->terrain;
+        auto importedLayer=surface.importedGroundLayer;
+        auto boundaryOrdinal=surface.importedBoundaryOrdinal;
+        auto boundaryForward=surface.importedBoundaryForward;
+        terrainSurfaceReset(&surface);
+        if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=15 &&
+            surface.topology && surface.topology->importedGroundCount) {
+            replaySnapshotMoveUnsigned(snapshot,&importedLayer,1);
+            if(importedLayer>15u)snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;
+            if(snapshot->result==REPLAY_SNAPSHOT_OK)surface.importedGroundLayer=importedLayer;
+        } else if(snapshot->recording)surface.importedGroundLayer=importedLayer;
+        if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=16 &&
+            surface.topology && surface.topology->importedBoundaryOrderCount) {
+            replaySnapshotMoveInteger(snapshot,&boundaryOrdinal,2);
+            replaySnapshotMoveUnsigned(snapshot,&boundaryForward,1);
+            if(boundaryOrdinal< -1 || (boundaryOrdinal>=0 && static_cast<size_t>(boundaryOrdinal)>=surface.topology->importedBoundaryOrderCount) ||
+                boundaryForward>1u)snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;
+            if(snapshot->result==REPLAY_SNAPSHOT_OK){surface.importedBoundaryOrdinal=boundaryOrdinal;surface.importedBoundaryForward=boundaryForward;}
+        } else if(snapshot->recording){surface.importedBoundaryOrdinal=boundaryOrdinal;surface.importedBoundaryForward=boundaryForward;}
+    }
     replaySnapshotVerifyData(snapshot,&shape.negativeExtentZ,4,-1,0);
     replaySnapshotVerifyData(snapshot,&shape.positiveExtentZ,4,-1,0);
     replaySnapshotVerifyData(snapshot,&shape.radialRadius,4,-1,0);
@@ -1050,7 +1479,7 @@ void collisionCarSnapshot(CollisionSystem* system,CarCollisionState* car,ReplayS
 {
     if(!snapshot)return;
     if(!system || !system->space || !car || !car->shape || car->shape->id<0 ||
-        car->shape->id>=COLLISION_ID_COUNT) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;}
+        car->shape->id>=system->space->ids.size) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;}
     auto* participant=system->participants[car->shape->id];
     if(!participant || participant->shape!=car->shape || participant->carState!=car || !participant->movement ||
         !participant->movement->bindings.owner) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;}
@@ -1129,20 +1558,41 @@ void collisionWitnessesSnapshotEverything(CollisionSystem* system,ReplaySnapshot
     int32_t count=0;
     if(!snapshot->restoring)
         for(auto* pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next)++count;
+    if(count>32767 || (count>256 && (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<18))) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;replaySnapshotEndSection(snapshot);return;
+    }
     replaySnapshotMoveInteger(snapshot,&count,2);
     if(snapshot->restoring) {
-        if(count<0 || static_cast<size_t>(count)>system->pairCapacity)
+        if(count<0 || count>32767 ||
+           (count>256 && (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<18)) ||
+           (static_cast<size_t>(count)>collisionSystemPairSlotCount(system) &&
+           (!system->space->importedStorage || snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<18)))
             snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;
         for(int32_t index=0;index<count && snapshot->result==REPLAY_SNAPSHOT_OK;++index) {
             int32_t first=-1,second=-1;
             replaySnapshotMoveInteger(snapshot,&first,2);replaySnapshotMoveInteger(snapshot,&second,2);
             if(snapshot->result!=REPLAY_SNAPSHOT_OK)break;
-            if(first<0 || second<0 || first>=COLLISION_ID_COUNT || second>=COLLISION_ID_COUNT || first==second ||
+            if(first<0 || second<0 || first>=system->space->ids.size || second>=system->space->ids.size || first==second ||
+                ((first>=COLLISION_ID_COUNT || second>=COLLISION_ID_COUNT) &&
+                    (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<18)) ||
                 !system->participants[first] || !system->participants[second] ||
                 collisionPairMask(system->space,system->participants[first]->shape,system->participants[second]->shape)) {
                 snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
             }
-            auto* pair=collisionPairCreate(system,system->participants[first],system->participants[second]);
+            auto* firstOwner=system->participants[first];auto* secondOwner=system->participants[second];
+            const auto* finite=firstOwner->importedFiniteFace?firstOwner:secondOwner->importedFiniteFace?secondOwner:nullptr;
+            if(finite) {
+                const auto* moving=finite==firstOwner?secondOwner:firstOwner;
+                if(snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<17 ||
+                    moving->importedFiniteFace || !moving->shape->active || !moving->terrain ||
+                    moving->terrain->topology!=finite->importedFiniteTopology) {
+                    snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
+                }
+            }
+            // A native snapshot deliberately invalidates previous swept poses.
+            // Restore the saved canonical witness by identity; live admission
+            // and retirement resume at the next ordinary collision step.
+            auto* pair=finite?collisionPairAllocateRetained(system,firstOwner,secondOwner):collisionPairCreate(system,firstOwner,secondOwner);
             if(!pair) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
             collisionPairSnapshot(system,pair,snapshot);
         }
@@ -1178,7 +1628,12 @@ void collisionTerrainSnapshotEverything(CollisionSystem* system,TerrainTopology*
     }
     replaySnapshotBeginSection(snapshot,nullptr,"AllTrackPolygonCollisionBodies");
     int32_t count=0;
-    for(size_t index=0;index<system->terrainCapacity;++index)if(system->terrainShapes[index].occupied)++count;
+    for(size_t index=0;index<collisionSystemTerrainSlotCount(system);++index)if(collisionSystemTerrainSlot(system,index)->occupied)++count;
+    const bool expandedWire=snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=18;
+    if(count>32767 || (count>160 && !expandedWire)) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;replaySnapshotEndSection(snapshot);return;
+    }
+    if(topology->importedGroundCount)collisionSystemEnableImportedStorage(system);
     replaySnapshotVerifyData(snapshot,&count,4,4,1);
     if(snapshot->restoring) {
         for(;;) {
@@ -1188,29 +1643,33 @@ void collisionTerrainSnapshotEverything(CollisionSystem* system,TerrainTopology*
             uint16_t id=0xffff;
             replaySnapshotMoveData(snapshot,&id,2,2,0);
             if(snapshot->result!=REPLAY_SNAPSHOT_OK)break;
-            if(polygonIndex>=topology->polygonCount || id>=COLLISION_ID_COUNT || system->space->byId[id]) {
+            if(polygonIndex>=topology->polygonCount || (id>=COLLISION_ID_COUNT && !expandedWire) ||
+               !collisionSpaceEnsureIdCapacity(system->space,static_cast<int32_t>(id)+1) || system->space->byId[id]) {
                 snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
             }
-            size_t slot=0;while(slot<system->terrainCapacity && system->terrainShapes[slot].occupied)++slot;
-            if(slot==system->terrainCapacity) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
+            auto* terrain=freeTerrainSlot(system);
+            if(!terrain) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
             auto* polygon=terrainTopologyAcquire(topology,&topology->polygons[polygonIndex]);
             if(!polygon) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
             // Borrow the real decoded cache entry while the existing original
             // constructor acquires its own lasting reference, then release ours.
-            const auto result=collisionTerrainShapeInitialize(system,&system->terrainShapes[slot],topology,polygon,id);
+            const auto result=collisionTerrainShapeInitialize(system,terrain,topology,polygon,id);
             terrainTopologyRelease(topology,polygon);
             if(result!=COLLISION_SYSTEM_OK) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
-            collisionTerrainShapeSnapshot(&system->terrainShapes[slot],snapshot);
+            collisionTerrainShapeSnapshot(terrain,snapshot);
         }
     } else {
         for(auto* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
             if(shape->kind!=3)continue;
             CollisionTerrainShape* terrain=nullptr;
-            for(size_t index=0;index<system->terrainCapacity;++index)
-                if(system->terrainShapes[index].occupied && &system->terrainShapes[index].shape==shape)terrain=&system->terrainShapes[index];
+            for(size_t index=0;index<collisionSystemTerrainSlotCount(system);++index) {
+                auto* candidate=collisionSystemTerrainSlot(system,index);
+                if(candidate->occupied && &candidate->shape==shape)terrain=candidate;
+            }
             if(!terrain || terrain->topology!=topology || !terrain->polygon) {
                 snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;
             }
+            if(terrain->importedOwner || terrain->participant.importedFiniteFace)continue;
             const auto index=terrain->polygon->encoded-topology->polygons;
             if(index<0 || static_cast<size_t>(index)>=topology->polygonCount || index>=0xffff) {
                 snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
@@ -1220,6 +1679,57 @@ void collisionTerrainSnapshotEverything(CollisionSystem* system,TerrainTopology*
             collisionTerrainShapeSnapshot(terrain,snapshot);
         }
         uint16_t end=0xffff;replaySnapshotMoveData(snapshot,&end,2,2,0);
+    }
+    if(topology->importedEdgeCount && snapshot->result==REPLAY_SNAPSHOT_OK) {
+        // Imported clips are explicit per-body state, never encoded-polygon
+        // pointer differences. This extension is absent from retail tracks.
+        int32_t importedCount=0;
+        if(!snapshot->restoring)for(size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+            const auto* candidate=collisionSystemTerrainSlot(system,i);
+            if(candidate->occupied && (candidate->importedOwner || candidate->participant.importedFiniteFace))++importedCount;
+        }
+        replaySnapshotMoveInteger(snapshot,&importedCount,2);
+        if(importedCount<0 || importedCount>32767 || (importedCount>160 && !expandedWire) ||
+           (static_cast<size_t>(importedCount)>collisionSystemTerrainSlotCount(system) && !expandedWire)) {
+            snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;
+        } else for(int32_t n=0;n<importedCount && snapshot->result==REPLAY_SNAPSHOT_OK;++n) {
+            CollisionTerrainShape* terrain=nullptr;
+            if(!snapshot->restoring) {
+                int32_t seen=0;for(size_t i=0;i<collisionSystemTerrainSlotCount(system);++i) {
+                    auto& t=*collisionSystemTerrainSlot(system,i);if(t.occupied && (t.importedOwner || t.participant.importedFiniteFace) && seen++==n){terrain=&t;break;}
+                }
+            }
+            const bool finite=terrain && terrain->participant.importedFiniteFace;
+            if(finite && (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<17)){snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;break;}
+            int32_t owner=finite?-1:terrain?terrain->importedOwner->id:0,id=terrain?terrain->shape.id:0;
+            uint32_t edge=terrain?terrain->importedEdgeIndex:0;
+            float low=terrain?terrain->importedPolygon.vertices[0][2]:0,high=terrain?terrain->importedPolygon.vertices[2][2]:0;
+            replaySnapshotMoveInteger(snapshot,&owner,2);replaySnapshotMoveInteger(snapshot,&id,2);
+            replaySnapshotMoveData(snapshot,&edge,4,4,0);replaySnapshotMoveData(snapshot,&low,4,4,0);replaySnapshotMoveData(snapshot,&high,4,4,0);
+            if(snapshot->restoring && snapshot->result==REPLAY_SNAPSHOT_OK) {
+                const bool tagged=(edge&kImportedFiniteFaceTag)!=0;const auto faceIndex=edge&~kImportedFiniteFaceTag;
+                if(id<0 || (id>=COLLISION_ID_COUNT && !expandedWire) ||
+                    !collisionSpaceEnsureIdCapacity(system->space,id+1) || system->space->byId[id] ||
+                    (tagged?(snapshot->nativeStateVersion<17 || owner!=-1 || faceIndex>=topology->importedFiniteFaceCount):
+                    (owner<0 || owner>=system->space->ids.size || !system->space->byId[owner] || edge>=topology->importedEdgeCount))) {
+                    snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
+                }
+                TerrainPolygon clipped{};
+                if(tagged) {
+                    clipped=topology->importedFiniteFaces[faceIndex].polygon;
+                    if(low!=clipped.vertices[0][2] || high!=clipped.vertices[2][2]){snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;}
+                } else if(!terrainImportedEdgeClip(&topology->importedEdges[edge],low,high,&clipped)) {
+                    snapshot->result=REPLAY_SNAPSHOT_INVALID_TRANSFER;break;
+                }
+                terrain=freeTerrainSlot(system);
+                if(!terrain){snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;}
+                if(importedTerrainInitialize(system,terrain,topology,clipped,tagged?nullptr:system->space->byId[owner],edge,id,tagged?&topology->importedFiniteFaces[faceIndex]:nullptr)!=COLLISION_SYSTEM_OK) {
+                    snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;break;
+                }
+                if(tagged){terrain->participant.importedFiniteFace=&topology->importedFiniteFaces[faceIndex];terrain->participant.importedFiniteTopology=topology;}
+            }
+            if(terrain)collisionTerrainShapeSnapshot(terrain,snapshot);
+        }
     }
     replaySnapshotEndSection(snapshot);
 }

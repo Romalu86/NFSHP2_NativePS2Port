@@ -1,5 +1,6 @@
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "inc/EcstasyE.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #if defined(_M_X64) || defined(__SSE2__)
@@ -28,11 +29,6 @@
 #include "indep/inc/Fred.hpp"
 #include "indep/inc/Timer.hpp"
 #include "bware/inc/bChunk.hpp"
-#include "bware/inc/bWare.hpp"
-#include "indep/inc/Ecstasy.hpp"
-#include "bware/inc/bWare.hpp"
-#include "bware/inc/bMath.hpp"
-#include "bware/inc/bMath.hpp"
 #include "bware/inc/bMath.hpp"
 #include <cstring>
 #include <algorithm>
@@ -47,6 +43,8 @@
 #include <list>
 #include <memory_resource>
 #include <type_traits>
+#include <filesystem>
+#include <fstream>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -330,12 +328,26 @@ std::int16_t solidTextureK(const EditorMarkerTexture& texture,float ratio)
 void EditorMarkerSolidGeometry::FixTextureTable(hp2::ResourceRegistry& resources)
 {
     for (auto& binding:textures)binding.texture=resources.ResolveTexture(binding.key,true);
+    for(auto& strip:strips)if(strip.pcTrack)for(std::size_t stage=0;stage<4;++stage) {
+        const auto key=strip.pcTrack->textureKeys[stage];
+        strip.pcTrack->textures[stage]=key?resources.ResolveTexture(key,false):nullptr;
+    }
 }
 void EditorMarkerSolidGeometry::FixLightMaterialTable(hp2::ResourceRegistry& resources)
 {
     lightMaterials.resize(lightMaterialKeys.size());
     for (std::size_t index=0;index<lightMaterialKeys.size();++index)
         lightMaterials[index]=resources.FindLightMaterial(lightMaterialKeys[index]);
+}
+
+void EditorMarkerSolidGeometry::PrepareNativeCulling()
+{
+    auto compact=std::make_shared<std::vector<NativeCullStrip>>();
+    compact->reserve(strips.size());
+    for(const auto& strip:strips)compact->push_back({strip.minimum,strip.maximum,
+        strip.cullDirectionXY,strip.autoKProjection,strip.autoKAngle,
+        static_cast<std::uint16_t>(strip.flags&0x1000u)});
+    nativeCullStrips=std::move(compact);
 }
 
 void EditorMarkerSolidGeometry::Strip::PrepareNativeTopology()
@@ -370,9 +382,17 @@ void EditorMarkerSolidGeometry::Strip::StampNativeVertexRevision() noexcept
     nativeVertexRevision=nextRevision.fetch_add(1,std::memory_order_relaxed)+1;
 }
 
+namespace {
+bool untexturedPcGouraud(const EditorMarkerSolidGeometry::Strip& strip) noexcept
+{
+    return strip.pcTrack && strip.pcTrack->technique==5 && !strip.pcTrack->textureEnabled;
+}
+}
+
 void EditorMarkerSolidGeometry::FixStripSTs()
 {
     for (auto& strip:strips) {
+        if(untexturedPcGouraud(strip))continue;
         const auto& texture=stripTexture(*this,strip);
         if (texture.key==0x19006835u)continue;
         const std::uint16_t dimensions[2]={hp2::ReadU16(texture.authoredRecord+0x24),
@@ -400,6 +420,7 @@ void EditorMarkerSolidGeometry::FixStripSTs()
 void EditorMarkerSolidGeometry::CalcAutoK()
 {
     for (auto& strip:strips) {
+        if(untexturedPcGouraud(strip)){strip.autoK=0;strip.mipLevelScale=0;continue;}
         const auto& texture=stripTexture(*this,strip);
         const float projection=static_cast<float>(strip.autoKProjection)*0.00006103515625f;
         const float perpendicular=std::sqrt(std::fabs(1.0f-projection*projection));
@@ -683,6 +704,7 @@ void ecstasySolidSetEnvironmentMapping(const EditorMarkerSolid* solid,uint32_t t
     hp2::Require(solid->geometry!=nullptr,"Environment mapping has no decoded solid");
     auto& geometry=*solid->geometry;
     for (auto& strip:geometry.strips) {
+        if(untexturedPcGouraud(strip))continue;
         hp2::Require(strip.textureIndex>=0 && static_cast<std::size_t>(strip.textureIndex)<geometry.textures.size(),
             "Environment-mapped strip has an invalid texture selector");
         if (geometry.textures[static_cast<std::size_t>(strip.textureIndex)].key!=textureKey)continue;
@@ -1278,8 +1300,31 @@ int32_t ecstasyClassifyBounds(const float minimum[3],const float maximum[3],cons
 #endif
 }
 
+int32_t ecstasyClassifySourceBounds(const float minimum[3],const float maximum[3],const float matrix[16])
+{
+    // Imported triangle packets use homogeneous clipping. Taking abs(W), as
+    // the PS2 scenery shortcut does, folds a bound across the eye plane.
+    // Test each inward plane against the box's minimum and maximum support.
+    bool intersects=false;
+    for(int axis=0;axis<3;++axis)for(float sign:{-1.0f,1.0f}) {
+        float minimumDistance=matrix[15]+sign*matrix[12+axis];
+        float maximumDistance=minimumDistance;
+        for(int coordinate=0;coordinate<3;++coordinate) {
+            const float coefficient=matrix[4*coordinate+3]+sign*matrix[4*coordinate+axis];
+            const float lo=coefficient>=0.0f?minimum[coordinate]:maximum[coordinate];
+            const float hi=coefficient>=0.0f?maximum[coordinate]:minimum[coordinate];
+            minimumDistance+=coefficient*lo;
+            maximumDistance+=coefficient*hi;
+        }
+        if(maximumDistance<0.0f)return 0;
+        intersects|=minimumDistance<=0.0f;
+    }
+    return intersects?1:2;
+}
+
 namespace {
-bool stripFacingVisible(const EditorMarkerSolidGeometry::Strip& strip,const float facing[4],
+template<class CullStrip>
+bool stripFacingVisible(const CullStrip& strip,const float facing[4],
     float halfFieldOfView,bool forceMode)
 {
     const float x=static_cast<float>(strip.cullDirectionXY[0])*0.00006103515625f;
@@ -1303,7 +1348,12 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     const CarCinematicScreen& screen,const float localToClip[16],const float localToWorld[16],
     int32_t mode,bool angular)
 {
-    const auto& strips=model.solid->geometry->strips;
+    const auto& geometry=*model.solid->geometry;
+    const auto& strips=geometry.strips;
+    // Decoded/duplicated assets share this immutable compact table. Explicit
+    // programmatic geometry without a table still uses its canonical strips.
+    const auto* compact=geometry.nativeCullStrips && geometry.nativeCullStrips->size()==strips.size() ?
+        geometry.nativeCullStrips.get():nullptr;
     float facing[4]{};
     if (angular) {
         // PAL10D0AC..10D0F0 transforms the world direction by the general
@@ -1314,8 +1364,7 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     }
     if (mode!=1 && mode!=2 && mode!=3)return;
     const int32_t intersectClass=mode==3 ? 2 : mode;
-    const auto classify=[&](std::size_t index) {
-        const auto& strip=strips[index];
+    const auto classifyInputs=[&](const auto& strip) {
         int32_t classification=2;
         if (mode!=2) {
             classification=ecstasyClassifyBounds(strip.minimum.data(),strip.maximum.data(),localToClip);
@@ -1326,20 +1375,30 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
             !stripFacingVisible(strip,facing,screen.fieldOfViewDegrees*0.5f,mode==2))return int32_t{0};
         return classification;
     };
+    const auto classify=[&](std::size_t index) {
+        if(strips[index].pcTrack) {
+            if(mode==2)return int32_t{2};
+            return ecstasyClassifySourceBounds(strips[index].minimum.data(),strips[index].maximum.data(),localToClip);
+        }
+        return compact ? classifyInputs((*compact)[index]):classifyInputs(strips[index]);
+    };
     // The final loop never assigns its previous-class register after
     // resetting it to-1. Preserve every original one-strip run and its
     // index order; only the independent bound/cone calculations run apart.
-    if(strips.size()<512 || hp2::NativeSceneEffectiveHardwareConcurrency()<2) {
+    if(strips.size()<512 || hp2::NativeSceneExecutingJobs() ||
+        hp2::NativeSceneEffectiveHardwareConcurrency()<2) {
         for(std::size_t index=0;index<strips.size();++index) {
             const auto classification=classify(index);
-            if(classification)output.push_back({index,1,classification});
+            if(classification)output.push_back({static_cast<std::uint16_t>(index),1,
+                static_cast<std::int16_t>(classification)});
         }
         return;
     }
     output.resize(strips.size());
     hp2::RunNativeSceneJobs(strips.size(),[&](std::size_t index) {
         const auto classification=classify(index);
-        output[index]={index,static_cast<std::uint16_t>(classification ? 1:0),classification};
+        output[index]={static_cast<std::uint16_t>(index),static_cast<std::uint16_t>(classification ? 1:0),
+            static_cast<std::int16_t>(classification)};
     },512);
     output.erase(std::remove_if(output.begin(),output.end(),
         [](const EcstasyVisibleStrip& run){return run.count==0;}),output.end());
@@ -1355,9 +1414,20 @@ bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
     hp2::Require(model.solid->geometry!=nullptr,"Visible model has no same-owner decoded geometry");
     const auto count=model.solid->geometry->strips.size();
     const auto all=[&](int32_t classification) {
-        if (count)output.push_back({0,static_cast<uint16_t>(count),classification});
+        if (count)output.push_back({0,static_cast<uint16_t>(count),static_cast<std::int16_t>(classification)});
     };
     float screenClip[16],clip[16];
+    const auto& strips=model.solid->geometry->strips;
+    if(!strips.empty() && strips.front().pcTrack) {
+        if(mode==2)all(2);
+        else {
+            ecstasyViewLocalToScreenClip(&screen,screenClip,localToWorld);
+            const auto classification=ecstasyClassifySourceBounds(model.solid->minimum,model.solid->maximum,screenClip);
+            if(classification==2)all(2);
+            else if(classification==1)classifyStrips(output,model,screen,screenClip,localToWorld,1,false);
+        }
+        return !output.empty();
+    }
     if (mode==2) {
         if (model.solid->renderFlags&0x1000u) {
             ecstasyViewLocalToClip(&screen,clip,localToWorld);
@@ -1427,9 +1497,6 @@ int32_t editorMarkerModelRigidAnimationTime(const EditorMarkerModel* model,int32
     return time < duration ? time : -1;
 }
 
-#include "indep/inc/Ecstasy.hpp"
-#include "bware/inc/bWare.hpp"
-#include "bware/inc/bWare.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1445,15 +1512,6 @@ std::string text(const std::uint8_t* bytes,std::size_t capacity)
     const auto* end=std::find(bytes,bytes+capacity,std::uint8_t(0));
     Require(end!=bytes+capacity,"Editor asset name is not terminated");
     return {reinterpret_cast<const char*>(bytes),static_cast<std::size_t>(end-bytes)};
-}
-
-float real(const std::uint8_t* bytes)
-{
-    const std::uint32_t bits=ReadU32(bytes);
-    float value;
-    std::memcpy(&value,&bits,sizeof(value));
-    Require(std::isfinite(value),"Editor model has a non-finite bound");
-    return value;
 }
 
 std::uint64_t decodeStripDrawDisableMask(const std::uint8_t* packet,std::size_t count)
@@ -1501,15 +1559,15 @@ std::unique_ptr<EditorMarkerSolidGeometry> decodeSolidGeometry(const std::vector
         "Solid strip table is truncated");
     const auto read=[&](std::size_t offset) {
         Require(offset<=packets.endOffset && packets.endOffset-offset>=4,"Solid vertex stream is truncated");
-        return real(bytes.data()+offset);
+        return ReadNativeRenderFloat(bytes.data()+offset);
     };
     for (std::size_t index=0;index<strips;++index) {
         const auto* record=bytes.data()+tableBegin+index*64;
         EditorMarkerSolidGeometry::Strip strip{};
         std::memcpy(&strip.textureIndex,record,1);
         for (std::size_t axis=0;axis<3;++axis) {
-            strip.minimum[axis]=real(record+0x10+axis*4);
-            strip.maximum[axis]=real(record+0x20+axis*4);
+            strip.minimum[axis]=ReadNativeRenderFloat(record+0x10+axis*4);
+            strip.maximum[axis]=ReadNativeRenderFloat(record+0x20+axis*4);
         }
         strip.flags=ReadU16(record+0xe);
         for (std::size_t axis=0;axis<2;++axis) {
@@ -1518,7 +1576,7 @@ std::unique_ptr<EditorMarkerSolidGeometry> decodeSolidGeometry(const std::vector
         }
         strip.textureScales={ReadU16(record+4),ReadU16(record+6)};
         const auto projection=ReadU16(record+0x34);std::memcpy(&strip.autoKProjection,&projection,2);
-        strip.autoKAngle=ReadU16(record+0x36);strip.autoKScale=real(record+0x38);
+        strip.autoKAngle=ReadU16(record+0x36);strip.autoKScale=ReadNativeRenderFloat(record+0x38);
         const auto packet=packetBegin+ReadU32(record+8);
         Require(packet>=packetBegin && packet<=packets.endOffset && packets.endOffset-packet>=28,
             "Solid strip points outside its retained packet chunk");
@@ -1536,7 +1594,12 @@ std::unique_ptr<EditorMarkerSolidGeometry> decodeSolidGeometry(const std::vector
         const auto fullPositions=(count/4)*4;
         const auto stBegin=packet+28+count*12+4+(count>=4 && count%4 ? 4 : 0);
         const auto colorBegin=stBegin+count*8+8+(count>=2 && count%2 ? 4 : 0);
-        Require(colorBegin<=packets.endOffset && count*2<=packets.endOffset-colorBegin,
+        Require(colorBegin<=packets.endOffset,"Solid color command leaves its packet");
+        const auto colorCommand=ReadU32(bytes.data()+colorBegin-4);
+        const bool rgbaColors=(colorCommand&0xff00ffffu)==0x6e00c034u;
+        const auto colorBytes=rgbaColors?4u:2u;
+        if(rgbaColors){Require(((colorCommand>>16)&255u)==count,"V4_8 color count differs from its strip");strip.sourceColors.resize(count);}
+        Require(colorBegin<=packets.endOffset && count*colorBytes<=packets.endOffset-colorBegin,
             "Solid RGB555 stream is truncated");
         for (std::size_t vertex=0;vertex<count;++vertex) {
             auto xyz=packet+28;
@@ -1559,10 +1622,14 @@ std::unique_ptr<EditorMarkerSolidGeometry> decodeSolidGeometry(const std::vector
                 s=stBegin+(count>=2 ? (vertex/2)*16+4 : 0)+4;t=s+4;
             }
             strip.textureCoordinates[vertex]={read(s),read(t)};
-            strip.colors[vertex]=ReadU16(bytes.data()+colorBegin+vertex*2);
+            if(rgbaColors) {
+                auto& color=strip.sourceColors[vertex];std::memcpy(color.data(),bytes.data()+colorBegin+vertex*4,4);
+                strip.colors[vertex]=static_cast<std::uint16_t>(std::lround(color[0]*16.0f/255.0f)|
+                    (std::lround(color[1]*16.0f/255.0f)<<5)|(std::lround(color[2]*16.0f/255.0f)<<10));
+            }else strip.colors[vertex]=ReadU16(bytes.data()+colorBegin+vertex*2);
         }
         if(strip.flags&0x1c0u) {
-            const auto normalCommand=(colorBegin+count*2+3u)&~std::size_t(3u);
+            const auto normalCommand=(colorBegin+count*colorBytes+3u)&~std::size_t(3u);
             Require(normalCommand<=packets.endOffset && packets.endOffset-normalCommand>=4,
                 "Lit solid strip has no authored normal stream");
             const auto command=ReadU32(bytes.data()+normalCommand);
@@ -1599,12 +1666,13 @@ std::unique_ptr<EditorMarkerSolidGeometry> decodeSolidGeometry(const std::vector
         for (std::size_t index=0;index<count;++index)
             geometry->lightMaterialKeys.push_back(ReadU32(bytes.data()+start+index*8));
     }
+    geometry->PrepareNativeCulling();
     return geometry;
 }
 } // namespace
 
 TrackRouteEditorResources::TrackRouteEditorResources(const std::vector<std::uint8_t>& ingame,
-    EditorMarkerResources* registry)
+    EditorMarkerResources* registry,const NativeTrackWorldFrame& frame)
     : authored_(ingame)
 {
     std::map<std::uint32_t,std::uint32_t> inheritedAnimations;
@@ -1613,7 +1681,7 @@ TrackRouteEditorResources::TrackRouteEditorResources(const std::vector<std::uint
         Require(depth<=32,"Editor asset nesting exceeds 32 levels");
         for(const auto& chunk:ReadChunks(authored_,begin,size)){
             if(chunk.id==0x80034002u){
-                Chunk header{},rigid{},labels{},stripTable{},stripPackets{},textureTable{},materials{},tree{};
+                Chunk header{},rigid{},labels{},stripTable{},stripPackets{},textureTable{},materials{},tree{},pcTrack{},pcTrackOwners{};
                 for(const auto& child:ReadChunks(authored_,chunk.payloadOffset,chunk.size)) {
                     if(child.id==0x34003u){Require(!header.id,"Editor model repeats its header");header=child;}
                     else if(child.id==0x34012u){Require(!rigid.id,"Model repeats its rigid animation");rigid=child;}
@@ -1623,6 +1691,8 @@ TrackRouteEditorResources::TrackRouteEditorResources(const std::vector<std::uint
                     else if(child.id==0x34006u){Require(!textureTable.id,"Model repeats its texture table");textureTable=child;}
                     else if(child.id==0x3401du){Require(!materials.id,"Model repeats its light-material table");materials=child;}
                     else if(child.id==0x34007u){Require(!tree.id,"Model repeats its animation tree");tree=child;}
+                    else if(child.id==0x34032u){Require(!pcTrack.id,"Model repeats PC-track technique data");pcTrack=child;}
+                    else if(child.id==0x34033u){Require(!pcTrackOwners.id,"Model repeats PC-track source owners");pcTrackOwners=child;}
                 }
                 Require(header.id!=0,"Editor model has no header");
                 const std::size_t start=(header.payloadOffset+15u)&~std::size_t(15u);
@@ -1641,10 +1711,135 @@ TrackRouteEditorResources::TrackRouteEditorResources(const std::vector<std::uint
                 model.renderFlags=ReadU16(record+0x32);
                 model.authoredGeometry=authored_.data()+chunk.payloadOffset;
                 model.authoredGeometrySize=chunk.size;
-                for(int axis=0;axis<3;++axis){model.minimum[axis]=real(record+64+axis*4);model.maximum[axis]=real(record+80+axis*4);}
-                for(int axis=0;axis<3;++axis)model.origin[axis]=real(record+0x90+axis*4);
-                for(int lane=0;lane<16;++lane)model.positionMatrix[lane]=real(record+0x60+lane*4);
+                for(int axis=0;axis<3;++axis){model.minimum[axis]=ReadNativeRenderFloat(record+64+axis*4);model.maximum[axis]=ReadNativeRenderFloat(record+80+axis*4);}
+                for(int axis=0;axis<3;++axis)model.origin[axis]=ReadNativeRenderFloat(record+0x90+axis*4);
+                for(int lane=0;lane<16;++lane)model.positionMatrix[lane]=ReadNativeRenderFloat(record+0x60+lane*4);
                 auto geometry=decodeSolidGeometry(authored_,record,stripTable,stripPackets,textureTable,materials);
+                if(pcTrack.id) {
+                    const auto trackBegin=(pcTrack.payloadOffset+15u)&~std::size_t(15u);
+                    Require(trackBegin<=pcTrack.endOffset && pcTrack.endOffset-trackBegin>=16,"PC-track header is truncated");
+                    const auto* data=authored_.data()+trackBegin;
+                    const auto version=ReadU32(data),count=ReadU32(data+4),vertices=ReadU32(data+8),recordBytes=ReadU32(data+12);
+                    Require(version==1 && recordBytes==256 && count==geometry->strips.size(),"Unsupported PC-track resource schema");
+                    Require(count<=(pcTrack.endOffset-trackBegin-16)/recordBytes,"PC-track records exceed owner");
+                    const auto extra=trackBegin+16+std::size_t(count)*recordBytes;
+                    Require(vertices<=(pcTrack.endOffset-extra)/24 && extra+std::size_t(vertices)*24==pcTrack.endOffset,
+                        "PC-track UV data has an invalid exact extent");
+                    std::size_t consumed=0;
+                    for(std::size_t index=0;index<count;++index) {
+                        auto& strip=geometry->strips[index];const auto* row=data+16+index*recordBytes;
+                        auto track=std::make_shared<EditorMarkerSolidGeometry::PcTrackStrip>();
+                        track->technique=ReadU32(row);track->uvCount=ReadU32(row+4);
+                        const auto vertexCount=ReadU32(row+8),uvOffset=ReadU32(row+44);
+                        Require(track->technique>=1 && track->technique<=8 && track->uvCount<=4 &&
+                            vertexCount==strip.positions.size() && uvOffset==consumed*24,
+                            "PC-track technique/vertex/UV owner mismatch");
+                        const std::uint32_t requiredUvs[]={0,1,2,3,4,0,1,1,3};
+                        Require(track->uvCount==requiredUvs[track->technique],"PC-track technique has the wrong source UV layout");
+                        track->alphaCompare=ReadU32(row+12);track->alphaReference=ReadU32(row+16);
+                        track->depthCompare=ReadU32(row+20);track->depthWrite=ReadU32(row+24);
+                        track->sourceBlend=ReadU32(row+28);track->destinationBlend=ReadU32(row+32);
+                        track->cullEnable=ReadU32(row+36);track->cullMode=ReadU32(row+40);
+                        track->layer=ReadU32(row+64);track->order=ReadU32(row+68);
+                        track->textureEnabled=ReadU32(row+72)!=0;track->blendEnabled=ReadU32(row+76)!=0;
+                        Require(ReadU32(row+80)<=1,"Invalid PC-track source sky owner");track->sourceSky=ReadU32(row+80)!=0;
+                        for(std::size_t axis=0;axis<2;++axis) {
+                            track->scrollRate[axis]=ReadNativeRenderFloat(row+84+axis*4);
+                            Require(std::isfinite(track->scrollRate[axis]) &&
+                                (track->technique==7 || track->scrollRate[axis]==0),"Invalid source track scroll constant");
+                        }
+                        Require(track->alphaCompare<=8 && track->alphaReference<=255 && track->depthCompare<=8 &&
+                            (track->depthWrite<=1 || track->depthWrite==UINT32_MAX) &&
+                            ((track->sourceBlend==5 && (track->destinationBlend==6 || track->destinationBlend==2)) ||
+                             (track->sourceBlend==2 && track->destinationBlend==1)) && track->cullEnable<=1 && track->cullMode<=1,
+                            "Unsupported source PC-track raster state");
+                        for(std::size_t stage=0;stage<4;++stage) {
+                            track->textureKeys[stage]=ReadU32(row+48+stage*4);const auto* sampler=row+96+stage*32;
+                            auto& target=track->samplers[stage];target.addressU=ReadU32(sampler);target.addressV=ReadU32(sampler+4);
+                            target.minFilter=ReadU32(sampler+8);target.magFilter=ReadU32(sampler+12);target.mipFilter=ReadU32(sampler+16);
+                            target.lodBias=ReadNativeRenderFloat(sampler+20);target.anisotropy=ReadU32(sampler+24);target.border=ReadU32(sampler+28);
+                            Require((target.addressU==1 || target.addressU==3) && (target.addressV==1 || target.addressV==3) &&
+                                target.minFilter==2 && target.magFilter==2 && target.mipFilter==2 && target.anisotropy==1,
+                                "Unsupported source PC-track sampler state");
+                            // PC configure_display sets the global EAGL override to
+                            // bits 0xbf666666. bind_texture replaces each TAR bias
+                            // with that value before D3DTSS_MIPMAPLODBIAS. Retain
+                            // the effective sampler here; stock PS2 never enters
+                            // this explicit imported-track strip decoder.
+                            target.lodBias=-0.9f;
+                        }
+                        if(!track->textureEnabled)Require(track->technique==5 && strip.textureIndex<0 &&
+                            std::all_of(track->textureKeys.begin(),track->textureKeys.end(),[](auto key){return key==0;}),
+                            "Only source NamedGouraud may omit all texture owners");
+                        Require(vertexCount<=vertices-consumed,"PC-track UV span exceeds declared vertices");
+                        track->extraUv.resize(vertexCount);
+                        for(std::size_t v=0;v<vertexCount;++v)for(std::size_t lane=0;lane<6;++lane)
+                            track->extraUv[v][lane]=ReadNativeRenderFloat(authored_.data()+extra+uvOffset+v*24+lane*4);
+                        if(track->technique==6 && frame.sourceMirrored) {
+                            // Original enable_mirror_indices selects EAGL
+                            // Mirror group1 only for its authored computation
+                            // owner. Its VS is U=v2.w-v2.x; 2D TEX1 supplies
+                            // v2.w=1. Other source methods retain their UVs.
+                            for(auto& uv:strip.textureCoordinates)uv[0]=1.0f-uv[0];
+                            strip.StampNativeVertexRevision();
+                        }
+                        consumed+=vertexCount;strip.pcTrack=std::move(track);
+                    }
+                    Require(consumed==vertices,"PC-track UV owner contains unreferenced vertices");
+                }
+                if(pcTrackOwners.id) {
+                    Require(pcTrack.id && pcTrackOwners.size>=24,"Source track aliases lack technique/header owner");
+                    const auto* data=authored_.data()+pcTrackOwners.payloadOffset;
+                    const auto version=ReadU32(data+4),compartment=ReadU32(data+8),count=ReadU32(data+12),aliases=ReadU32(data+16);
+                    const std::size_t stride=version==1?16:24,extent=24+std::size_t(aliases)*stride;
+                    Require(ReadU32(data)==0x314f4350u && (version==1 || version==2) && compartment<64 &&
+                        count==geometry->strips.size() && ReadU32(data+20)==0 &&
+                        extent<=pcTrackOwners.size && pcTrackOwners.size-extent<=8 &&
+                        (version==2 || extent==pcTrackOwners.size) &&
+                        std::all_of(data+extent,data+pcTrackOwners.size,[](auto value){return value==0;}),
+                        "Invalid source track alias schema/extent");
+                    for(auto& strip:geometry->strips)strip.pcTrack->sourceCompartment=compartment;
+                    std::uint64_t previous=0;
+                    for(std::size_t index=0;index<aliases;++index) {
+                        const auto* row=data+24+index*stride;
+                        const auto stripIndex=ReadU32(row),triangle=ReadU32(row+4);
+                        const auto owners=std::uint64_t(ReadU32(row+8))|(std::uint64_t(ReadU32(row+12))<<32);
+                        const auto footprint=version==2 ? std::uint64_t(ReadU32(row+16))|(std::uint64_t(ReadU32(row+20))<<32):0;
+                        const auto identity=(std::uint64_t(stripIndex)<<32)|triangle;
+                        Require(stripIndex<count && triangle>=2 && triangle<geometry->strips[stripIndex].positions.size() &&
+                            (owners || footprint) && (!owners || ((owners&(std::uint64_t{1}<<compartment)) && (owners&(owners-1)))) &&
+                            !(footprint&(std::uint64_t{1}<<compartment)) &&
+                            (!index || identity>previous),"Source track alias triangle/identity/owners invalid");
+                        auto& track=*geometry->strips[stripIndex].pcTrack;
+                        if(owners) {
+                            if(track.overlapOwners.empty())track.overlapOwners.resize(geometry->strips[stripIndex].positions.size());
+                            track.overlapOwners[triangle]=owners;
+                        }
+                        if(footprint) {
+                            if(track.footprintOwners.empty())track.footprintOwners.resize(geometry->strips[stripIndex].positions.size());
+                            track.footprintOwners[triangle]=footprint;
+                        }
+                        previous=identity;
+                    }
+                }
+                if(pcTrack.id && frame.reflectLegacyY) {
+                    // Only imported PC course solids use the selected world
+                    // frame. Native car/driver/shared helicopter assets keep
+                    // their existing model coordinates and animation owners.
+                    frame.Bounds(model.minimum,model.maximum);frame.Point(model.origin);
+                    frame.Matrix(model.positionMatrix);
+                    for(auto& strip:geometry->strips) {
+                        frame.Bounds(strip.minimum.data(),strip.maximum.data());
+                        for(auto& vertex:strip.positions)frame.Point(vertex.data());
+                        for(auto& normal:strip.normals)frame.Vector(normal.data());
+                        strip.cullDirectionXY[1]=static_cast<std::int16_t>(-static_cast<std::int32_t>(strip.cullDirectionXY[1]));
+                        // Vertex/ADC/PCO1 triangle order and every UV stay exact.
+                        // An odd world reflection reverses GPU winding once.
+                        strip.pcTrack->cullMode^=1u;
+                        strip.StampNativeVertexRevision();
+                    }
+                    geometry->PrepareNativeCulling();
+                }
                 model.geometry=geometry.get();geometry_.push_back(std::move(geometry));
                 // Actual LoaderSolidList10389C derives the embedded tree from
                 // its aligned payload/96. The leaf10CA80 exposes this owner.
@@ -1676,7 +1871,7 @@ TrackRouteEditorResources::TrackRouteEditorResources(const std::vector<std::uint
                     const std::size_t lanes=std::size_t(animation->native.frameCount)*16u;
                     Require(lanes<=(rigid.endOffset-animationStart-48)/4,"Rigid animation matrix stream is truncated");
                     animation->matrices.resize(lanes);
-                    for(std::size_t lane=0;lane<lanes;++lane)animation->matrices[lane]=real(data+48+lane*4);
+                    for(std::size_t lane=0;lane<lanes;++lane)animation->matrices[lane]=ReadNativeRenderFloat(data+48+lane*4);
                     if(labels.id){
                         Require(labels.size%2==0,"Rigid animation label table has a partial element");
                         animation->labels.resize(labels.size/2);
@@ -1830,6 +2025,12 @@ void EcstasyFrame::CaptureEnvironment(EnvironmentMap* environment,ResourceRegist
 {
     Require(phase_==Phase::Building,"Cannot replace environment owners in a sealed frame");
     inGameMaterials_=inGame;
+    // PCL1 is the loaded imported-course light owner, not a per-model flag.
+    // Preserve source Z directly in D32 for the entire PC-course frame.
+    // Complementing it first compressed distant world faces next to 1.0.
+    sourceDepthDirect_=inGame && resources.Lights().sourceTrackCarLighting;
+    sourceTrackFog_=resources.Lights().sourceTrackFog;sourceTrackSkyFog_=resources.Lights().sourceTrackSkyFog;
+    sourceViewFogEnabled_.fill(false);
     environment_=environment;environmentApplicationState_=applicationState;renderFrameCounter_=renderFrameCounter;
     environmentUpdated_=false;
     environmentCameraFaces_=environment ? environment->PendingCameraFaces():0u;
@@ -1841,6 +2042,18 @@ void EcstasyFrame::CaptureEnvironment(EnvironmentMap* environment,ResourceRegist
 const float* EcstasyFrame::EnvironmentMatrix() const noexcept
 {
     return environment_ ? environment_->BodyMatrix().data():nullptr;
+}
+void EcstasyFrame::ApplySourceCourseCarFog(std::size_t first,const CarCinematicScreen& view)
+{
+    Require(phase_==Phase::Building && first<=commands_.size(),"Car fog lost its building-frame range");
+    if(!inGameMaterials_ || dashboardProjection_)return;
+    const auto& fog=SourceTrackFog(false,view.id);if(fog[3]<=0.0f)return;
+    for(std::size_t index=first;index<commands_.size();++index) {
+        auto& draw=commands_[index];
+        if(draw.view!=&view || draw.pcGlassMask || !draw.strip || draw.strip->pcTrack)continue;
+        if(draw.kind==EcstasyDrawKind::SolidStrip || draw.kind==EcstasyDrawKind::SolidReflectionStrip ||
+            draw.kind==EcstasyDrawKind::SolidSpecularStrip)draw.sourceCourseFog=fog;
+    }
 }
 
 SceneLightContext EcstasyFrame::SetupWorldLightContext(ResourceRegistry& resources,const CarCinematicScreen& view) const
@@ -1894,13 +2107,42 @@ std::int32_t EcstasyFrame::SetZWriteState(std::int32_t enabled)
     return previous;
 }
 
+void EcstasyFrame::AppendSourceViewportClear(const CarCinematicScreen& view)
+{
+    Require(phase_==Phase::Building && inGameMaterials_ && view.id>0 && view.id<4 &&
+        view.target && view.target->enabled && view.target->width>0 && view.target->height>0,
+        "Source viewport clear has no live imported world view");
+    AttachAlphaPolys();
+    EcstasyDrawCommand command;command.kind=EcstasyDrawKind::SourceViewportClear;
+    command.view=&view;command.target=view.target;command.zWriteEnabled=false;
+    commands_.push_back(command);
+}
+
+void EcstasyFrame::PlaceSourceSkyBeforeDirectory(std::size_t first,std::size_t skyFirst,
+    const CarCinematicScreen& view)
+{
+    Require(phase_==Phase::Building && first<=skyFirst && skyFirst<=commands_.size(),
+        "Source sky has an invalid compartment/directory boundary");
+    for(std::size_t index=skyFirst;index<commands_.size();++index) {
+        const auto& command=commands_[index];
+        Require(command.view==&view && command.strip && command.strip->pcTrack &&
+            command.strip->pcTrack->sourceSky,"Source sky range contains a foreign draw packet");
+    }
+    const auto directory=std::find_if(commands_.begin()+static_cast<std::ptrdiff_t>(first),
+        commands_.begin()+static_cast<std::ptrdiff_t>(skyFirst),[&](const auto& command) {
+            return command.view==&view && command.strip && command.strip->pcTrack &&
+                !command.strip->pcTrack->sourceSky && command.strip->pcTrack->sourceCompartment>=64;
+        });
+    std::rotate(directory,commands_.begin()+static_cast<std::ptrdiff_t>(skyFirst),commands_.end());
+}
+
 bool EcstasyFrame::SetDashboardProjection(bool enabled)
 {
     Require(phase_==Phase::Building,"Cannot change dashboard projection in a sealed frame");
     const bool previous=dashboardProjection_;dashboardProjection_=enabled;return previous;
 }
 
-std::array<float,2> ecstasyNativeDepthRange(const float projection[16],std::int32_t format)
+std::array<float,2> ecstasyNativeDepthRange(const float projection[16],std::int32_t format,bool sourceDepthDirect)
 {
     const double maximum=format==0x31 ? 16777215.0:65535.0;
     const auto endpoint=[&](double clip) {
@@ -1913,10 +2155,11 @@ std::array<float,2> ecstasyNativeDepthRange(const float projection[16],std::int3
         const double tolerance=maximum*std::numeric_limits<float>::epsilon()*8.0;
         Require(std::isfinite(source) && source>=-tolerance && source<=maximum+tolerance,
             "Native depth endpoint exceeds its target interval");
-        return static_cast<float>(1.0-std::clamp(source,0.0,maximum)/maximum);
+        const double normalized=std::clamp(source,0.0,maximum)/maximum;
+        return static_cast<float>(sourceDepthDirect?normalized:1.0-normalized);
     };
     const std::array<float,2> result{{endpoint(-1.0),endpoint(1.0)}};
-    Require(result[0]<=result[1],"Native depth interval is reversed");
+    Require(sourceDepthDirect?result[0]>=result[1]:result[0]<=result[1],"Native depth interval is reversed");
     return result;
 }
 
@@ -1997,7 +2240,7 @@ void EcstasyFrame::AddPolygon(const frontend::FlailerPoly& polygon,
     command.uiPlacement=placement;
     command.polygon=&polygon;command.texture=texture;command.view=&view;command.target=view.target;
     if(neutralTextureOperand)command.orderingTexture=orderingTexture;
-    std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+    command.projection=CaptureScreenProjection(view);
     command.rasterState=polygon.rasterState;command.layer=layer;command.alphaScale=alphaScale;
     command.depthSorted=texture->requiresDepthSort;
     if(command.depthSorted) {
@@ -2016,6 +2259,50 @@ void EcstasyFrame::AddPolygon(const frontend::FlailerPoly& polygon,
 void EcstasyFrame::AttachSolidPolys()
 {
     Require(phase_==Phase::Building,"Cannot attach solid lists in a sealed graphics frame");
+    const auto sourceTrack=[](const EcstasyDrawCommand& command) {
+        return command.kind==EcstasyDrawKind::SourceViewportClear ||
+            (command.kind==EcstasyDrawKind::SolidStrip && command.strip && command.strip->pcTrack);
+    };
+    if(std::any_of(commands_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_),commands_.end(),sourceTrack)) {
+        // PC RenderMethods and their viewport clear own their context order. The
+        // PAL texture-chain permutation is not their source draw algorithm.
+        // Keep each imported run at its native opaque-slot boundary while the
+        // original routine sorts only ordinary PAL commands, unchanged.
+        struct ImportedRun {std::size_t before{};std::vector<EcstasyDrawCommand> commands;};
+        std::vector<ImportedRun> imported;
+        std::vector<EcstasyDrawCommand> original;
+        const auto start=pendingAlphaBegin_;std::size_t opaqueBefore=0;
+        bool previousImported=false;
+        for(auto index=start;index<commands_.size();++index) {
+            auto& command=commands_[index];
+            if(sourceTrack(command)) {
+                if(!previousImported)imported.push_back({opaqueBefore,{}});
+                // Source blending/depth state is retained by34032, rather
+                // than borrowed from the base texture's PAL alpha bucket.
+                command.depthSorted=false;
+                imported.back().commands.push_back(std::move(command));
+                previousImported=true;
+            } else {
+                if(!command.depthSorted)++opaqueBefore;
+                original.push_back(std::move(command));previousImported=false;
+            }
+        }
+        commands_.resize(start);
+        commands_.insert(commands_.end(),std::make_move_iterator(original.begin()),std::make_move_iterator(original.end()));
+        AttachSolidPolys(); // No imported commands remain in this invocation.
+        Require(commands_.size()==start+opaqueBefore,"Imported source boundary lost an original opaque slot");
+        std::vector<EcstasyDrawCommand> merged;std::size_t consumed=0;
+        for(auto& run:imported) {
+            Require(run.before>=consumed && run.before<=opaqueBefore,"Imported source run has an invalid native boundary");
+            while(consumed<run.before)merged.push_back(std::move(commands_[start+consumed++]));
+            merged.insert(merged.end(),std::make_move_iterator(run.commands.begin()),std::make_move_iterator(run.commands.end()));
+        }
+        while(consumed<opaqueBefore)merged.push_back(std::move(commands_[start+consumed++]));
+        commands_.resize(start);
+        commands_.insert(commands_.end(),std::make_move_iterator(merged.begin()),std::make_move_iterator(merged.end()));
+        pendingAlphaBegin_=commands_.size();
+        return;
+    }
     // PAL10BB20 walks only the solid texture chains. The alpha arena/list
     // survives this call, including the two display calls1134A4/1135B8
     // between scenery/particles, environment remap and the later cars.
@@ -2181,7 +2468,7 @@ void EcstasyFrame::RenderScreenPolygon(const frontend::FlailerPoly& polygon,
     command.polygon=owned.get();command.texture=texture;command.view=&view;command.target=view.target;
     command.rasterState=owned->rasterState;command.zWriteEnabled=zWriteEnabled_;
     command.depthSorted=texture->requiresDepthSort;command.sortDepth=polygon.vertices[0].position[2];
-    std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+    command.projection=CaptureScreenProjection(view);
     worldPolygons_.push_back(std::move(owned));
     try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
 }
@@ -2207,6 +2494,7 @@ void EcstasyFrame::TransferZBufferRect(std::shared_ptr<SunDepthSamples> destinat
     request.nativeSampleScale=nativeSampleScale;
     request.sampleBounds=sampleBounds ? *sampleBounds:request.destination->bounds;
     request.maximumDepth=view.target->format==0x31 ? 16777215u:65535u;
+    request.sourceDepthDirect=sourceDepthDirect_;
     std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,request.clipToScreen.begin());
     depthTransfers_.push_back(request);
 }
@@ -2321,7 +2609,7 @@ void EcstasyFrame::OverlayRVMImages(const CarCinematicServices& views,ResourceRe
         }
         EcstasyDrawCommand command;command.kind=EcstasyDrawKind::MirrorOverlayPolygon;
         command.polygon=polygon.get();command.texture=texture;command.view=&rear;command.target=rear.target;
-        std::copy(rear.matrices.clipToScreen,rear.matrices.clipToScreen+16,command.clipToScreen.begin());
+        command.projection=CaptureScreenProjection(rear);
         command.rasterState=polygon->rasterState;command.zWriteEnabled=zWriteEnabled_;
         command.depthSorted=texture->requiresDepthSort;command.sortDepth=maximum;
         worldPolygons_.push_back(std::move(polygon));
@@ -2458,7 +2746,7 @@ void EcstasyFrame::DisplayRVMs(const CarCinematicServices& views,const CarCinema
     }
     EcstasyDrawCommand command;command.kind=EcstasyDrawKind::RenderTargetPolygon;
     command.polygon=polygon.get();command.view=&destination;command.target=destination.target;
-    std::copy(destination.matrices.clipToScreen,destination.matrices.clipToScreen+16,command.clipToScreen.begin());
+    command.projection=CaptureScreenProjection(destination);
     command.sampledTarget=rear.target;command.zWriteEnabled=zWriteEnabled_;
     command.rasterState=polygon->rasterState;
     worldPolygons_.push_back(std::move(polygon));
@@ -2566,7 +2854,7 @@ void EcstasyFrame::DisplayRadialBlur(const CarCinematicServices& views)
             command.polygon=owned.get();command.texture=view.radialBlurTexture;
             command.view=&view;command.target=view.target;command.rasterState=polygon.rasterState;
             command.zWriteEnabled=zWriteEnabled_;
-            std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+            command.projection=CaptureScreenProjection(view);
             worldPolygons_.push_back(std::move(owned));
             try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
         }
@@ -2607,7 +2895,7 @@ void EcstasyFrame::DisplayBlendPrevious(const CarCinematicServices& views)
         command.polygon=polygon.get();command.view=&view;command.target=view.target;
         command.sampledTarget=previous;command.sampledPreviousFrame=true;
         command.zWriteEnabled=zWriteEnabled_;command.rasterState=polygon->rasterState;
-        std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+        command.projection=CaptureScreenProjection(view);
         worldPolygons_.push_back(std::move(polygon));
         try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
         AttachSolidPolys(); // PAL10F670 calls10BB20: history solid chain only.
@@ -2615,8 +2903,7 @@ void EcstasyFrame::DisplayBlendPrevious(const CarCinematicServices& views)
 }
 
 namespace {
-void CaptureMaterialProjection(std::array<float,16>& output,const TextureInfo& texture,
-    const CarCinematicScreen& view,bool defaultCaptured=false)
+std::size_t CaptureMaterialProjectionMode(const TextureInfo& texture)
 {
     // PAL AttachSolidPolys10BC0C/10BC54..10BC78 and
     // AttachAlphaPolys10B9D8..10BA04 select the target's +8C/+90/+94
@@ -2627,14 +2914,7 @@ void CaptureMaterialProjection(std::array<float,16>& output,const TextureInfo& t
     if(!texture.descriptor || !texture.descriptor->authoredRecord || texture.descriptor->authoredRecordSize<164)
         throw std::runtime_error("World material lost its original projection selector");
     const auto mode=texture.descriptor->authoredRecord[0x75];
-    if(mode!=1 && mode!=2) {
-        if(!defaultCaptured)std::copy_n(view.matrices.clipToScreen,16,output.begin());
-        return;
-    }
-    const auto& projection=mode==1 ? view.matrices.nearProjection:view.matrices.frustumProjection;
-    output.fill(0.0f);
-    for(std::size_t axis=0;axis<3;++axis)output[axis*5]=projection.diagonal[axis];
-    std::copy(projection.translation,projection.translation+4,output.begin()+12);
+    return mode==1 || mode==2?mode:0;
 }
 }
 
@@ -2652,10 +2932,10 @@ void EcstasyFrame::RenderPolygon3D(const frontend::FlailerPoly& polygon,
     EcstasyDrawCommand command;command.zWriteEnabled=zWriteEnabled_;
     command.kind=EcstasyDrawKind::WorldPolygon;command.polygon=owned.get();
     command.textureQScale=view.pixelScale;
-    CaptureMaterialProjection(command.clipToScreen,*texture,view);
+    const auto projection=CaptureMaterialProjectionMode(*texture);
     command.texture=texture;command.view=&view;command.target=view.target;
-    std::copy(localToWorld,localToWorld+16,command.localToWorld.begin());
-    eMulMatrix(command.localToClip.data(),localToWorld,view.matrices.worldToClip);
+    command.transform=CaptureTransform(localToWorld,view);
+    command.projection=&command.transform->projections[projection];
     command.rasterState=polygon.rasterState;command.drawFlags=0x200u;
     command.vertexOrder={0,1,3,2};command.depthSorted=texture->requiresDepthSort;
     if (command.depthSorted) {
@@ -2693,11 +2973,11 @@ void EcstasyFrame::RenderWorldStrip(const std::vector<frontend::FlailerPolyVerte
     Require(vertices.size()>=3 && vertices.size()<=130,"World strip exceeds its original immediate extent");
     EcstasyDrawCommand command;command.kind=EcstasyDrawKind::WorldStrip;
     command.textureQScale=view.pixelScale;
-    CaptureMaterialProjection(command.clipToScreen,texture,view);
+    const auto projection=CaptureMaterialProjectionMode(texture);
     command.texture=&texture;command.view=&view;command.target=view.target;
     command.zWriteEnabled=zWriteEnabled_;command.drawFlags=0x200u;
-    std::copy(localToWorld,localToWorld+16,command.localToWorld.begin());
-    eMulMatrix(command.localToClip.data(),localToWorld,view.matrices.worldToClip);
+    command.transform=CaptureTransform(localToWorld,view);
+    command.projection=&command.transform->projections[projection];
     command.depthSorted=texture.requiresDepthSort;
     if(command.depthSorted) {
         float depth[4];eMulVector3(depth,view.matrices.worldToView,vertices.front().position.data());
@@ -2718,8 +2998,52 @@ struct EcstasyFrame::StripCaptureState {
     std::array<std::int32_t,5> reflectionBlend{};
 };
 
+const EcstasyDrawTransform* EcstasyFrame::CaptureTransform(const float localToWorld[16],
+    const CarCinematicScreen& view,const SceneLightContext* lighting)
+{
+    Require(localToWorld,"Draw transform has no source matrix");
+    if(liveTransformBlocks_==0 || liveTransforms_==EcstasyDrawTransformBlock::Capacity) {
+        while(liveTransformBlocks_<transformPool_.size() && transformPool_[liveTransformBlocks_].use_count()!=1)
+            ++liveTransformBlocks_;
+        if(liveTransformBlocks_==transformPool_.size())
+            transformPool_.push_back(std::make_shared<EcstasyDrawTransformBlock>());
+        capturedTransformBlocks_.push_back(transformPool_[liveTransformBlocks_++]);
+        liveTransforms_=0;
+    }
+    auto* slot=&transformPool_[liveTransformBlocks_-1]->transforms[liveTransforms_++];
+    // A pause cache or another retained command can outlive Release().
+    // Never overwrite its snapshot, even when the pool slot is reused.
+    std::copy_n(localToWorld,16,slot->localToWorld.begin());
+    eMulMatrix(slot->localToClip.data(),localToWorld,view.matrices.worldToClip);
+    slot->finiteLocalToClip=std::all_of(slot->localToClip.begin(),slot->localToClip.end(),
+        [](float value){return std::isfinite(value);});
+    std::copy_n(view.matrices.clipToScreen,16,slot->projections[0].begin());
+    for(std::size_t kind=1;kind<3;++kind) {
+        const auto& source=kind==1?view.matrices.nearProjection:view.matrices.frustumProjection;
+        auto& projection=slot->projections[kind];projection.fill(0.0f);
+        for(std::size_t axis=0;axis<3;++axis)projection[axis*5]=source.diagonal[axis];
+        std::copy_n(source.translation,4,projection.begin()+12);
+    }
+    if(lighting)slot->lighting=*lighting;else slot->lighting.reset();
+    return slot;
+}
+
+const std::array<float,16>* EcstasyFrame::CaptureScreenProjection(const CarCinematicScreen& view)
+{
+    // A view's projection can change between sky/world/UI phases. Deduplicate
+    // exact captured values, never retain its mutable matrices by address.
+    for(std::size_t index=0;index<liveScreenProjections_;++index)
+        if(std::memcmp(screenProjectionPool_[index]->data(),view.matrices.clipToScreen,16*sizeof(float))==0)
+            return screenProjectionPool_[index].get();
+    if(liveScreenProjections_==screenProjectionPool_.size())
+        screenProjectionPool_.push_back(std::make_unique<std::array<float,16>>());
+    auto* result=screenProjectionPool_[liveScreenProjections_++].get();
+    std::copy_n(view.matrices.clipToScreen,16,result->begin());return result;
+}
+
 EcstasyFrame::StripCaptureState EcstasyFrame::CaptureStripState(const float localToWorld[16],
-    const CarCinematicScreen& view,const SceneLightContext* lightContext) const
+    const CarCinematicScreen& view,const SceneLightContext* lightContext,
+    const EcstasyDrawTransform* preparedTransform)
 {
     Require(localToWorld,"Solid model has no live transform");
     StripCaptureState state;
@@ -2733,14 +3057,8 @@ EcstasyFrame::StripCaptureState EcstasyFrame::CaptureStripState(const float loca
     auto& base=state.command;
     base.kind=EcstasyDrawKind::SolidStrip;base.zWriteEnabled=zWriteEnabled_;
     base.view=&view;base.target=view.target;base.textureQScale=view.pixelScale;
-    if(lightContext)base.lightContext=std::make_shared<const SceneLightContext>(*lightContext);
-    std::copy_n(localToWorld,16,base.localToWorld.begin());
-    eMulMatrix(base.localToClip.data(),localToWorld,view.matrices.worldToClip);
-    if(dashboardProjection_) {
-        const auto& projection=view.matrices.frustumProjection;
-        for(std::size_t axis=0;axis<3;++axis)base.clipToScreen[axis*5]=projection.diagonal[axis];
-        std::copy_n(projection.translation,4,base.clipToScreen.begin()+12);
-    } else std::copy_n(view.matrices.clipToScreen,16,base.clipToScreen.begin());
+    base.transform=preparedTransform ? preparedTransform:CaptureTransform(localToWorld,view,lightContext);
+    base.projection=&base.transform->projections[dashboardProjection_?2u:0u];
     return state;
 }
 
@@ -2752,6 +3070,41 @@ void EcstasyFrame::RenderStrip(const EditorMarkerModel& model,
 {
     const auto state=CaptureStripState(localToWorld,view,lightContext);
     CaptureStrip(commands_,nextAlphaGroup_,state,model,strip,texture,material,clipClass,flags,alphaScale);
+}
+
+void EcstasyFrame::RenderSourceQuad(EditorMarkerSolidGeometry::Strip strip,const TextureInfo& texture,
+    const float localToWorld[16],const CarCinematicScreen& view)
+{
+    Require(strip.pcTrack && strip.pcTrack->technique==1,"Textured source quad lacks its source technique");
+    CaptureSourcePacket(std::move(strip),&texture,localToWorld,view);
+}
+void EcstasyFrame::RenderSourceGouraud(EditorMarkerSolidGeometry::Strip strip,
+    const float localToWorld[16],const CarCinematicScreen& view)
+{
+    Require(strip.pcTrack && strip.pcTrack->technique==5 && !strip.pcTrack->textureEnabled &&
+        strip.pcTrack->uvCount==0 && std::all_of(strip.pcTrack->textureKeys.begin(),strip.pcTrack->textureKeys.end(),
+            [](auto key){return key==0;}),"Untextured source Gouraud acquired a fabricated TAR");
+    CaptureSourcePacket(std::move(strip),nullptr,localToWorld,view);
+}
+void EcstasyFrame::CaptureSourcePacket(EditorMarkerSolidGeometry::Strip strip,const TextureInfo* texture,
+    const float localToWorld[16],const CarCinematicScreen& view)
+{
+    Require(phase_==Phase::Building && view.target && view.target->enabled && view.matricesCalculated &&
+        (!texture || texture->pixels.Data()),"Source quad has no actual frame, matrix or texture owner");
+    Require(strip.pcTrack &&
+        strip.pcTrack->sourceBlend==5 && (strip.pcTrack->destinationBlend==2 || strip.pcTrack->destinationBlend==6) &&
+        strip.positions.size()>=6 && strip.positions.size()<=48 && strip.positions.size()%6==0 &&
+        strip.textureCoordinates.size()==strip.positions.size() && strip.sourceColors.size()==strip.positions.size() &&
+        strip.colors.size()==strip.positions.size() && strip.pcTrack->extraUv.size()==strip.positions.size() &&
+        (!texture || (texture->descriptor && strip.pcTrack->uvCount==1 && strip.pcTrack->textures[0]==texture->descriptor &&
+            strip.pcTrack->textureKeys[0]==texture->descriptor->key)),
+        "Source quad packet has an invalid explicit source state or texture owner");
+    auto packet=std::make_unique<EditorMarkerSolidGeometry::Strip>(std::move(strip));
+    EcstasyDrawCommand command;command.kind=EcstasyDrawKind::SolidStrip;command.strip=packet.get();
+    command.texture=texture;command.view=&view;command.target=view.target;command.drawFlags=0x4000u;
+    command.transform=CaptureTransform(localToWorld,view);command.projection=&command.transform->projections[0];
+    command.textureQScale=view.pixelScale;command.zWriteEnabled=false;command.depthSorted=false;
+    animatedStrips_.push_back(std::move(packet));commands_.push_back(command);
 }
 
 void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
@@ -2769,38 +3122,86 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
     const auto baseIndex=output.size();
     auto& command=output.emplace_back(state.command);
     command.strip=&strip;command.model=&model;
-    if(!state.dashboardProjection)CaptureMaterialProjection(command.clipToScreen,texture,view,true);
+    if(!state.dashboardProjection)command.projection=&command.transform->projections[CaptureMaterialProjectionMode(texture)];
     else Require(texture.descriptor && texture.descriptor->authoredRecord && texture.descriptor->authoredRecordSize>=164,
         "Dashboard material lost its original projection selector");
     if(material && state.inGameMaterials && material->inGameVariant)material=material->inGameVariant.get();
     command.texture=&texture;command.lightMaterial=material;
     command.clipClass=clipClass;command.drawFlags=flags;command.alphaScale=alphaScale;
+    command.pcWindowFracture=false;
+    if(!strip.sourceColors.empty() && texture.descriptor &&
+        (texture.descriptor->key==0x0a155545u || texture.descriptor->key==0x0a155546u ||
+         texture.descriptor->key==0x0a155547u) && model.solid && model.solid->geometry &&
+        strip.textureIndex>=0 && static_cast<std::size_t>(strip.textureIndex)<model.solid->geometry->textures.size()) {
+        // Material resolution can legitimately select the source default
+        // bank for this unlit packet. The original pane binding plus the
+        // actual replacement fracture image, not that fallback's key,
+        // identifies the PC-only tint that must not colour the PS2 cracks.
+        constexpr std::uint32_t panes[]{0x7b220ddfu,0x1b0763a0u,0xe7e4ef49u,
+            0x4cdebfcau,0x60f8b13cu,0x0ab88f5du};
+        const auto original=model.solid->geometry->textures[static_cast<std::size_t>(strip.textureIndex)].key;
+        command.pcWindowFracture=std::find(std::begin(panes),std::end(panes),original)!=std::end(panes);
+    }
+    if(material && material->nativePcPaint) {
+        // PC prepare_shader_lighting clamps the surface brightness to .4.
+        // Its showroom has no surface sample. Imported courses bind their
+        // actual source physical-ground bytes; PAL tracks keep the original
+        // native light query, whose alpha is a different authored contract.
+        const float surface=state.environmentApplicationState==3 ? 0.0f:
+            command.Lighting()?(command.Lighting()->sourceSurfaceBrightness>=0.0f ?
+                command.Lighting()->sourceSurfaceBrightness:command.Lighting()->sunlightIntensity):0.0f;
+        command.pcSurfaceBrightness=std::max(0.4f,std::clamp(surface,0.0f,1.0f));
+        command.pcHotSpecular=state.environmentApplicationState!=3 && surface>0.2f ?
+            std::min(1.0f,surface+0.2f):0.0f;
+    }
     command.depthSorted=texture.requiresDepthSort;
+    if(material && material->nativePcPaint>=3) {
+        // Source PC coverage is retained independently of its reflection mask.
+        command.depthSorted=true;
+        command.rasterState={{material->nativePcPaint==4?0x01000200u:0x01000100u,0,0,0}};
+    }
     if (command.depthSorted) {
         // Complete PAL10CBF8 sort-key calculation: centre of the strip bounds,
         // then the supplied model transform, then the actual world-to-view.
         float center[4],world[4],camera[4];
         for (std::size_t axis=0;axis<3;++axis)center[axis]=(strip.minimum[axis]+strip.maximum[axis])*0.5f;
-        center[3]=1.0f;eMulVector4(world,command.localToWorld.data(),center);
+        center[3]=1.0f;eMulVector4(world,command.LocalToWorld().data(),center);
         eMulVector4(camera,view.matrices.worldToView,world);command.sortDepth=camera[2];
     }
     if(flags&0x140u) {
-        Require(command.lightContext && material && strip.normals.size()==strip.positions.size(),
+        Require(command.Lighting() && material && strip.normals.size()==strip.positions.size(),
             "Reflected strip lacks its original normal/material/light context");
         command.orderingTexture=&texture;
-        if(command.depthSorted)command.alphaGroup=++alphaGroups;
+        const bool pcReflection=material->nativePcPaint && (flags&0x100u);
+        if(command.depthSorted || pcReflection)command.alphaGroup=++alphaGroups;
+        if(material->nativePcPaint>=3 || pcReflection) {
+            // Shipped EASVehicle Paint/Rubber/Glass all mask environment RGB
+            // with t0.a (the car atlas), never t1.a (the environment image).
+            // Retain that source operand in the destination-alpha lane just
+            // before the reflection; this does not change body coverage.
+            EcstasyDrawCommand mask=command;mask.pcGlassMask=true;mask.rasterState={{0x00000202u,0,0,0}};
+            output.push_back(mask);
+        }
         // Source VU0618 updates the base alpha, then0348/0350 submits
         // that base packet. The separate0320 context reuses its ST/RGBA
         // with the real SpecularFalloff texture and destination-alpha ALPHA58.
         if(flags&0x40u) {
             Require(state.specularFalloffTexture && state.specularFalloffTexture->pixels.Data(),
                 "Specular material has no authored SpecularFalloff texture");
-            EcstasyDrawCommand specular=command;specular.kind=EcstasyDrawKind::SolidSpecularStrip;
+            EcstasyDrawCommand specular=output[baseIndex];specular.kind=EcstasyDrawKind::SolidSpecularStrip;
+            specular.pcWindowFracture=false;
             specular.texture=state.specularFalloffTexture;specular.rasterState={{0x01010200u,64,0,0}};
             output.push_back(specular);
         }
         if(!(flags&0x100u))return;
+        if(pcReflection && (flags&0x40u)) {
+            // A preceding specular packet writes destination alpha too.
+            // Restore this strip's source mask for the environment packet.
+            EcstasyDrawCommand mask=output[baseIndex];mask.pcGlassMask=true;mask.rasterState={{0x00000202u,0,0,0}};
+            output.push_back(mask);
+        }
         EcstasyDrawCommand reflection=output[baseIndex];reflection.kind=EcstasyDrawKind::SolidReflectionStrip;
+        reflection.pcWindowFracture=false;
         // PAL10B08C..10B0F8: only the second reflection context outside
         // the frontend uses these five writable ALPHA selectors. Material
         // ALPHA and the first reflection context keep their own source state.
@@ -2810,13 +3211,13 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
             (static_cast<std::uint32_t>(blend[1])<<8) |
             (static_cast<std::uint32_t>(blend[2])<<16) |
             (static_cast<std::uint32_t>(blend[3])<<24);
-        reflection.rasterState={{overrideReflection ? reflectionAlpha:0x01000200u,
+        reflection.rasterState={{material->nativePcPaint ? 0x01010200u:overrideReflection ? reflectionAlpha:0x01000200u,
             static_cast<std::uint32_t>(state.environmentApplicationState==3 ? 64:overrideReflection ? blend[4]:16),0,0}};
         if(state.environmentApplicationState==3) {
             Require(state.frontendEnvironmentTexture && state.frontendEnvironmentTexture->pixels.Data(),
                 "Frontend reflected strip has no loaded CarSelectEnvMap texture");
             reflection.texture=state.frontendEnvironmentTexture;
-            reflection.showcaseEnvironmentBlend=true;
+            reflection.showcaseEnvironmentBlend=!material->nativePcPaint;
         } else {
             Require(state.environment,"Reflected strip has no original environment-map owner");
             reflection.texture=nullptr;reflection.sampledTarget=&state.environment->MappedTarget();
@@ -2851,36 +3252,6 @@ static float NativeSpecularResponse(const EditorMarkerLightMaterial& material,
 // A material/light pair is immutable while its sealed frame is gathered.
 // Prepare these products once for a strip group; the vertex evaluator keeps
 // the original diffuse/specular addition and quantization order unchanged.
-struct NativeVertexLighting {
-    std::array<float,4> ambient{};
-    std::array<std::array<float,3>,4> diffuse{},specular{};
-    bool materialAlpha{},litSpecular{},alphaSpecular{},needReflection{};
-};
-static NativeVertexLighting PrepareNativeVertexLighting(const SceneLightContext& context,
-    const EditorMarkerLightMaterial& material,std::uint32_t flags)
-{
-    const auto* coefficients=material.NativeCoefficients();
-    const bool materialAlpha=(flags&4u)!=0;
-    const bool rgbSpecular=coefficients[8]!=0.0f || coefficients[9]!=0.0f ||
-        coefficients[10]!=0.0f;
-    const bool litSpecular=(flags&0x80u) && (rgbSpecular ||
-        (materialAlpha && coefficients[15]!=0.0f));
-    const bool alphaSpecular=(flags&0x40u) && coefficients[15]!=0.0f;
-    const bool needReflection=litSpecular || alphaSpecular;
-    NativeVertexLighting result;
-    result.materialAlpha=materialAlpha;result.litSpecular=litSpecular;
-    result.alphaSpecular=alphaSpecular;result.needReflection=needReflection;
-    if(flags&0x80u)for(std::size_t axis=0;axis<4;++axis) {
-        result.ambient[axis]=axis==3 && materialAlpha ? coefficients[14]:context.colorMatrix[12+axis];
-        for(std::size_t light=0;light<3;++light) {
-            result.diffuse[axis][light]=axis<3 ? context.colorMatrix[light*4+axis]*coefficients[4+axis]:
-                (materialAlpha ? 0.0f:context.colorMatrix[light*4+axis]);
-            result.specular[axis][light]=axis<3 ? context.colorMatrix[light*4+axis]*coefficients[8+axis]:
-                (materialAlpha && light==0 ? coefficients[15]:0.0f);
-        }
-    }
-    return result;
-}
 static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& context,
     const EditorMarkerLightMaterial& material,const float position[3],const float normal[3],
     std::uint16_t color,std::uint32_t flags,const NativeVertexLighting& lighting,
@@ -2893,6 +3264,19 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
     const bool litSpecular=lighting.litSpecular;
     const bool alphaSpecular=lighting.alphaSpecular;
     const bool needReflection=lighting.needReflection;
+    if(context.sourceTrackCarLighting && material.nativePcPaint && material.nativePcPaint<3 &&
+        material.nativeDomain==EditorMarkerLightMaterialDomain::InGame && (flags&0x80u)) {
+        // EASVehiclePaint/Rubber source VS: world-normal up*.5+.5,
+        // interpolate the two source hemispheres, MIN RGB with one. The
+        // directional half-vector is a separate reflection/highlight pass;
+        // adding PAL diffuse here would illuminate the PC atlas twice.
+        float up=0.0f;for(std::size_t axis=0;axis<3;++axis)up+=normal[axis]*context.sourceAmbientUp[axis];
+        const float sky=up*.5f+.5f,ground=1.0f-sky;
+        std::array<float,4> output{{0,0,0,1}};
+        for(std::size_t axis=0;axis<3;++axis)
+            output[axis]=std::min(sky*context.sourceAmbientSky[axis]+ground*context.sourceAmbientGround[axis],1.0f);
+        return output;
+    }
     float reflection[3]{};
     if(needReflection && preparedReflection)std::copy(preparedReflection,preparedReflection+3,reflection);
     else if(needReflection) {
@@ -2937,7 +3321,7 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
         for(std::size_t light=0;light<3;++light) {
             value+=lighting.specular[axis][light]*specular[light];
         }
-        if(axis<3) {
+        if(axis<3 && !material.nativePcPaint) {
             const float authored=static_cast<float>(((color>>(axis*5))&31u)*8u);
             value*=1.0f+(authored-255.0f)*coefficients[3];
         }
@@ -2956,6 +3340,7 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
         Require(std::isfinite(alpha),"Released specular alpha is non-finite");
         output[3]=static_cast<float>(static_cast<std::int32_t>(std::clamp(alpha,0.0f,255.0f)))/128.0f;
     }
+    if(material.nativePcPaint && material.nativePcPaint<3)output[3]=1.0f;
     return output;
 }
 
@@ -2972,6 +3357,21 @@ static EcstasyReflectionVertex ReflectNativeVertex(const SceneLightContext& cont
     std::uint16_t color,std::uint32_t flags,const NativeVertexLighting* lighting,
     bool reuseBaseColor=false)
 {
+    std::array<float,4> pcHighlight{{0,0,0,1}};
+    if(material.nativePcPaint) {
+        const auto unit=[](std::array<float,3> v) {float length=0;for(const auto x:v)length+=x*x;
+            if(length>0)for(auto& x:v)x/=std::sqrt(length);return v;};
+        const auto eye=unit({context.localEye[0]-position[0],context.localEye[1]-position[1],context.localEye[2]-position[2]});
+        const auto halfVector=unit({eye[0]+context.directionMatrix[0],eye[1]+context.directionMatrix[4],eye[2]+context.directionMatrix[8]});
+        const auto n=unit({normal[0],normal[1],normal[2]});float dot=0;
+        for(std::size_t a=0;a<3;++a)dot+=n[a]*halfVector[a];dot=std::max(dot,0.0f);
+        const auto* c=material.NativeCoefficients();const float response=std::pow(dot,c[0])+
+            (material.nativePcPaint==1 && c[13]!=0?std::pow(dot,c[12]):0.0f);
+        for(std::size_t axis=0;axis<3;++axis) {
+            const float tint=std::clamp(c[8+axis]+(material.nativePcPaint==1?c[1]*context.colorMatrix[axis]/255.0f:0.0f),0.0f,1.0f);
+            pcHighlight[axis]=std::clamp(tint*response,0.0f,1.0f);
+        }
+    }
     // Native PC sphere-map direction. No console reciprocal-root or VU
     // bit interpretation remains in the vertex hot path.
     const auto inverseLength=[](float squared) {
@@ -3002,8 +3402,8 @@ static EcstasyReflectionVertex ReflectNativeVertex(const SceneLightContext& cont
     const float sphereInverse=inverseLength(squared);
     EcstasyReflectionVertex output;
     output.uv={{0.5f+(mapped[0]*sphereInverse)*0.5f,0.5f+(mapped[1]*sphereInverse)*0.5f}};
-    output.color={{1,1,1,1}};
-    if((flags&4u) && !reuseBaseColor) {
+    output.color=material.nativePcPaint?pcHighlight:std::array<float,4>{{1,1,1,1}};
+    if(!material.nativePcPaint && (flags&4u) && !reuseBaseColor) {
         if(flags&0x80u) {
             Require(lighting!=nullptr,"Reflected vertex lost its prepared material lighting");
             output.color=EvaluateNativeVertexColor(context,material,position,normal,color,flags,*lighting,reflection);
@@ -3014,7 +3414,8 @@ static EcstasyReflectionVertex ReflectNativeVertex(const SceneLightContext& cont
     const auto* coefficients=material.NativeCoefficients();
     const float alpha=coefficients[7]+coefficients[11]*mapped[2];
     Require(std::isfinite(alpha),"Environment material produced non-finite alpha");
-    output.color[3]=static_cast<float>(static_cast<std::uint32_t>(convertFloatToInt32(alpha))&255u)/128.0f;
+    output.color[3]=material.nativePcPaint>=3?1.0f:
+        static_cast<float>(static_cast<std::uint32_t>(convertFloatToInt32(alpha))&255u)/128.0f;
     return output;
 }
 
@@ -3032,7 +3433,7 @@ EcstasyReflectionVertex EcstasyReflectVertex(const SceneLightContext& context,
 std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float localToWorld[16],
     const CarCinematicScreen& view,std::uint32_t flags,float alphaScale,std::int32_t worldFrames,
     const SceneLightContext* lightContext,const std::vector<std::array<float,16>>* boneMatrices,bool emitGeometry,
-    const std::vector<EcstasyVisibleStrip>* preparedVisibility)
+    const std::vector<EcstasyVisibleStrip>* preparedVisibility,const EcstasyDrawTransform* preparedTransform)
 {
     // PAL10DC80 delegates rigid animation before culling and texture-table
     // replacement before strip dispatch. The source's temporary DMA memory
@@ -3080,7 +3481,12 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     if(!emitGeometry)return 0;
     const auto& geometry=*model.solid->geometry;
     const auto start=commands_.size();
-    const auto state=CaptureStripState(localToWorld,view,lightContext);
+    // The native caller may share a snapshot for static world-space models
+    // in this same view/light context. Rigid animation still evaluates first;
+    // a changed source matrix gets its own normally captured snapshot.
+    const auto* shared=preparedTransform &&
+        std::memcmp(preparedTransform->localToWorld.data(),localToWorld,16*sizeof(float))==0 ? preparedTransform:nullptr;
+    const auto state=CaptureStripState(localToWorld,view,lightContext,shared);
     const bool environmentEnabled=environmentMappingEnabled!=0;
     std::size_t count=0;
     for(const auto& run:visible)count+=run.count;
@@ -3089,14 +3495,21 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     constexpr std::size_t minimumParallelStrips=512,stripsPerChunk=64;
     const bool parallel=!staticTextureIndex_ && count>=minimumParallelStrips &&
         NativeSceneEffectiveHardwareConcurrency()>1;
-    if(parallel) {
+    const bool indexedBindings=staticTextureIndex_ && count>=32 && geometry.textures.size()<=count/4;
+    if(parallel || indexedBindings) {
         // LookupDescriptor can rebuild a lazy resource index. Resolve every
         // binding on the owner after the original shared-table replacement;
         // workers consume these actual TextureInfo pointers without any
         // registry access, even if optional cache allocation failed.
         textures.reserve(geometry.textures.size());
-        for(const auto& binding:geometry.textures)
-            textures.push_back(textureInfoForDescriptor(binding.texture));
+        for(const auto& binding:geometry.textures) {
+            if(indexedBindings) {
+                const auto found=staticTextureIndex_->find(binding.texture);
+                // An unused binding need not be realized. Preserve the
+                // original missing-texture guard at actual strip capture.
+                textures.push_back(found==staticTextureIndex_->end()?nullptr:found->second);
+            }else textures.push_back(textureInfoForDescriptor(binding.texture));
+        }
     }
     const EditorMarkerLightMaterial* fallbackMaterial=nullptr;
     if(model.resources) {
@@ -3112,9 +3525,26 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         Require(index<geometry.strips.size(),"Visible strip run leaves its actual model");
         const auto& strip=geometry.strips[index];
         if (strip.flags&0x400u)return;
+        if(untexturedPcGouraud(strip)) {
+            // NamedGouraud's source shader consumes authored RGBA, never a TAR.
+            // Capture a real textureless command; Vulkan's unused descriptor
+            // bindings are owned by the backend, not a fabricated game image.
+            Require(!boneMatrices && !state.dashboardProjection,"Unsupported animated source NamedGouraud owner");
+            Require(state.phase==Phase::Building && view.target && view.target->enabled && view.matricesCalculated,
+                "Source NamedGouraud lacks its actual frame/target/matrix owner");
+            Require(strip.positions.size()==strip.textureCoordinates.size() && strip.positions.size()==strip.colors.size() &&
+                strip.sourceColors.size()==strip.positions.size(),"Source NamedGouraud channels have different extents");
+            if((flags&8u) || strip.positions.size()<3)return;
+            auto& command=output.emplace_back(state.command);command.strip=&strip;command.model=&model;
+            command.texture=nullptr;command.lightMaterial=nullptr;command.depthSorted=false;
+            command.clipClass=clipClass;command.drawFlags=strip.flags&~0x1c0u;
+            if(clipClass==1)command.drawFlags|=0x200u;
+            command.alphaScale=alphaScale;return;
+        }
         const auto& descriptor=stripTexture(geometry,strip);
         const TextureInfo* texture=nullptr;
-        if(staticTextureIndex_) {
+        if(indexedBindings)texture=textures[static_cast<std::size_t>(strip.textureIndex)];
+        else if(staticTextureIndex_) {
             const auto found=staticTextureIndex_->find(&descriptor);
             if(found!=staticTextureIndex_->end())texture=found->second;
         } else texture=parallel ? textures[static_cast<std::size_t>(strip.textureIndex)]:
@@ -3197,10 +3627,8 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     for(std::size_t index=0;index<chunkCount;++index) {
         auto& chunk=chunks[index];
         for(auto& strip:chunk.animatedStrips)animatedStrips_.push_back(std::move(strip));
-        for(auto& command:chunk.commands) {
-            if(command.alphaGroup)command.alphaGroup+=nextAlphaGroup_;
-            commands_.push_back(std::move(command));
-        }
+        for(auto& command:chunk.commands)if(command.alphaGroup)command.alphaGroup+=nextAlphaGroup_;
+        commands_.insert(commands_.end(),chunk.commands.begin(),chunk.commands.end());
         nextAlphaGroup_+=chunk.alphaGroups;
     }
     return commands_.size()-start;
@@ -3319,12 +3747,22 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         }
     };
     const auto* sky=scene.track ? scene.track->Sky():nullptr;
+    // Source-PC gameplay draws compartments, then sky and persistent models
+    // in one main viewport. This is a per-frame binding to the live course,
+    // not a PC-car flag or a setting retained after returning to frontend.
+    const auto* sourceTrack=scene.flow && scene.flow->inGameFlag && applicationState!=3 &&
+        scene.track && scene.track->trackFile && scene.track->trackFile->Loaded() ?
+        scene.track->trackFile->Resources().track:nullptr;
+    const bool sourceViewport=sourceTrack && sourceTrack->CurrentInfo() &&
+        sourceTrack->CurrentInfo()->nativeAddonFlags && scene.track->trackFile->Resources().terrain &&
+        scene.track->trackFile->Resources().terrain->Topology().importedGroundCount>0;
     // PAL112E38 disables Z writes for the sky packet group; PAL112F24
     // restores them after its flush. Depth testing remains enabled, so
     // opaque frontend cars already submitted can still occlude the sky.
     frame.SetZWriteState(0);
     if(sky)for(std::size_t i=1;i<10;++i) {
         auto& view=views.screens[i];if(!active(view))continue;
+        if(sourceViewport && i<4)continue;
         Require(ecstasyViewCalculateMatrices(&views,&view,100.0f,50000.0f,0)==CAR_CINEMATIC_OK,
             "Original sky projection could not be calculated");
         ecstasyViewSetCurrent(&views,&view);sky->StuffSky(view,frame,scene.clock->worldTimeFrames);
@@ -3347,9 +3785,17 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // PAL113030..11304C supplies32 only to the cubemap culling far
         // override. Raster/depth projection retains the actual camera range.
         const float clipFar=view.id>=4 && view.id<10 ? 32.0f:0.0f;
-        Require(ecstasyViewCalculateMatrices(&views,&view,0,0,clipFar)==CAR_CINEMATIC_OK,
+        // Original PC environment_view initializes controller+60 to15000.
+        // Adapt only the imported main render frustum; preserve Camera state,
+        // near/FOV and the existing user distance expansion. Auxiliary PAL
+        // environment targets retain their separately authored projection.
+        const bool sourceView=sourceViewport && i<4;
+        const float sourceFar=sourceView ? 15000.0f*nativeViewDistanceScale(view.id):0.0f;
+        Require(ecstasyViewCalculateMatrices(&views,&view,0,sourceFar,clipFar)==CAR_CINEMATIC_OK,
             "Original world projection could not be calculated");
         ecstasyViewSetCurrent(&views,&view);
+        if(sourceView)frame.AppendSourceViewportClear(view);
+        const auto sourceFirst=frame.Commands().size();
         // PAL10F928 reads TheRaceParameters+0C (the retained reverse owner).
         // Its0/1 gates are independent of the auxiliary-view bits.
         std::uint32_t mask=(views.presentationLayout==3 || views.presentationLayout==4) ? 0x10u:0x11u;
@@ -3360,6 +3806,13 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             if(scene.parameters->reverse==1)mask|=4u;
             scenery->Render(view,frame,mask,scene.clock->worldTimeFrames,
                 scene.retainPausedScenery,scene.emitSceneryGeometry);
+            if(sourceView && sky && scene.emitSceneryGeometry) {
+                const auto skyFirst=frame.Commands().size();
+                sky->StuffSky(view,frame,scene.clock->worldTimeFrames);
+                frame.PlaceSourceSkyBeforeDirectory(sourceFirst,skyFirst,view);
+            }
+            if(i<4 && scene.emitSceneryGeometry && scenery->SourceStartLineCount())
+                (void)scenery->RenderSourceStartLines(view,frame);
         }
         // PAL113250 follows StuffScenery11321C and precedes the sun and
         // active camera mover. NIS actors retain their actual replay poses.
@@ -3367,7 +3820,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             (void)DrawNisObjects(*scene.track->NisManagers(),view,frame);
         // PAL113284 follows NIS and precedes RenderClans. Only the source
         // transfer operation is gated by InGameFlag; glare owns its timer.
-        if(i<4)resources->Sun().StuffSun(view,frame,*scene.clock,
+        if(i<4 && !resources->Sun().HasSourceGlows())resources->Sun().StuffSun(view,frame,*scene.clock,
             scene.flow && scene.flow->inGameFlag!=0);
         // PAL1132C4 -> RenderClans1AB810 consumes the original world's
         // live SkidSets on primary views1..3. The source1AACC0 polygons
@@ -3458,6 +3911,27 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     // OverlayRVMImages1137F4 has its own following solid/alpha flush, before
     // DisplayRVMs later samples the completed offscreen image.
     frame.AttachAlphaPolys();
+    // SOURCE_PC_EFFECTS_AFTER_CARS: source PC immediate effects follow its
+    // vehicle preparation/draws. Imported additive packets must not enter
+    // the earlier PAL particle stage and be overwritten by later car paint.
+    // Ordinary PAL sunlight/particles retain their existing owners/order.
+    // TrackB decoding publishes the source descriptors before asynchronous
+    // textures and ActivateTrack's image borrows are ready. Use the same
+    // GameFlow publication as scenery, including loading and teardown frames.
+    if(scene.flow && scene.flow->inGameFlag && resources->Sun().HasSourceGlows()) {
+        for(std::size_t i=1;i<4;++i)if(active(views.screens[i])) {
+            ecstasyViewSetCurrent(&views,&views.screens[i]);
+            resources->Sun().StuffSun(views.screens[i],frame,*scene.clock,
+                scene.flow && scene.flow->inGameFlag!=0);
+        }
+        frame.AttachSolidPolys();frame.AttachAlphaPolys();
+    }
+    if(scene.flow && scene.flow->inGameFlag && scene.effects) {
+        for(std::size_t i=1;i<4;++i)if(active(views.screens[i])) {
+            ecstasyViewSetCurrent(&views,&views.screens[i]);
+            (void)RenderSourceWorldParticles(scene.effects->Particles(),resources->Effects(),views.screens[i],frame);
+        }
+    }
     if(scene.track)frame.OverlayRVMImages(views,scene.track->files.Registry());
     frame.AttachAlphaPolys();
     // PAL113818..113880: cockpit models use the third captured projection,
@@ -3561,11 +4035,12 @@ void EcstasyFrame::BeginNextFrame()
 {
     Require(phase_==Phase::Complete,"Only a completed graphics frame can be reused");
     Require(commands_.empty() && pendingAlphaCommands_.empty() && orderingScratch_.empty() &&
+        capturedTransformBlocks_.empty() && liveTransformBlocks_==0 && liveTransforms_==0 && liveScreenProjections_==0 &&
         visibleScratch_.empty() && modelStripScratch_.empty() && modelTextureScratch_.empty() && depthTransfers_.empty() &&
         retainedStrips_.empty() && worldPolygons_.empty() && liveWorldStrips_==0 &&
         animatedStrips_.empty() && liveParticleGroups_==0 && !textureAnimationResources_,
         "Completed graphics frame still owns a submitted borrower");
-    zWriteEnabled_=true;dashboardProjection_=false;inGameMaterials_=false;pendingAlphaBegin_=0;nextAlphaGroup_=0;nextFeedbackGroup_=0;
+    zWriteEnabled_=true;dashboardProjection_=false;inGameMaterials_=false;sourceDepthDirect_=false;sourceTrackFog_={};sourceTrackSkyFog_={};pendingAlphaBegin_=0;nextAlphaGroup_=0;nextFeedbackGroup_=0;
     displayTranslation_={};sourceDisplayExtent_={};textureTime_=0;
     environment_=nullptr;frontendEnvironmentTexture_=nullptr;specularFalloffTexture_=nullptr;
     environmentApplicationState_=0;renderFrameCounter_=0;environmentUpdated_=false;advancesPresentation_=true;
@@ -3588,5804 +4063,27 @@ void EcstasyFrame::Release() noexcept
     animatedStrips_.clear();
     for (auto* strip:retainedStrips_)strip->pool->Complete(*strip);
     retainedStrips_.clear();
+    capturedTransformBlocks_.clear();
+    liveTransformBlocks_=0;liveTransforms_=0;liveScreenProjections_=0;
 }
-std::vector<std::uint8_t> DecodeTextureMipRgba(const TextureInfo& texture,
-    std::uint32_t level,std::size_t sourceOffset,std::size_t sourceBytes,
-    std::uint32_t& width,std::uint32_t& height,bool repeatedPadding)
-{
-    const auto* descriptor=texture.descriptor;
-    Require(descriptor && descriptor->authoredRecord && descriptor->authoredRecordSize>=164,
-        "Vulkan upload lacks the final TextureInfo descriptor");
-    const auto* wire=descriptor->authoredRecord;
-    const std::uint32_t authoredWidth=ReadU16(wire+0x24)>>level,authoredHeight=ReadU16(wire+0x26)>>level;
-    Require(wire[0x48]<=14 && wire[0x49]<=14,"Invalid authored texture log dimensions");
-    Require(level<=wire[0x48] && level<=wire[0x49],"Authored mip exceeds its texture dimensions");
-    width=(1u<<wire[0x48])>>level;height=(1u<<wire[0x49])>>level;
-    Require(authoredWidth && authoredHeight && authoredWidth<=width && authoredHeight<=height,
-        "Invalid authored texture dimensions");
-    const auto count=static_cast<std::size_t>(authoredWidth)*authoredHeight;
-    const auto* source=texture.pixels.Data();const auto* palette=texture.palette.Data();
-    const auto psm=wire[0x4a],palettePsm=wire[0x4b];
-    Require(source && sourceOffset<=texture.pixels.size && sourceBytes<=texture.pixels.size-sourceOffset,
-        "Vulkan upload has no complete retained authored mip");
-    source+=sourceOffset;
-    // The ordinary PAL109990 downloader chooses a preconverted32-bit stream
-    // when this mip's byte55+4*level is nonzero (109CF0..109D20). The static108BB8
-    // helper does not take that branch. TEX0 retains the original PSM and
-    // power-of-two dimensions (10ABC0). Decode directly into a native image;
-    // no console memory, command interpreter or emulated graphics state.
-    const std::size_t required=psm==0 || psm==1 ? count*4 : psm==0x13 ? count : psm==0x14 ? (count+1)/2 : 0;
-    Require(required && required<=sourceBytes,
-        "Vulkan texture format is unsupported or its final pixel extent is truncated");
-    std::size_t paletteColors{};
-    if (psm==0x13 || psm==0x14) {
-        // PAL109B80..109BE0 transfers the authored byte count at+3C.
-        // Shipped PSMT8 textures can use only32 RGBA colors (128 bytes).
-        // Validate that actual palette and each referenced entry; unused
-        // entries need no fabricated colors or full256-entry allocation.
-        Require(palette && palettePsm==0 && texture.paletteBytes>0 &&
-            !(texture.paletteBytes%4) && texture.palette.size>=static_cast<std::size_t>(texture.paletteBytes),
-            "Vulkan indexed texture requires its authored RGBA32 palette");
-        paletteColors=static_cast<std::size_t>(texture.paletteBytes)/4u;
-    }
-    const auto bufferWidth=wire[0x54+4*level];
-    const bool converted=wire[0x55+4*level]!=0;
-    if(converted)Require((psm==0x13 || psm==0x14) && bufferWidth>=2 &&
-        !(bufferWidth&1u) && !(authoredWidth&1u) &&
-        authoredHeight%(psm==0x14 ? 4u:2u)==0,
-        "Unsupported authored preconverted texture extent");
-    // Each table entry names a physical block, not mutable runtime state.
-    // GS manual6.0 sections8.3.1/8.3.3/8.3.4 supply the pixel layout.
-    static constexpr std::uint8_t blocks4[8][4]={
-        {0,2,8,10},{1,3,9,11},{4,6,12,14},{5,7,13,15},
-        {16,18,24,26},{17,19,25,27},{20,22,28,30},{21,23,29,31}};
-    static constexpr std::uint8_t blocks8[4][8]={
-        {0,1,4,5,16,17,20,21},{2,3,6,7,18,19,22,23},
-        {8,9,12,13,24,25,28,29},{10,11,14,15,26,27,30,31}};
-    // Authored UVs use TEX0's power-of-two extent even when the uploaded
-    // rectangle is smaller. Preserve the retained texels before extending
-    // only repeated axes below; clamp-only padding remains transparent.
-    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(width)*height*4);
-    for (std::size_t pixel=0;pixel<count;++pixel) {
-        const std::uint8_t* color{};
-        if (psm==0 || psm==1) color=source+pixel*4;
-        else {
-            std::size_t byteOffset=psm==0x13 ? pixel:pixel/2;
-            unsigned shift=psm==0x13 ? 0u:static_cast<unsigned>(pixel&1u)*4u;
-            if(converted) {
-                const auto x=static_cast<std::uint32_t>(pixel%authoredWidth);
-                const auto y=static_cast<std::uint32_t>(pixel/authoredWidth);
-                const auto pages=static_cast<std::uint32_t>(bufferWidth)/2u;
-                const auto pageHeight=psm==0x14 ? 128u:64u;
-                const auto blockWidth=psm==0x14 ? 32u:16u;
-                const auto page=x/128u+(y/pageHeight)*pages;
-                const auto block=psm==0x14 ? blocks4[(y%128u)/16u][(x%128u)/32u]:
-                    blocks8[(y%64u)/16u][(x%128u)/16u];
-                const auto column=(y%16u)/4u,cx=x%blockWidth,cy=y%4u;
-                const auto word=(cx&1u)+((cy&1u)<<1u)+((cx&2u)<<1u)+
-                    ((((cx>>2u)&1u)^(cy>>1u)^(column&1u))<<3u);
-                const auto lane=(cx/8u)*2u+cy/2u;
-                // Invert the32-bit layout to address the retained export
-                // stream directly. This is a format conversion, not VRAM.
-                const auto blockX=(block&1u)|((block>>1u)&2u)|((block>>2u)&4u);
-                const auto blockY=((block>>1u)&1u)|((block>>2u)&2u);
-                const auto sourceX=(page%pages)*64u+blockX*8u+(word&1u)+((word>>1u)&6u);
-                const auto sourceY=(page/pages)*32u+blockY*8u+column*2u+((word>>1u)&1u);
-                byteOffset=(static_cast<std::size_t>(sourceY)*(authoredWidth/2u)+sourceX)*4u+
-                    (psm==0x14 ? lane/2u:lane);
-                shift=psm==0x14 ? (lane&1u)*4u:0u;
-                Require(byteOffset<required,"Preconverted texture addresses outside its actual authored mip");
-            }
-            std::uint32_t index=(source[byteOffset]>>shift)&(psm==0x13 ? 255u:15u);
-            // Imported PSMT8 palettes retain their on-disk CLUT layout;
-            // native-generated movie palettes have no console permutation.
-            if(psm==0x13 && !texture.palette.nativeLinearPalette)
-                index=(index&~24u)|((index&8u)<<1)|((index&16u)>>1);
-            Require(index<paletteColors,"Vulkan indexed pixel exceeds its authored palette");
-            color=palette+index*4;
-        }
-        const auto destination=(pixel/authoredWidth*width+pixel%authoredWidth)*4;
-        std::copy_n(color,3,rgba.data()+destination);
-        // Retain the original alpha byte. Expanding it to UNORM unity here
-        // rounds authored48 upward and loses all values above128. The shader
-        // converts the sampled byte to the GS128-unit scale before TFX.
-        rgba[destination+3]=psm==1 ? 128u:color[3];
-    }
-    // Native PC texture conversion: bilinear/mip sampling at a repeated
-    // NPOT edge must not mix the last authored texel with fabricated RGBA0.
-    // RIVER_TOP is384 wide in a512-wide TEX0 domain. Extend its repeat using
-    // actual decoded texels, including their original alpha, at EVERY mip.
-    // This replaces console allocation aliases with a defined native image;
-    // it does not reconstruct GS memory or change UVs/filter/material state.
-    const bool repeatS=authoredWidth<width && (wire[0x4c]&1u)!=0;
-    const bool repeatT=authoredHeight<height && (wire[0x4c]&2u)!=0;
-    if(repeatedPadding && (repeatS || repeatT))for(std::uint32_t y=0;y<height;++y)for(std::uint32_t x=0;x<width;++x) {
-        const bool outsideS=x>=authoredWidth,outsideT=y>=authoredHeight;
-        if((!outsideS && !outsideT) || (outsideS && !repeatS) || (outsideT && !repeatT))continue;
-        const auto sourcePixel=(static_cast<std::size_t>(y%authoredHeight)*width+x%authoredWidth)*4u;
-        const auto destination=(static_cast<std::size_t>(y)*width+x)*4u;
-        std::copy_n(rgba.data()+sourcePixel,4,rgba.data()+destination);
-    }
-    return rgba;
-}
-
 } // namespace hp2
 void graphicsNotifyPresentationComplete() noexcept {
     graphicsVideoBlankCounter.fetch_add(1,std::memory_order_release);
 }
 
 #ifdef HP2_ENABLE_VULKAN
-// Windows/Vulkan adaptation of the proven EcstasyE.cpp rendering boundary.
-// It consumes the same native frame and final TextureInfo records. No GS,
-// DMA, console memory or alternate gameplay state is emulated here.
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define VK_USE_PLATFORM_WIN32_KHR
-#include <windows.h>
-#endif
-#include <vulkan/vulkan.h>
-#include <chrono>
-#include <algorithm>
-#include <limits>
-#include <map>
-#include <string>
-#include <tuple>
+#include "inc/EcstasyDataE.hpp"
 
 namespace hp2 {
 namespace {
-void vkRequired(VkResult result,const char* action)
-{
-    if (result!=VK_SUCCESS)
-        throw std::runtime_error(std::string(action)+" failed (VkResult "+std::to_string(result)+")");
-}
-
-// GLSL and the validated SPIR-V arrays are maintained together here.
-// Normal Visual Studio builds consume the embedded arrays directly and do
-// not require Python or a shader compiler.
-[[maybe_unused]] constexpr char vulkanVertexGLSL[]=R"glsl(#version 450
-#ifndef NATIVE_PARTICLES
-layout(location=0) in vec4 vertexPosition;
-layout(location=1) in vec3 vertexTexture;
-layout(location=2) in vec4 vertexColor;
-layout(location=3) in vec2 vertexLod;
-layout(location=4) in uint vertexGlyphBounds;
-layout(location=5) in vec3 vertexNormal;
-#endif
-layout(std430,set=1,binding=0) readonly buffer NativeFrameData {
-    vec4 values[];
-} frameData;
-layout(location=0) out vec3 uvq;
-layout(location=1) out vec4 color;
-layout(location=2) flat out vec2 lodParameters;
-layout(location=3) flat out uint glyphBoundsIndex;
-#ifdef BATCHED_TEXTURES
-layout(location=4) flat out uint textureIndex;
-#endif
-// All material passes retain one invariant, explicitly ordered projection.
-invariant gl_Position;
-layout(push_constant) uniform NativeDrawParameters {
-    layout(offset=0) int textureFunction;
-    layout(offset=4) int alphaTest;
-    layout(offset=8) float lodScale;
-    layout(offset=12) int minification;
-    layout(offset=16) mat4 nativeModelToClip;
-    layout(offset=80) vec4 nativeClipMapping;
-    layout(offset=96) int nativeTransformMode;
-    layout(offset=100) float nativeTextureQScale;
-    layout(offset=104) uint nativeShadingIndex;
-} native;
-#ifdef NATIVE_PARTICLES
-void main() {
-    uint first=native.nativeShadingIndex+uint(gl_InstanceIndex)*6u;
-    vec4 corner=frameData.values[first+uint(gl_VertexIndex)];
-    vec4 depthAndLod=frameData.values[first+4u];
-    gl_Position=vec4(corner.xy,depthAndLod.x,1.0);
-    uvq=vec3(corner.zw,1.0);
-    color=frameData.values[first+5u];
-    lodParameters=depthAndLod.yz;
-    glyphBoundsIndex=0u;
-}
-#else
-// The material record keeps the exact decoded FE/IG coefficients and the
-// two original 1025-sample response tables. Three padding floats align each
-// table; they are never samples. Programmatic materials retain native pow.
-float nativeCoefficient(uint material,uint index) {
-    return frameData.values[material+index/4u][index%4u];
-}
-float nativeSpecularResponse(uint material,float base,bool alphaMaterial) {
-    precise float limited=max(base,nativeCoefficient(material,2u));
-    if(frameData.values[material+4u].x!=0.0 && limited>=0.1 && limited<=1.0) {
-        precise float scaled=(limited-0.1)*(1024.0/0.9);
-        uint index=min(uint(scaled),1023u);
-        precise float fraction=scaled-float(index);
-        uint first=material+5u+(alphaMaterial ? 257u:0u);
-        precise float lower=frameData.values[first+index/4u][index%4u];
-        uint next=index+1u;
-        precise float upper=frameData.values[first+next/4u][next%4u];
-        precise float value=lower+fraction*(upper-lower);
-        return value;
-    }
-    precise float value=nativeCoefficient(material,alphaMaterial ? 13u:1u)*
-        pow(limited,nativeCoefficient(material,alphaMaterial ? 12u:0u));
-    return value;
-}
-vec3 nativeReflection(uint shading,vec3 position,vec3 normal) {
-    precise vec3 relative;
-    precise float twiceDot=0.0;
-    for(uint axis=0u;axis<3u;++axis) {
-        relative[axis]=position[axis]-frameData.values[shading+3u][axis];
-        twiceDot=twiceDot+relative[axis]*normal[axis];
-        twiceDot=twiceDot+relative[axis]*normal[axis];
-    }
-    precise vec3 reflection;
-    precise float squared=0.0;
-    for(uint axis=0u;axis<3u;++axis) {
-        reflection[axis]=relative[axis]-normal[axis]*twiceDot;
-        squared=squared+reflection[axis]*reflection[axis];
-    }
-    precise float inverseLength=squared>0.0 ? 1.0/sqrt(squared):0.0;
-    for(uint axis=0u;axis<3u;++axis)reflection[axis]=reflection[axis]*inverseLength;
-    return reflection;
-}
-vec4 nativeLitColor(uint shading,uint material,uint flags,vec3 position,
-    vec3 normal,vec3 authoredColor,vec3 preparedReflection,bool hasReflection) {
-    bool materialAlpha=(flags&4u)!=0u;
-    bool rgbSpecular=nativeCoefficient(material,8u)!=0.0 ||
-        nativeCoefficient(material,9u)!=0.0 || nativeCoefficient(material,10u)!=0.0;
-    bool litSpecular=(flags&128u)!=0u && (rgbSpecular ||
-        (materialAlpha && nativeCoefficient(material,15u)!=0.0));
-    bool alphaSpecular=(flags&64u)!=0u && nativeCoefficient(material,15u)!=0.0;
-    precise vec3 reflection=vec3(0.0);
-    if(litSpecular || alphaSpecular)
-        reflection=hasReflection ? preparedReflection:nativeReflection(shading,position,normal);
-    precise vec4 outputColor=vec4(authoredColor,1.0);
-    if((flags&128u)!=0u) {
-        precise vec3 diffuse=vec3(0.0);
-        precise vec3 specular=vec3(0.0);
-        for(uint light=0u;light<3u;++light) {
-            precise float normalDot=0.0;
-            for(uint axis=0u;axis<3u;++axis)
-                normalDot=normalDot+frameData.values[shading+4u+axis][light]*normal[axis];
-            diffuse[light]=max(normalDot,0.0);
-            if(litSpecular) {
-                precise float reflectionDot=0.0;
-                for(uint axis=0u;axis<3u;++axis)
-                    reflectionDot=reflectionDot+frameData.values[shading+4u+axis][light]*reflection[axis];
-                specular[light]=nativeSpecularResponse(material,reflectionDot,materialAlpha);
-            }
-        }
-        for(uint axis=0u;axis<4u;++axis) {
-            precise float value=frameData.values[shading+12u][axis];
-            for(uint light=0u;light<3u;++light)
-                value=value+frameData.values[shading+13u+light][axis]*diffuse[light];
-            for(uint light=0u;light<3u;++light)
-                value=value+frameData.values[shading+16u+light][axis]*specular[light];
-            if(axis<3u) {
-                // Source 5-bit colors were divided by16 without rounding;
-                // multiplying by128 recovers the exact authored integer*8.
-                precise float authored=authoredColor[axis]*128.0;
-                value=value*(1.0+(authored-255.0)*nativeCoefficient(material,3u));
-            }
-            outputColor[axis]=float(int(clamp(value,0.0,255.0)))/128.0;
-        }
-    }
-    if((flags&64u)!=0u) {
-        precise float reflectionDot=0.0;
-        if(alphaSpecular)for(uint axis=0u;axis<3u;++axis)
-            reflectionDot=reflectionDot+frameData.values[shading+4u+axis].x*reflection[axis];
-        precise float specularAlpha=alphaSpecular ? nativeSpecularResponse(material,reflectionDot,true):0.0;
-        precise float alpha=nativeCoefficient(material,14u)+nativeCoefficient(material,15u)*specularAlpha;
-        outputColor.a=float(int(clamp(alpha,0.0,255.0)))/128.0;
-    }
-    return outputColor;
-}
-void nativeShade(uint shading,vec3 position,vec3 normal,out vec3 shadedTexture,out vec4 shadedColor) {
-    uint flags=floatBitsToUint(frameData.values[shading].x);
-    uint mode=floatBitsToUint(frameData.values[shading].y);
-    uint material=floatBitsToUint(frameData.values[shading].z);
-    precise vec4 parameters=frameData.values[shading+1u];
-    precise vec3 coordinates=vec3(vertexTexture.xy+parameters.yz,vertexTexture.z);
-    precise vec4 result=vec4(vertexColor.rgb,parameters.x);
-    if((mode&1u)!=0u) {
-        precise vec3 reflection=nativeReflection(shading,position,normal);
-        precise vec3 mapped;
-        for(uint axis=0u;axis<3u;++axis) {
-            precise float sign=axis==1u ? 1.0:-1.0;
-            mapped[axis]=(frameData.values[shading+8u][axis]*sign)*reflection.x;
-            mapped[axis]=mapped[axis]+(frameData.values[shading+9u][axis]*sign)*reflection.y;
-            mapped[axis]=mapped[axis]+(frameData.values[shading+10u][axis]*sign)*reflection.z;
-        }
-        precise float z=mapped.z+1.0;
-        precise float squared=mapped.x*mapped.x+mapped.y*mapped.y;
-        squared=squared+z*z;
-        precise float sphereInverse=squared>0.0 ? 1.0/sqrt(squared):0.0;
-        coordinates=vec3(0.5+(mapped.x*sphereInverse)*0.5,0.5+(mapped.y*sphereInverse)*0.5,1.0);
-        result=vec4(1.0);
-        if((flags&4u)!=0u) {
-            if((flags&128u)!=0u)
-                result=nativeLitColor(shading,material,flags,position,normal,vertexColor.rgb,reflection,true);
-            else result=vec4(vertexColor.rgb,1.0);
-        }
-        precise float alpha=nativeCoefficient(material,7u)+nativeCoefficient(material,11u)*mapped.z;
-        // convertFloatToInt32 saturates at the signed bounds before the
-        // released low-byte wrap. Preserve that operation without clamping
-        // material alpha to an invented transparency range.
-        int integerAlpha=alpha>=2147483648.0 ? 2147483647:
-            alpha< -2147483648.0 ? (-2147483647-1):int(alpha);
-        result.a=float(uint(integerAlpha)&255u)/128.0;
-        if((mode&2u)!=0u)result.a=result.a*(128.0/255.0);
-    } else if((flags&192u)!=0u) {
-        result=nativeLitColor(shading,material,flags,position,normal,vertexColor.rgb,vec3(0.0),false);
-        result.a=result.a*parameters.x;
-    }
-    shadedTexture=coordinates;shadedColor=result;
-}
-void main() {
-    mat4 modelToClip=native.nativeModelToClip;
-    vec4 clipMapping=native.nativeClipMapping;
-    float textureQScale=native.nativeTextureQScale;
-    uint shading=native.nativeShadingIndex;
-#ifdef BATCHED_TEXTURES
-    textureIndex=floatBitsToUint(frameData.values[uint(gl_InstanceIndex)+5u].z);
-#endif
-    if(native.nativeTransformMode==2) {
-        // FirstInstance selects the immutable transform AND shading inputs;
-        // no resident vertex is rewritten with a frame-local table offset.
-        uint first=uint(gl_InstanceIndex);
-        modelToClip=mat4(frameData.values[first],frameData.values[first+1u],
-            frameData.values[first+2u],frameData.values[first+3u]);
-        clipMapping=frameData.values[first+4u];
-        textureQScale=frameData.values[first+5u].x;
-        shading=floatBitsToUint(frameData.values[first+5u].y);
-    }
-    precise vec4 localPosition=vertexPosition;
-    if(shading!=0u) {
-        localPosition.xyz=vertexPosition.xyz+frameData.values[shading+2u].xyz;
-        localPosition.w=frameData.values[shading+2u].w;
-    }
-    precise vec4 projected=modelToClip[0]*localPosition.x;
-    projected=projected+modelToClip[1]*localPosition.y;
-    projected=projected+modelToClip[2]*localPosition.z;
-    projected=projected+modelToClip[3]*localPosition.w;
-    projected.z=(projected.z+projected.w)*0.5;
-    projected.xy=projected.xy*clipMapping.xy+projected.w*clipMapping.zw;
-    gl_Position=native.nativeTransformMode!=0 ? projected : vertexPosition;
-    uvq=vertexTexture;color=vertexColor;
-    if(shading!=0u)nativeShade(shading,vertexPosition.xyz,vertexNormal,uvq,color);
-    lodParameters=vec2(native.nativeTransformMode!=0 ? textureQScale : vertexLod.x,vertexLod.y);
-    glyphBoundsIndex=native.nativeTransformMode==2 ? 0u:vertexGlyphBounds;
-}
-#endif
-)glsl";
-[[maybe_unused]] constexpr char vulkanFragmentGLSL[]=R"glsl(#version 450
-#ifdef BATCHED_TEXTURES
-#extension GL_EXT_nonuniform_qualifier : require
-layout(set=2,binding=0) uniform sampler2D batchTextures[];
-layout(location=4) flat in uint textureIndex;
-#define imageTexture batchTextures[nonuniformEXT(textureIndex)]
-#define magnifiedTexture batchTextures[nonuniformEXT(textureIndex+1u)]
-#define uiTexture batchTextures[nonuniformEXT(textureIndex+2u)]
-#else
-layout(set=0,binding=0) uniform sampler2D imageTexture;
-layout(set=0,binding=1) uniform sampler2D magnifiedTexture;
-layout(set=0,binding=2) uniform sampler2D uiTexture;
-#endif
-layout(std430,set=1,binding=0) readonly buffer GlyphSampling {
-    vec4 bounds[];
-} glyphSampling;
-layout(location=0) in vec3 uvq;
-#ifdef SCREEN_LINEAR_COLOR
-layout(location=1) noperspective in vec4 color;
-#else
-layout(location=1) in vec4 color;
-#endif
-layout(location=2) flat in vec2 lodParameters;
-layout(location=3) flat in uint glyphBoundsIndex;
-layout(location=0) out vec4 fragmentColor;
-layout(push_constant) uniform DrawParameters {
-    int textureFunction; int alphaTest; float lodScale; int minification;
-} draw;
-// These three values are already immutable for each native draw batch.
-// Specializing the existing shader by that exact state lets the Vulkan
-// compiler remove unrelated fog/focus/FXAA and alpha-test paths. Source
-// equations and samples are unchanged; the fog table offset stays dynamic.
-layout(constant_id=0) const int materialTextureFunction=0;
-layout(constant_id=1) const int materialAlphaTest=0;
-layout(constant_id=2) const int materialMinification=0;
-layout(constant_id=3) const int materialTexturing=1;
-layout(constant_id=4) const int materialClampTopLeft=0;
-// Only the Select Car body env-map path uses this native Vulkan variant.
-// It translates the retail GS RGBA/128 modulation and ALPHA_2 0x48 into
-// premultiplied RGB followed by hardware ONE+ONE, without saturated
-// Vulkan SRC_ALPHA. No console registers are interpreted at runtime.
-layout(constant_id=5) const int showcaseEnvironmentBlend=0;
-// PC final-image FXAA. Edge direction is estimated from diagonal luma;
-// two edge-aligned spans select a bounded blend without touching scene Z,
-// original motion-blur history, source material alpha or game effects.
-vec4 filterFxaa(vec2 uv) {
-    vec2 pixel=1.0/vec2(textureSize(uiTexture,0));
-    vec4 center=textureLod(uiTexture,uv,0.0);
-    const vec3 luma=vec3(0.299,0.587,0.114);
-    float middle=dot(center.rgb,luma);
-    float nw=dot(textureLod(uiTexture,uv+vec2(-1.0,-1.0)*pixel,0.0).rgb,luma);
-    float ne=dot(textureLod(uiTexture,uv+vec2(1.0,-1.0)*pixel,0.0).rgb,luma);
-    float sw=dot(textureLod(uiTexture,uv+vec2(-1.0,1.0)*pixel,0.0).rgb,luma);
-    float se=dot(textureLod(uiTexture,uv+vec2(1.0,1.0)*pixel,0.0).rgb,luma);
-    float low=min(middle,min(min(nw,ne),min(sw,se)));
-    float high=max(middle,max(max(nw,ne),max(sw,se)));
-    if(high-low<max(0.03125,high*0.125))return center;
-    vec2 direction=vec2(sw+se-nw-ne,nw+sw-ne-se);
-    float reduction=max((nw+ne+sw+se)*(0.25/8.0),1.0/128.0);
-    direction=clamp(direction/(min(abs(direction.x),abs(direction.y))+reduction),vec2(-8.0),vec2(8.0))*pixel;
-    vec3 narrow=0.5*(textureLod(uiTexture,uv-direction/6.0,0.0).rgb+
-        textureLod(uiTexture,uv+direction/6.0,0.0).rgb);
-    vec3 wide=narrow*0.5+0.25*(textureLod(uiTexture,uv-direction*0.5,0.0).rgb+
-        textureLod(uiTexture,uv+direction*0.5,0.0).rgb);
-    float candidate=dot(wide,luma);
-    return vec4(candidate<low || candidate>high ? narrow:wide,center.a);
-}
-void main() {
-    if(materialTextureFunction==9) {
-        // Native replacement of PAL11A9F0's framebuffer/CLUT operation.
-        // The original selects G. Preserve all8 bits on PC rather than
-        // reproducing the unrelated display-buffer alpha-LSB artifact.
-        float green=texelFetch(uiTexture,ivec2(gl_FragCoord.xy),0).g;
-        fragmentColor=vec4(green,green,green,1.0);
-        return;
-    }
-    if(materialTextureFunction==10) {
-        // DisplayFilter's TFX0 source is the real FilterGrey image modulated
-        // by the authored RGBA/128. Quantize Cs before the ALPHA equation;
-        // FIX255/128 must stay above1 and never enter a clamped blendconstant.
-        vec2 uv=uvq.xy/uvq.z;
-        float lod=-log2(abs(uvq.z))*lodParameters.x+lodParameters.y;
-        vec4 texel=materialMinification==-2 ? textureGrad(imageTexture,uv,dFdx(uv),dFdy(uv)):
-            lod<=0.0 ? textureLod(magnifiedTexture,uv,0.0):
-            textureLod(imageTexture,uv,materialMinification<2 ? 0.0:lod);
-        vec3 source=floor(clamp((texel.rgb*255.0)*color.rgb,0.0,255.0));
-        vec3 destination=round(texelFetch(uiTexture,ivec2(gl_FragCoord.xy),0).rgb*255.0);
-        // Byte-domain numerator is integral and exact in float32. Divide
-        // after subtraction so negative terms round as the source7-bit shift.
-        vec3 result=floor((destination*128.0+(destination-source)*(draw.lodScale*128.0))/128.0);
-        fragmentColor=vec4(clamp(result,0.0,255.0)/255.0,texel.a*color.a*(255.0/128.0));
-        return;
-    }
-    if(materialTextureFunction==5 || materialTextureFunction==6) {
-        // PAL reinterprets the Z24 buffer through Z16 copies; PSMT8H
-        // reads source bits8..15 after that conversion, not bits16..23.
-        // The final copy is Z-tested at65535 against the original Z24
-        // buffer. Nearer pixels retain the preceding alpha255 clear.
-        // The CLUT permutation is inverted when its values are uploaded.
-        float depth=texelFetch(imageTexture,ivec2(gl_FragCoord.xy),0).r;
-        uint sourceDepth=uint(round(clamp(1.0-depth,0.0,1.0)*draw.lodScale));
-        fragmentColor=glyphSampling.bounds[uint(draw.minification)+min(sourceDepth>>8u,255u)];
-        return;
-    }
-    if(materialTextureFunction==7 || materialTextureFunction==8) {
-        // PAL119F70's two-tap half-size image and final bilinear composite.
-        // Source FBA sets bit7 of alpha. Native color attachments express
-        // GS alpha128 as1; RGB still uses the actual source ALPHA equation.
-        fragmentColor=vec4(textureLod(uiTexture,uvq.xy/uvq.z,0.0).rgb,1.0);
-        return;
-    }
-    // The released TEX1 has LCM0. Its LOD is based on authored projected
-    // Q and per-strip K, not Vulkan's screen-space UV derivatives. Two
-    // samplers preserve MMAG for LOD<=0 and the independent MMIN filter.
-    float q=lodParameters.x==0.0 ? uvq.z:gl_FragCoord.w*lodParameters.x;
-    float lod=-log2(abs(q))*draw.lodScale+lodParameters.y;
-    vec2 uv=uvq.xy/uvq.z;
-    // Authored glyph coordinates include the original GS raster endpoint.
-    // Native filtering at a higher-resolution pixel center must not sample
-    // the adjacent atlas cell, even for a completely transparent space.
-    // Only original font producers supply bounds; world/bitmap UVs are intact.
-    if(glyphBoundsIndex!=0u) {
-        vec4 rectangle=glyphSampling.bounds[glyphBoundsIndex];
-        uv=clamp(uv,rectangle.xy,rectangle.zw);
-    }
-    if(materialClampTopLeft!=0) {
-        // eClampTopLeft's REGION_CLAMP bounds are texels[0,1] on both axes.
-        vec2 extent=vec2(textureSize(imageTexture,0));
-        uv=clamp(uv,vec2(0.5)/extent,vec2(1.5)/extent);
-    }
-    if(materialTextureFunction==4 || materialTextureFunction==11) {
-        vec4 pixel=materialTextureFunction==4 ? filterFxaa(uv):textureLod(uiTexture,uv,0.0);
-        vec3 corrected=clamp((pixel.rgb-0.5)*draw.lodScale+0.5+float(draw.alphaTest)/100.0,0.0,1.0);
-        fragmentColor=vec4(pow(corrected,vec3(100.0/float(draw.minification))),pixel.a);
-        return;
-    }
-    vec4 sampleColor;
-    if(materialMinification==-1)sampleColor=textureLod(uiTexture,uv,0.0);
-    else if(materialMinification==-2)sampleColor=textureGrad(imageTexture,uv,dFdx(uv),dFdy(uv));
-    else sampleColor=lod<=0.0 ? textureLod(magnifiedTexture,uv,0.0):
-        textureLod(imageTexture,uv,materialMinification<2 ? 0.0:lod);
-    sampleColor.a*=255.0/128.0;
-    vec4 result;
-    if(materialTexturing==0)result=vec4(color.rgb*(128.0/255.0),color.a);
-    else if(materialTextureFunction==0) result=sampleColor*color;
-    else if(materialTextureFunction==1) result=sampleColor;
-    else if(materialTextureFunction==2) result=vec4(sampleColor.rgb*color.rgb+color.a,sampleColor.a+color.a);
-    else result=vec4(sampleColor.rgb*color.rgb+color.a,sampleColor.a);
-    if(materialAlphaTest==1 && result.a==0.0) discard;
-    // GS TFX uses (A*B)>>7 and clamps to an8-bit result before TEST.
-    // Compare that integer alpha; UNORM conversion can round exact48 slightly up.
-    if(materialAlphaTest==2 && floor(clamp(result.a*128.0,0.0,255.0))<=48.0) discard;
-    if(showcaseEnvironmentBlend!=0) {
-        // PS2 GS TEX0_2 TCC1/TFX0 produces8-bit Cs,As before ALPHA_2.
-        vec3 source=floor(clamp(result.rgb*255.0,vec3(0.0),vec3(255.0)))/255.0;
-        float sourceAlpha=floor(clamp(result.a*128.0,0.0,255.0))/128.0;
-        result.rgb=source*sourceAlpha;
-    }
-    fragmentColor=result;
-}
-)glsl";
-// B33_VERTEX_NATIVE_PROJECTED
-// BEGIN GENERATED VULKAN SHADERS
-#include "third_party/smaa/AreaTex.h"
-#include "third_party/smaa/SearchTex.h"
-#include "third_party/smaa/Shaders.inc"
-
-constexpr std::uint32_t vulkanParticleVertexSPIRV[]={
-    0x07230203u,0x00010300u,0x0008000bu,0x00000056u,0x00000000u,0x00020011u,0x00000001u,0x0006000bu,
-    0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,0x00000000u,0x00000001u,
-    0x000c000fu,0x00000000u,0x00000004u,0x6e69616du,0x00000000u,0x00000015u,0x00000023u,0x00000034u,
-    0x00000044u,0x0000004au,0x00000051u,0x00000055u,0x00030003u,0x00000002u,0x000001c2u,0x00040005u,
-    0x00000004u,0x6e69616du,0x00000000u,0x00040005u,0x00000008u,0x73726966u,0x00000074u,0x00080005u,
-    0x0000000du,0x6974614eu,0x72446576u,0x61507761u,0x656d6172u,0x73726574u,0x00000000u,0x00070006u,
-    0x0000000du,0x00000000u,0x74786574u,0x46657275u,0x74636e75u,0x006e6f69u,0x00060006u,0x0000000du,
-    0x00000001u,0x68706c61u,0x73655461u,0x00000074u,0x00060006u,0x0000000du,0x00000002u,0x53646f6cu,
-    0x656c6163u,0x00000000u,0x00070006u,0x0000000du,0x00000003u,0x696e696du,0x61636966u,0x6e6f6974u,
-    0x00000000u,0x00080006u,0x0000000du,0x00000004u,0x6974616eu,0x6f4d6576u,0x546c6564u,0x696c436fu,
-    0x00000070u,0x00080006u,0x0000000du,0x00000005u,0x6974616eu,0x6c436576u,0x614d7069u,0x6e697070u,
-    0x00000067u,0x00080006u,0x0000000du,0x00000006u,0x6974616eu,0x72546576u,0x66736e61u,0x4d6d726fu,
-    0x0065646fu,0x00080006u,0x0000000du,0x00000007u,0x6974616eu,0x65546576u,0x72757478u,0x63535165u,
-    0x00656c61u,0x00080006u,0x0000000du,0x00000008u,0x6974616eu,0x68536576u,0x6e696461u,0x646e4967u,
-    0x00007865u,0x00040005u,0x0000000fu,0x6974616eu,0x00006576u,0x00070005u,0x00000015u,0x495f6c67u,
-    0x6174736eu,0x4965636eu,0x7865646eu,0x00000000u,0x00040005u,0x0000001cu,0x6e726f63u,0x00007265u,
-    0x00060005u,0x0000001eu,0x6974614eu,0x72466576u,0x44656d61u,0x00617461u,0x00050006u,0x0000001eu,
-    0x00000000u,0x756c6176u,0x00007365u,0x00050005u,0x00000020u,0x6d617266u,0x74614465u,0x00000061u,
-    0x00060005u,0x00000023u,0x565f6c67u,0x65747265u,0x646e4978u,0x00007865u,0x00050005u,0x0000002au,
-    0x74706564u,0x646e4168u,0x00646f4cu,0x00060005u,0x00000032u,0x505f6c67u,0x65567265u,0x78657472u,
-    0x00000000u,0x00060006u,0x00000032u,0x00000000u,0x505f6c67u,0x7469736fu,0x006e6f69u,0x00070006u,
-    0x00000032u,0x00000001u,0x505f6c67u,0x746e696fu,0x657a6953u,0x00000000u,0x00070006u,0x00000032u,
-    0x00000002u,0x435f6c67u,0x4470696cu,0x61747369u,0x0065636eu,0x00070006u,0x00000032u,0x00000003u,
-    0x435f6c67u,0x446c6c75u,0x61747369u,0x0065636eu,0x00030005u,0x00000034u,0x00000000u,0x00030005u,
-    0x00000044u,0x00717675u,0x00040005u,0x0000004au,0x6f6c6f63u,0x00000072u,0x00060005u,0x00000051u,
-    0x50646f6cu,0x6d617261u,0x72657465u,0x00000073u,0x00070005u,0x00000055u,0x70796c67u,0x756f4268u,
-    0x4973646eu,0x7865646eu,0x00000000u,0x00030047u,0x0000000du,0x00000002u,0x00050048u,0x0000000du,
-    0x00000000u,0x00000023u,0x00000000u,0x00050048u,0x0000000du,0x00000001u,0x00000023u,0x00000004u,
-    0x00050048u,0x0000000du,0x00000002u,0x00000023u,0x00000008u,0x00050048u,0x0000000du,0x00000003u,
-    0x00000023u,0x0000000cu,0x00040048u,0x0000000du,0x00000004u,0x00000005u,0x00050048u,0x0000000du,
-    0x00000004u,0x00000007u,0x00000010u,0x00050048u,0x0000000du,0x00000004u,0x00000023u,0x00000010u,
-    0x00050048u,0x0000000du,0x00000005u,0x00000023u,0x00000050u,0x00050048u,0x0000000du,0x00000006u,
-    0x00000023u,0x00000060u,0x00050048u,0x0000000du,0x00000007u,0x00000023u,0x00000064u,0x00050048u,
-    0x0000000du,0x00000008u,0x00000023u,0x00000068u,0x00040047u,0x00000015u,0x0000000bu,0x0000002bu,
-    0x00040047u,0x0000001du,0x00000006u,0x00000010u,0x00030047u,0x0000001eu,0x00000002u,0x00040048u,
-    0x0000001eu,0x00000000u,0x00000018u,0x00050048u,0x0000001eu,0x00000000u,0x00000023u,0x00000000u,
-    0x00030047u,0x00000020u,0x00000018u,0x00040047u,0x00000020u,0x00000021u,0x00000000u,0x00040047u,
-    0x00000020u,0x00000022u,0x00000001u,0x00040047u,0x00000023u,0x0000000bu,0x0000002au,0x00030047u,
-    0x00000032u,0x00000002u,0x00050048u,0x00000032u,0x00000000u,0x0000000bu,0x00000000u,0x00040048u,
-    0x00000032u,0x00000000u,0x00000012u,0x00050048u,0x00000032u,0x00000001u,0x0000000bu,0x00000001u,
-    0x00050048u,0x00000032u,0x00000002u,0x0000000bu,0x00000003u,0x00050048u,0x00000032u,0x00000003u,
-    0x0000000bu,0x00000004u,0x00040047u,0x00000044u,0x0000001eu,0x00000000u,0x00040047u,0x0000004au,
-    0x0000001eu,0x00000001u,0x00030047u,0x00000051u,0x0000000eu,0x00040047u,0x00000051u,0x0000001eu,
-    0x00000002u,0x00030047u,0x00000055u,0x0000000eu,0x00040047u,0x00000055u,0x0000001eu,0x00000003u,
-    0x00020013u,0x00000002u,0x00030021u,0x00000003u,0x00000002u,0x00040015u,0x00000006u,0x00000020u,
-    0x00000000u,0x00040020u,0x00000007u,0x00000007u,0x00000006u,0x00040015u,0x00000009u,0x00000020u,
-    0x00000001u,0x00030016u,0x0000000au,0x00000020u,0x00040017u,0x0000000bu,0x0000000au,0x00000004u,
-    0x00040018u,0x0000000cu,0x0000000bu,0x00000004u,0x000b001eu,0x0000000du,0x00000009u,0x00000009u,
-    0x0000000au,0x00000009u,0x0000000cu,0x0000000bu,0x00000009u,0x0000000au,0x00000006u,0x00040020u,
-    0x0000000eu,0x00000009u,0x0000000du,0x0004003bu,0x0000000eu,0x0000000fu,0x00000009u,0x0004002bu,
-    0x00000009u,0x00000010u,0x00000008u,0x00040020u,0x00000011u,0x00000009u,0x00000006u,0x00040020u,
-    0x00000014u,0x00000001u,0x00000009u,0x0004003bu,0x00000014u,0x00000015u,0x00000001u,0x0004002bu,
-    0x00000006u,0x00000018u,0x00000006u,0x00040020u,0x0000001bu,0x00000007u,0x0000000bu,0x0003001du,
-    0x0000001du,0x0000000bu,0x0003001eu,0x0000001eu,0x0000001du,0x00040020u,0x0000001fu,0x0000000cu,
-    0x0000001eu,0x0004003bu,0x0000001fu,0x00000020u,0x0000000cu,0x0004002bu,0x00000009u,0x00000021u,
-    0x00000000u,0x0004003bu,0x00000014u,0x00000023u,0x00000001u,0x00040020u,0x00000027u,0x0000000cu,
-    0x0000000bu,0x0004002bu,0x00000006u,0x0000002cu,0x00000004u,0x0004002bu,0x00000006u,0x00000030u,
-    0x00000001u,0x0004001cu,0x00000031u,0x0000000au,0x00000030u,0x0006001eu,0x00000032u,0x0000000bu,
-    0x0000000au,0x00000031u,0x00000031u,0x00040020u,0x00000033u,0x00000003u,0x00000032u,0x0004003bu,
-    0x00000033u,0x00000034u,0x00000003u,0x00040017u,0x00000035u,0x0000000au,0x00000002u,0x0004002bu,
-    0x00000006u,0x00000038u,0x00000000u,0x00040020u,0x00000039u,0x00000007u,0x0000000au,0x0004002bu,
-    0x0000000au,0x0000003cu,0x3f800000u,0x00040020u,0x00000040u,0x00000003u,0x0000000bu,0x00040017u,
-    0x00000042u,0x0000000au,0x00000003u,0x00040020u,0x00000043u,0x00000003u,0x00000042u,0x0004003bu,
-    0x00000043u,0x00000044u,0x00000003u,0x0004003bu,0x00000040u,0x0000004au,0x00000003u,0x0004002bu,
-    0x00000006u,0x0000004cu,0x00000005u,0x00040020u,0x00000050u,0x00000003u,0x00000035u,0x0004003bu,
-    0x00000050u,0x00000051u,0x00000003u,0x00040020u,0x00000054u,0x00000003u,0x00000006u,0x0004003bu,
-    0x00000054u,0x00000055u,0x00000003u,0x00050036u,0x00000002u,0x00000004u,0x00000000u,0x00000003u,
-    0x000200f8u,0x00000005u,0x0004003bu,0x00000007u,0x00000008u,0x00000007u,0x0004003bu,0x0000001bu,
-    0x0000001cu,0x00000007u,0x0004003bu,0x0000001bu,0x0000002au,0x00000007u,0x00050041u,0x00000011u,
-    0x00000012u,0x0000000fu,0x00000010u,0x0004003du,0x00000006u,0x00000013u,0x00000012u,0x0004003du,
-    0x00000009u,0x00000016u,0x00000015u,0x0004007cu,0x00000006u,0x00000017u,0x00000016u,0x00050084u,
-    0x00000006u,0x00000019u,0x00000017u,0x00000018u,0x00050080u,0x00000006u,0x0000001au,0x00000013u,
-    0x00000019u,0x0003003eu,0x00000008u,0x0000001au,0x0004003du,0x00000006u,0x00000022u,0x00000008u,
-    0x0004003du,0x00000009u,0x00000024u,0x00000023u,0x0004007cu,0x00000006u,0x00000025u,0x00000024u,
-    0x00050080u,0x00000006u,0x00000026u,0x00000022u,0x00000025u,0x00060041u,0x00000027u,0x00000028u,
-    0x00000020u,0x00000021u,0x00000026u,0x0004003du,0x0000000bu,0x00000029u,0x00000028u,0x0003003eu,
-    0x0000001cu,0x00000029u,0x0004003du,0x00000006u,0x0000002bu,0x00000008u,0x00050080u,0x00000006u,
-    0x0000002du,0x0000002bu,0x0000002cu,0x00060041u,0x00000027u,0x0000002eu,0x00000020u,0x00000021u,
-    0x0000002du,0x0004003du,0x0000000bu,0x0000002fu,0x0000002eu,0x0003003eu,0x0000002au,0x0000002fu,
-    0x0004003du,0x0000000bu,0x00000036u,0x0000001cu,0x0007004fu,0x00000035u,0x00000037u,0x00000036u,
-    0x00000036u,0x00000000u,0x00000001u,0x00050041u,0x00000039u,0x0000003au,0x0000002au,0x00000038u,
-    0x0004003du,0x0000000au,0x0000003bu,0x0000003au,0x00050051u,0x0000000au,0x0000003du,0x00000037u,
-    0x00000000u,0x00050051u,0x0000000au,0x0000003eu,0x00000037u,0x00000001u,0x00070050u,0x0000000bu,
-    0x0000003fu,0x0000003du,0x0000003eu,0x0000003bu,0x0000003cu,0x00050041u,0x00000040u,0x00000041u,
-    0x00000034u,0x00000021u,0x0003003eu,0x00000041u,0x0000003fu,0x0004003du,0x0000000bu,0x00000045u,
-    0x0000001cu,0x0007004fu,0x00000035u,0x00000046u,0x00000045u,0x00000045u,0x00000002u,0x00000003u,
-    0x00050051u,0x0000000au,0x00000047u,0x00000046u,0x00000000u,0x00050051u,0x0000000au,0x00000048u,
-    0x00000046u,0x00000001u,0x00060050u,0x00000042u,0x00000049u,0x00000047u,0x00000048u,0x0000003cu,
-    0x0003003eu,0x00000044u,0x00000049u,0x0004003du,0x00000006u,0x0000004bu,0x00000008u,0x00050080u,
-    0x00000006u,0x0000004du,0x0000004bu,0x0000004cu,0x00060041u,0x00000027u,0x0000004eu,0x00000020u,
-    0x00000021u,0x0000004du,0x0004003du,0x0000000bu,0x0000004fu,0x0000004eu,0x0003003eu,0x0000004au,
-    0x0000004fu,0x0004003du,0x0000000bu,0x00000052u,0x0000002au,0x0007004fu,0x00000035u,0x00000053u,
-    0x00000052u,0x00000052u,0x00000001u,0x00000002u,0x0003003eu,0x00000051u,0x00000053u,0x0003003eu,
-    0x00000055u,0x00000038u,0x000100fdu,0x00010038u,
-};
-
-constexpr std::uint32_t vulkanBatchVertexSPIRV[]={
-    0x07230203u,0x00010500u,0x0008000bu,0x00000468u,0x00000000u,0x00020011u,0x00000001u,0x0006000bu,
-    0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,0x00000000u,0x00000001u,
-    0x0014000fu,0x00000000u,0x00000004u,0x6e69616du,0x00000000u,0x00000037u,0x00000279u,0x00000288u,
-    0x00000386u,0x0000039bu,0x0000039du,0x000003e1u,0x0000042fu,0x00000439u,0x0000043bu,0x00000441u,
-    0x0000044fu,0x00000459u,0x00000460u,0x00000465u,0x00030003u,0x00000002u,0x000001c2u,0x00040005u,
-    0x00000004u,0x6e69616du,0x00000000u,0x00090005u,0x0000000cu,0x6974616eu,0x6f436576u,0x69666665u,
-    0x6e656963u,0x31752874u,0x3b31753bu,0x00000000u,0x00050005u,0x0000000au,0x6574616du,0x6c616972u,
-    0x00000000u,0x00040005u,0x0000000bu,0x65646e69u,0x00000078u,0x000b0005u,0x00000015u,0x6974616eu,
-    0x70536576u,0x6c756365u,0x65527261u,0x6e6f7073u,0x75286573u,0x31663b31u,0x3b31623bu,0x00000000u,
-    0x00050005u,0x00000012u,0x6574616du,0x6c616972u,0x00000000u,0x00040005u,0x00000013u,0x65736162u,
-    0x00000000u,0x00060005u,0x00000014u,0x68706c61u,0x74614d61u,0x61697265u,0x0000006cu,0x000a0005u,
-    0x0000001du,0x6974616eu,0x65526576u,0x63656c66u,0x6e6f6974u,0x3b317528u,0x3b336676u,0x3b336676u,
-    0x00000000u,0x00040005u,0x0000001au,0x64616873u,0x00676e69u,0x00050005u,0x0000001bu,0x69736f70u,
-    0x6e6f6974u,0x00000000u,0x00040005u,0x0000001cu,0x6d726f6eu,0x00006c61u,0x000d0005u,0x00000029u,
-    0x6974616eu,0x694c6576u,0x6c6f4374u,0x7528726fu,0x31753b31u,0x3b31753bu,0x3b336676u,0x3b336676u,
-    0x3b336676u,0x3b336676u,0x003b3162u,0x00040005u,0x00000021u,0x64616873u,0x00676e69u,0x00050005u,
-    0x00000022u,0x6574616du,0x6c616972u,0x00000000u,0x00040005u,0x00000023u,0x67616c66u,0x00000073u,
-    0x00050005u,0x00000024u,0x69736f70u,0x6e6f6974u,0x00000000u,0x00040005u,0x00000025u,0x6d726f6eu,
-    0x00006c61u,0x00060005u,0x00000026u,0x68747561u,0x6465726fu,0x6f6c6f43u,0x00000072u,0x00070005u,
-    0x00000027u,0x70657270u,0x64657261u,0x6c666552u,0x69746365u,0x00006e6fu,0x00060005u,0x00000028u,
-    0x52736168u,0x656c6665u,0x6f697463u,0x0000006eu,0x000a0005u,0x00000032u,0x6974616eu,0x68536576u,
-    0x28656461u,0x763b3175u,0x763b3366u,0x763b3366u,0x763b3366u,0x003b3466u,0x00040005u,0x0000002du,
-    0x64616873u,0x00676e69u,0x00050005u,0x0000002eu,0x69736f70u,0x6e6f6974u,0x00000000u,0x00040005u,
-    0x0000002fu,0x6d726f6eu,0x00006c61u,0x00060005u,0x00000030u,0x64616873u,0x65546465u,0x72757478u,
-    0x00000065u,0x00050005u,0x00000031u,0x64616873u,0x6f436465u,0x00726f6cu,0x00060005u,0x00000035u,
-    0x6974614eu,0x72466576u,0x44656d61u,0x00617461u,0x00050006u,0x00000035u,0x00000000u,0x756c6176u,
-    0x00007365u,0x00050005u,0x00000037u,0x6d617266u,0x74614465u,0x00000061u,0x00040005u,0x00000046u,
-    0x696d696cu,0x00646574u,0x00040005u,0x00000049u,0x61726170u,0x0000006du,0x00040005u,0x0000004bu,
-    0x61726170u,0x0000006du,0x00040005u,0x0000005fu,0x6c616373u,0x00006465u,0x00040005u,0x00000064u,
-    0x65646e69u,0x00000078u,0x00050005u,0x00000069u,0x63617266u,0x6e6f6974u,0x00000000u,0x00040005u,
-    0x0000006eu,0x73726966u,0x00000074u,0x00040005u,0x00000076u,0x65776f6cu,0x00000072u,0x00040005u,
-    0x0000007fu,0x7478656eu,0x00000000u,0x00040005u,0x00000083u,0x65707075u,0x00000072u,0x00040005u,
-    0x0000008cu,0x756c6176u,0x00000065u,0x00040005u,0x00000096u,0x756c6176u,0x00000065u,0x00040005u,
-    0x0000009au,0x61726170u,0x0000006du,0x00040005u,0x0000009cu,0x61726170u,0x0000006du,0x00040005u,
-    0x000000a2u,0x61726170u,0x0000006du,0x00040005u,0x000000a4u,0x61726170u,0x0000006du,0x00050005u,
-    0x000000abu,0x63697774u,0x746f4465u,0x00000000u,0x00040005u,0x000000acu,0x73697861u,0x00000000u,
-    0x00050005u,0x000000b5u,0x616c6572u,0x65766974u,0x00000000u,0x00040005u,0x000000d6u,0x61757173u,
-    0x00646572u,0x00040005u,0x000000d7u,0x73697861u,0x00000000u,0x00050005u,0x000000dfu,0x6c666572u,
-    0x69746365u,0x00006e6fu,0x00060005u,0x000000f6u,0x65766e69u,0x4c657372u,0x74676e65u,0x00000068u,
-    0x00040005u,0x00000101u,0x73697861u,0x00000000u,0x00060005u,0x00000115u,0x6574616du,0x6c616972u,
-    0x68706c41u,0x00000061u,0x00050005u,0x00000119u,0x53626772u,0x75636570u,0x0072616cu,0x00040005u,
-    0x0000011bu,0x61726170u,0x0000006du,0x00040005u,0x0000011du,0x61726170u,0x0000006du,0x00040005u,
-    0x00000124u,0x61726170u,0x0000006du,0x00040005u,0x00000126u,0x61726170u,0x0000006du,0x00040005u,
-    0x0000012eu,0x61726170u,0x0000006du,0x00040005u,0x00000130u,0x61726170u,0x0000006du,0x00050005u,
-    0x00000134u,0x5374696cu,0x75636570u,0x0072616cu,0x00040005u,0x00000143u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000145u,0x61726170u,0x0000006du,0x00060005u,0x0000014bu,0x68706c61u,0x65705361u,
-    0x616c7563u,0x00000072u,0x00040005u,0x00000152u,0x61726170u,0x0000006du,0x00040005u,0x00000154u,
-    0x61726170u,0x0000006du,0x00050005u,0x00000158u,0x6c666572u,0x69746365u,0x00006e6fu,0x00040005u,
-    0x00000165u,0x61726170u,0x0000006du,0x00040005u,0x00000167u,0x61726170u,0x0000006du,0x00040005u,
-    0x00000169u,0x61726170u,0x0000006du,0x00050005u,0x0000016du,0x7074756fu,0x6f437475u,0x00726f6cu,
-    0x00040005u,0x00000178u,0x66666964u,0x00657375u,0x00050005u,0x00000179u,0x63657073u,0x72616c75u,
-    0x00000000u,0x00040005u,0x0000017au,0x6867696cu,0x00000074u,0x00050005u,0x00000182u,0x6d726f6eu,
-    0x6f446c61u,0x00000074u,0x00040005u,0x00000183u,0x73697861u,0x00000000u,0x00060005u,0x000001a1u,
-    0x6c666572u,0x69746365u,0x6f446e6fu,0x00000074u,0x00040005u,0x000001a2u,0x73697861u,0x00000000u,
-    0x00040005u,0x000001bau,0x61726170u,0x0000006du,0x00040005u,0x000001bcu,0x61726170u,0x0000006du,
-    0x00040005u,0x000001beu,0x61726170u,0x0000006du,0x00040005u,0x000001c4u,0x73697861u,0x00000000u,
-    0x00040005u,0x000001ccu,0x756c6176u,0x00000065u,0x00040005u,0x000001d2u,0x6867696cu,0x00000074u,
-    0x00040005u,0x000001e9u,0x6867696cu,0x00000074u,0x00050005u,0x00000205u,0x68747561u,0x6465726fu,
-    0x00000000u,0x00040005u,0x0000020fu,0x61726170u,0x0000006du,0x00040005u,0x00000211u,0x61726170u,
-    0x0000006du,0x00060005u,0x00000224u,0x6c666572u,0x69746365u,0x6f446e6fu,0x00000074u,0x00040005u,
-    0x00000228u,0x73697861u,0x00000000u,0x00060005u,0x0000023eu,0x63657073u,0x72616c75u,0x68706c41u,
-    0x00000061u,0x00040005u,0x00000244u,0x61726170u,0x0000006du,0x00040005u,0x00000246u,0x61726170u,
-    0x0000006du,0x00040005u,0x00000248u,0x61726170u,0x0000006du,0x00040005u,0x0000024cu,0x68706c61u,
-    0x00000061u,0x00040005u,0x0000024eu,0x61726170u,0x0000006du,0x00040005u,0x00000250u,0x61726170u,
-    0x0000006du,0x00040005u,0x00000252u,0x61726170u,0x0000006du,0x00040005u,0x00000254u,0x61726170u,
-    0x0000006du,0x00040005u,0x00000262u,0x67616c66u,0x00000073u,0x00040005u,0x00000267u,0x65646f6du,
-    0x00000000u,0x00050005u,0x0000026cu,0x6574616du,0x6c616972u,0x00000000u,0x00050005u,0x00000271u,
-    0x61726170u,0x6574656du,0x00007372u,0x00050005u,0x00000277u,0x726f6f63u,0x616e6964u,0x00736574u,
-    0x00060005u,0x00000279u,0x74726576u,0x65547865u,0x72757478u,0x00000065u,0x00040005u,0x00000286u,
-    0x75736572u,0x0000746cu,0x00050005u,0x00000288u,0x74726576u,0x6f437865u,0x00726f6cu,0x00050005u,
-    0x00000296u,0x6c666572u,0x69746365u,0x00006e6fu,0x00040005u,0x00000297u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000299u,0x61726170u,0x0000006du,0x00040005u,0x0000029bu,0x61726170u,0x0000006du,
-    0x00040005u,0x0000029eu,0x73697861u,0x00000000u,0x00040005u,0x000002a6u,0x6e676973u,0x00000000u,
-    0x00040005u,0x000002abu,0x7070616du,0x00006465u,0x00030005u,0x000002dau,0x0000007au,0x00040005u,
-    0x000002deu,0x61757173u,0x00646572u,0x00060005u,0x000002efu,0x65687073u,0x6e496572u,0x73726576u,
-    0x00000065u,0x00040005u,0x00000313u,0x61726170u,0x0000006du,0x00040005u,0x00000315u,0x61726170u,
-    0x0000006du,0x00040005u,0x00000317u,0x61726170u,0x0000006du,0x00040005u,0x00000319u,0x61726170u,
-    0x0000006du,0x00040005u,0x0000031bu,0x61726170u,0x0000006du,0x00040005u,0x0000031du,0x61726170u,
-    0x0000006du,0x00040005u,0x00000320u,0x61726170u,0x0000006du,0x00040005u,0x00000322u,0x61726170u,
-    0x0000006du,0x00040005u,0x0000032bu,0x68706c61u,0x00000061u,0x00040005u,0x0000032du,0x61726170u,
-    0x0000006du,0x00040005u,0x0000032fu,0x61726170u,0x0000006du,0x00040005u,0x00000332u,0x61726170u,
-    0x0000006du,0x00040005u,0x00000334u,0x61726170u,0x0000006du,0x00060005u,0x0000033bu,0x65746e69u,
-    0x41726567u,0x6168706cu,0x00000000u,0x00040005u,0x00000369u,0x61726170u,0x0000006du,0x00040005u,
-    0x0000036bu,0x61726170u,0x0000006du,0x00040005u,0x0000036du,0x61726170u,0x0000006du,0x00040005u,
-    0x0000036fu,0x61726170u,0x0000006du,0x00040005u,0x00000371u,0x61726170u,0x0000006du,0x00040005u,
-    0x00000373u,0x61726170u,0x0000006du,0x00040005u,0x00000376u,0x61726170u,0x0000006du,0x00040005u,
-    0x00000377u,0x61726170u,0x0000006du,0x00050005u,0x00000383u,0x65646f6du,0x436f546cu,0x0070696cu,
-    0x00080005u,0x00000384u,0x6974614eu,0x72446576u,0x61507761u,0x656d6172u,0x73726574u,0x00000000u,
-    0x00070006u,0x00000384u,0x00000000u,0x74786574u,0x46657275u,0x74636e75u,0x006e6f69u,0x00060006u,
-    0x00000384u,0x00000001u,0x68706c61u,0x73655461u,0x00000074u,0x00060006u,0x00000384u,0x00000002u,
-    0x53646f6cu,0x656c6163u,0x00000000u,0x00070006u,0x00000384u,0x00000003u,0x696e696du,0x61636966u,
-    0x6e6f6974u,0x00000000u,0x00080006u,0x00000384u,0x00000004u,0x6974616eu,0x6f4d6576u,0x546c6564u,
-    0x696c436fu,0x00000070u,0x00080006u,0x00000384u,0x00000005u,0x6974616eu,0x6c436576u,0x614d7069u,
-    0x6e697070u,0x00000067u,0x00080006u,0x00000384u,0x00000006u,0x6974616eu,0x72546576u,0x66736e61u,
-    0x4d6d726fu,0x0065646fu,0x00080006u,0x00000384u,0x00000007u,0x6974616eu,0x65546576u,0x72757478u,
-    0x63535165u,0x00656c61u,0x00080006u,0x00000384u,0x00000008u,0x6974616eu,0x68536576u,0x6e696461u,
-    0x646e4967u,0x00007865u,0x00040005u,0x00000386u,0x6974616eu,0x00006576u,0x00050005u,0x0000038bu,
-    0x70696c63u,0x7070614du,0x00676e69u,0x00060005u,0x00000390u,0x74786574u,0x51657275u,0x6c616353u,
-    0x00000065u,0x00040005u,0x00000395u,0x64616873u,0x00676e69u,0x00060005u,0x0000039bu,0x74786574u,
-    0x49657275u,0x7865646eu,0x00000000u,0x00070005u,0x0000039du,0x495f6c67u,0x6174736eu,0x4965636eu,
-    0x7865646eu,0x00000000u,0x00040005u,0x000003acu,0x73726966u,0x00000074u,0x00060005u,0x000003e0u,
-    0x61636f6cu,0x736f506cu,0x6f697469u,0x0000006eu,0x00060005u,0x000003e1u,0x74726576u,0x6f507865u,
-    0x69746973u,0x00006e6fu,0x00050005u,0x000003fau,0x6a6f7270u,0x65746365u,0x00000064u,0x00060005u,
-    0x0000042du,0x505f6c67u,0x65567265u,0x78657472u,0x00000000u,0x00060006u,0x0000042du,0x00000000u,
-    0x505f6c67u,0x7469736fu,0x006e6f69u,0x00070006u,0x0000042du,0x00000001u,0x505f6c67u,0x746e696fu,
-    0x657a6953u,0x00000000u,0x00070006u,0x0000042du,0x00000002u,0x435f6c67u,0x4470696cu,0x61747369u,
-    0x0065636eu,0x00070006u,0x0000042du,0x00000003u,0x435f6c67u,0x446c6c75u,0x61747369u,0x0065636eu,
-    0x00030005u,0x0000042fu,0x00000000u,0x00030005u,0x00000439u,0x00717675u,0x00040005u,0x0000043bu,
-    0x6f6c6f63u,0x00000072u,0x00060005u,0x00000441u,0x74726576u,0x6f4e7865u,0x6c616d72u,0x00000000u,
-    0x00040005u,0x00000442u,0x61726170u,0x0000006du,0x00040005u,0x00000444u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000447u,0x61726170u,0x0000006du,0x00040005u,0x00000449u,0x61726170u,0x0000006du,
-    0x00040005u,0x0000044au,0x61726170u,0x0000006du,0x00060005u,0x0000044fu,0x50646f6cu,0x6d617261u,
-    0x72657465u,0x00000073u,0x00050005u,0x00000459u,0x74726576u,0x6f4c7865u,0x00000064u,0x00070005u,
-    0x00000460u,0x70796c67u,0x756f4268u,0x4973646eu,0x7865646eu,0x00000000u,0x00070005u,0x00000465u,
-    0x74726576u,0x6c477865u,0x42687079u,0x646e756fu,0x00000073u,0x00040047u,0x00000034u,0x00000006u,
-    0x00000010u,0x00030047u,0x00000035u,0x00000002u,0x00040048u,0x00000035u,0x00000000u,0x00000018u,
-    0x00050048u,0x00000035u,0x00000000u,0x00000023u,0x00000000u,0x00030047u,0x00000037u,0x00000018u,
-    0x00040047u,0x00000037u,0x00000021u,0x00000000u,0x00040047u,0x00000037u,0x00000022u,0x00000001u,
-    0x00030047u,0x00000061u,0x0000002au,0x00030047u,0x00000063u,0x0000002au,0x00030047u,0x0000006du,
-    0x0000002au,0x00030047u,0x00000091u,0x0000002au,0x00030047u,0x00000092u,0x0000002au,0x00030047u,
-    0x00000093u,0x0000002au,0x00030047u,0x000000a7u,0x0000002au,0x00030047u,0x000000bfu,0x0000002au,
-    0x00030047u,0x000000c8u,0x0000002au,0x00030047u,0x000000c9u,0x0000002au,0x00030047u,0x000000d1u,
-    0x0000002au,0x00030047u,0x000000d2u,0x0000002au,0x00030047u,0x000000e8u,0x0000002au,0x00030047u,
-    0x000000e9u,0x0000002au,0x00030047u,0x000000f2u,0x0000002au,0x00030047u,0x000000f3u,0x0000002au,
-    0x00030047u,0x000000feu,0x0000002au,0x00030047u,0x0000010eu,0x0000002au,0x00030047u,0x00000196u,
-    0x0000002au,0x00030047u,0x00000197u,0x0000002au,0x00030047u,0x000001b5u,0x0000002au,0x00030047u,
-    0x000001b6u,0x0000002au,0x00030047u,0x000001e5u,0x0000002au,0x00030047u,0x000001e6u,0x0000002au,
-    0x00030047u,0x000001fdu,0x0000002au,0x00030047u,0x000001feu,0x0000002au,0x00030047u,0x0000020au,
-    0x0000002au,0x00030047u,0x0000020eu,0x0000002au,0x00030047u,0x00000213u,0x0000002au,0x00030047u,
-    0x00000214u,0x0000002au,0x00030047u,0x00000215u,0x0000002au,0x00030047u,0x0000021bu,0x0000002au,
-    0x00030047u,0x0000023au,0x0000002au,0x00030047u,0x0000023bu,0x0000002au,0x00030047u,0x00000257u,
-    0x0000002au,0x00030047u,0x00000258u,0x0000002au,0x00030047u,0x0000025du,0x0000002au,0x00040047u,
-    0x00000279u,0x0000001eu,0x00000001u,0x00030047u,0x0000027fu,0x0000002au,0x00040047u,0x00000288u,
-    0x0000001eu,0x00000002u,0x00030047u,0x000002b3u,0x0000002au,0x00030047u,0x000002b6u,0x0000002au,
-    0x00030047u,0x000002c2u,0x0000002au,0x00030047u,0x000002c5u,0x0000002au,0x00030047u,0x000002c6u,
-    0x0000002au,0x00030047u,0x000002d2u,0x0000002au,0x00030047u,0x000002d5u,0x0000002au,0x00030047u,
-    0x000002d6u,0x0000002au,0x00030047u,0x000002d9u,0x0000002au,0x00030047u,0x000002ddu,0x0000002au,
-    0x00030047u,0x000002e3u,0x0000002au,0x00030047u,0x000002e8u,0x0000002au,0x00030047u,0x000002e9u,
-    0x0000002au,0x00030047u,0x000002edu,0x0000002au,0x00030047u,0x000002eeu,0x0000002au,0x00030047u,
-    0x000002f7u,0x0000002au,0x00030047u,0x000002feu,0x0000002au,0x00030047u,0x000002ffu,0x0000002au,
-    0x00030047u,0x00000300u,0x0000002au,0x00030047u,0x00000304u,0x0000002au,0x00030047u,0x00000305u,
-    0x0000002au,0x00030047u,0x00000306u,0x0000002au,0x00030047u,0x00000338u,0x0000002au,0x00030047u,
-    0x00000339u,0x0000002au,0x00030047u,0x00000355u,0x0000002au,0x00030047u,0x0000035fu,0x0000002au,
-    0x00030047u,0x0000037du,0x0000002au,0x00030047u,0x00000384u,0x00000002u,0x00050048u,0x00000384u,
-    0x00000000u,0x00000023u,0x00000000u,0x00050048u,0x00000384u,0x00000001u,0x00000023u,0x00000004u,
-    0x00050048u,0x00000384u,0x00000002u,0x00000023u,0x00000008u,0x00050048u,0x00000384u,0x00000003u,
-    0x00000023u,0x0000000cu,0x00040048u,0x00000384u,0x00000004u,0x00000005u,0x00050048u,0x00000384u,
-    0x00000004u,0x00000007u,0x00000010u,0x00050048u,0x00000384u,0x00000004u,0x00000023u,0x00000010u,
-    0x00050048u,0x00000384u,0x00000005u,0x00000023u,0x00000050u,0x00050048u,0x00000384u,0x00000006u,
-    0x00000023u,0x00000060u,0x00050048u,0x00000384u,0x00000007u,0x00000023u,0x00000064u,0x00050048u,
-    0x00000384u,0x00000008u,0x00000023u,0x00000068u,0x00030047u,0x0000039bu,0x0000000eu,0x00040047u,
-    0x0000039bu,0x0000001eu,0x00000004u,0x00040047u,0x0000039du,0x0000000bu,0x0000002bu,0x00040047u,
-    0x000003e1u,0x0000001eu,0x00000000u,0x00030047u,0x000003eeu,0x0000002au,0x00030047u,0x000003ffu,
-    0x0000002au,0x00030047u,0x00000405u,0x0000002au,0x00030047u,0x00000406u,0x0000002au,0x00030047u,
-    0x0000040cu,0x0000002au,0x00030047u,0x0000040du,0x0000002au,0x00030047u,0x00000414u,0x0000002au,
-    0x00030047u,0x00000415u,0x0000002au,0x00030047u,0x0000041au,0x0000002au,0x00030047u,0x0000041bu,
-    0x0000002au,0x00030047u,0x00000421u,0x0000002au,0x00030047u,0x00000426u,0x0000002au,0x00030047u,
-    0x00000427u,0x0000002au,0x00030047u,0x0000042du,0x00000002u,0x00050048u,0x0000042du,0x00000000u,
-    0x0000000bu,0x00000000u,0x00040048u,0x0000042du,0x00000000u,0x00000012u,0x00050048u,0x0000042du,
-    0x00000001u,0x0000000bu,0x00000001u,0x00050048u,0x0000042du,0x00000002u,0x0000000bu,0x00000003u,
-    0x00050048u,0x0000042du,0x00000003u,0x0000000bu,0x00000004u,0x00040047u,0x00000439u,0x0000001eu,
-    0x00000000u,0x00040047u,0x0000043bu,0x0000001eu,0x00000001u,0x00040047u,0x00000441u,0x0000001eu,
-    0x00000005u,0x00030047u,0x0000044fu,0x0000000eu,0x00040047u,0x0000044fu,0x0000001eu,0x00000002u,
-    0x00040047u,0x00000459u,0x0000001eu,0x00000003u,0x00030047u,0x00000460u,0x0000000eu,0x00040047u,
-    0x00000460u,0x0000001eu,0x00000003u,0x00040047u,0x00000465u,0x0000001eu,0x00000004u,0x00020013u,
-    0x00000002u,0x00030021u,0x00000003u,0x00000002u,0x00040015u,0x00000006u,0x00000020u,0x00000000u,
-    0x00040020u,0x00000007u,0x00000007u,0x00000006u,0x00030016u,0x00000008u,0x00000020u,0x00050021u,
-    0x00000009u,0x00000008u,0x00000007u,0x00000007u,0x00040020u,0x0000000eu,0x00000007u,0x00000008u,
-    0x00020014u,0x0000000fu,0x00040020u,0x00000010u,0x00000007u,0x0000000fu,0x00060021u,0x00000011u,
-    0x00000008u,0x00000007u,0x0000000eu,0x00000010u,0x00040017u,0x00000017u,0x00000008u,0x00000003u,
-    0x00040020u,0x00000018u,0x00000007u,0x00000017u,0x00060021u,0x00000019u,0x00000017u,0x00000007u,
-    0x00000018u,0x00000018u,0x00040017u,0x0000001fu,0x00000008u,0x00000004u,0x000b0021u,0x00000020u,
-    0x0000001fu,0x00000007u,0x00000007u,0x00000007u,0x00000018u,0x00000018u,0x00000018u,0x00000018u,
-    0x00000010u,0x00040020u,0x0000002bu,0x00000007u,0x0000001fu,0x00080021u,0x0000002cu,0x00000002u,
-    0x00000007u,0x00000018u,0x00000018u,0x00000018u,0x0000002bu,0x0003001du,0x00000034u,0x0000001fu,
-    0x0003001eu,0x00000035u,0x00000034u,0x00040020u,0x00000036u,0x0000000cu,0x00000035u,0x0004003bu,
-    0x00000036u,0x00000037u,0x0000000cu,0x00040015u,0x00000038u,0x00000020u,0x00000001u,0x0004002bu,
-    0x00000038u,0x00000039u,0x00000000u,0x0004002bu,0x00000006u,0x0000003cu,0x00000004u,0x00040020u,
-    0x00000041u,0x0000000cu,0x00000008u,0x0004002bu,0x00000006u,0x00000048u,0x00000002u,0x0004002bu,
-    0x00000006u,0x00000050u,0x00000000u,0x0004002bu,0x00000008u,0x00000053u,0x00000000u,0x0004002bu,
-    0x00000008u,0x00000056u,0x3dcccccdu,0x0004002bu,0x00000008u,0x0000005au,0x3f800000u,0x0004002bu,
-    0x00000008u,0x00000062u,0x448e38e4u,0x0004002bu,0x00000006u,0x00000067u,0x000003ffu,0x0004002bu,
-    0x00000006u,0x00000070u,0x00000005u,0x0004002bu,0x00000006u,0x00000073u,0x00000101u,0x0004002bu,
-    0x00000006u,0x00000081u,0x00000001u,0x0004002bu,0x00000006u,0x00000098u,0x0000000du,0x0004002bu,
-    0x00000006u,0x000000a0u,0x0000000cu,0x0004002bu,0x00000006u,0x000000b3u,0x00000003u,0x0004002bu,
-    0x00000038u,0x000000d4u,0x00000001u,0x0004002bu,0x00000006u,0x0000011au,0x00000008u,0x0004002bu,
-    0x00000006u,0x00000123u,0x00000009u,0x0004002bu,0x00000006u,0x0000012du,0x0000000au,0x0004002bu,
-    0x00000006u,0x00000136u,0x00000080u,0x0004002bu,0x00000006u,0x00000142u,0x0000000fu,0x0004002bu,
-    0x00000006u,0x0000014du,0x00000040u,0x0006002cu,0x00000017u,0x00000159u,0x00000053u,0x00000053u,
-    0x00000053u,0x0004002bu,0x00000006u,0x000001f3u,0x00000010u,0x0004002bu,0x00000008u,0x00000209u,
-    0x43000000u,0x0004002bu,0x00000008u,0x0000020du,0x437f0000u,0x00030029u,0x0000000fu,0x00000243u,
-    0x0004002bu,0x00000006u,0x0000024du,0x0000000eu,0x00040020u,0x00000274u,0x0000000cu,0x0000001fu,
-    0x00040020u,0x00000278u,0x00000001u,0x00000017u,0x0004003bu,0x00000278u,0x00000279u,0x00000001u,
-    0x00040017u,0x0000027au,0x00000008u,0x00000002u,0x00040020u,0x00000280u,0x00000001u,0x00000008u,
-    0x00040020u,0x00000287u,0x00000001u,0x0000001fu,0x0004003bu,0x00000287u,0x00000288u,0x00000001u,
-    0x0004002bu,0x00000008u,0x000002a9u,0xbf800000u,0x0004002bu,0x00000008u,0x000002fau,0x3f000000u,
-    0x0007002cu,0x0000001fu,0x00000308u,0x0000005au,0x0000005au,0x0000005au,0x0000005au,0x0004002bu,
-    0x00000006u,0x0000032cu,0x00000007u,0x0004002bu,0x00000006u,0x00000331u,0x0000000bu,0x00040020u,
-    0x0000033au,0x00000007u,0x00000038u,0x0004002bu,0x00000008u,0x0000033du,0x4f000000u,0x0004002bu,
-    0x00000038u,0x00000342u,0x7fffffffu,0x0004002bu,0x00000008u,0x00000345u,0xcf000000u,0x0004002bu,
-    0x00000038u,0x0000034au,0x80000000u,0x0004002bu,0x00000006u,0x00000352u,0x000000ffu,0x0004002bu,
-    0x00000008u,0x0000035eu,0x3f008081u,0x0004002bu,0x00000006u,0x00000363u,0x000000c0u,0x0003002au,
-    0x0000000fu,0x00000368u,0x00040018u,0x00000381u,0x0000001fu,0x00000004u,0x00040020u,0x00000382u,
-    0x00000007u,0x00000381u,0x000b001eu,0x00000384u,0x00000038u,0x00000038u,0x00000008u,0x00000038u,
-    0x00000381u,0x0000001fu,0x00000038u,0x00000008u,0x00000006u,0x00040020u,0x00000385u,0x00000009u,
-    0x00000384u,0x0004003bu,0x00000385u,0x00000386u,0x00000009u,0x0004002bu,0x00000038u,0x00000387u,
-    0x00000004u,0x00040020u,0x00000388u,0x00000009u,0x00000381u,0x0004002bu,0x00000038u,0x0000038cu,
-    0x00000005u,0x00040020u,0x0000038du,0x00000009u,0x0000001fu,0x0004002bu,0x00000038u,0x00000391u,
-    0x00000007u,0x00040020u,0x00000392u,0x00000009u,0x00000008u,0x0004002bu,0x00000038u,0x00000396u,
-    0x00000008u,0x00040020u,0x00000397u,0x00000009u,0x00000006u,0x00040020u,0x0000039au,0x00000003u,
-    0x00000006u,0x0004003bu,0x0000039au,0x0000039bu,0x00000003u,0x00040020u,0x0000039cu,0x00000001u,
-    0x00000038u,0x0004003bu,0x0000039cu,0x0000039du,0x00000001u,0x0004002bu,0x00000038u,0x000003a4u,
-    0x00000006u,0x00040020u,0x000003a5u,0x00000009u,0x00000038u,0x0004002bu,0x00000038u,0x000003a8u,
-    0x00000002u,0x0004003bu,0x00000287u,0x000003e1u,0x00000001u,0x0004002bu,0x00000038u,0x0000040fu,
-    0x00000003u,0x0004001cu,0x0000042cu,0x00000008u,0x00000081u,0x0006001eu,0x0000042du,0x0000001fu,
-    0x00000008u,0x0000042cu,0x0000042cu,0x00040020u,0x0000042eu,0x00000003u,0x0000042du,0x0004003bu,
-    0x0000042eu,0x0000042fu,0x00000003u,0x00040020u,0x00000436u,0x00000003u,0x0000001fu,0x00040020u,
-    0x00000438u,0x00000003u,0x00000017u,0x0004003bu,0x00000438u,0x00000439u,0x00000003u,0x0004003bu,
-    0x00000436u,0x0000043bu,0x00000003u,0x0004003bu,0x00000278u,0x00000441u,0x00000001u,0x00040020u,
-    0x0000044eu,0x00000003u,0x0000027au,0x0004003bu,0x0000044eu,0x0000044fu,0x00000003u,0x00040020u,
-    0x00000458u,0x00000001u,0x0000027au,0x0004003bu,0x00000458u,0x00000459u,0x00000001u,0x0004003bu,
-    0x0000039au,0x00000460u,0x00000003u,0x00040020u,0x00000464u,0x00000001u,0x00000006u,0x0004003bu,
-    0x00000464u,0x00000465u,0x00000001u,0x00050036u,0x00000002u,0x00000004u,0x00000000u,0x00000003u,
-    0x000200f8u,0x00000005u,0x0004003bu,0x00000382u,0x00000383u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x0000038bu,0x00000007u,0x0004003bu,0x0000000eu,0x00000390u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000395u,0x00000007u,0x0004003bu,0x00000007u,0x000003acu,0x00000007u,0x0004003bu,0x0000002bu,
-    0x000003e0u,0x00000007u,0x0004003bu,0x0000002bu,0x000003fau,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000442u,0x00000007u,0x0004003bu,0x00000018u,0x00000444u,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000447u,0x00000007u,0x0004003bu,0x00000018u,0x00000449u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x0000044au,0x00000007u,0x0004003bu,0x0000000eu,0x00000453u,0x00000007u,0x00050041u,0x00000388u,
-    0x00000389u,0x00000386u,0x00000387u,0x0004003du,0x00000381u,0x0000038au,0x00000389u,0x0003003eu,
-    0x00000383u,0x0000038au,0x00050041u,0x0000038du,0x0000038eu,0x00000386u,0x0000038cu,0x0004003du,
-    0x0000001fu,0x0000038fu,0x0000038eu,0x0003003eu,0x0000038bu,0x0000038fu,0x00050041u,0x00000392u,
-    0x00000393u,0x00000386u,0x00000391u,0x0004003du,0x00000008u,0x00000394u,0x00000393u,0x0003003eu,
-    0x00000390u,0x00000394u,0x00050041u,0x00000397u,0x00000398u,0x00000386u,0x00000396u,0x0004003du,
-    0x00000006u,0x00000399u,0x00000398u,0x0003003eu,0x00000395u,0x00000399u,0x0004003du,0x00000038u,
-    0x0000039eu,0x0000039du,0x0004007cu,0x00000006u,0x0000039fu,0x0000039eu,0x00050080u,0x00000006u,
-    0x000003a0u,0x0000039fu,0x00000070u,0x00070041u,0x00000041u,0x000003a1u,0x00000037u,0x00000039u,
-    0x000003a0u,0x00000048u,0x0004003du,0x00000008u,0x000003a2u,0x000003a1u,0x0004007cu,0x00000006u,
-    0x000003a3u,0x000003a2u,0x0003003eu,0x0000039bu,0x000003a3u,0x00050041u,0x000003a5u,0x000003a6u,
-    0x00000386u,0x000003a4u,0x0004003du,0x00000038u,0x000003a7u,0x000003a6u,0x000500aau,0x0000000fu,
-    0x000003a9u,0x000003a7u,0x000003a8u,0x000300f7u,0x000003abu,0x00000000u,0x000400fau,0x000003a9u,
-    0x000003aau,0x000003abu,0x000200f8u,0x000003aau,0x0004003du,0x00000038u,0x000003adu,0x0000039du,
-    0x0004007cu,0x00000006u,0x000003aeu,0x000003adu,0x0003003eu,0x000003acu,0x000003aeu,0x0004003du,
-    0x00000006u,0x000003afu,0x000003acu,0x00060041u,0x00000274u,0x000003b0u,0x00000037u,0x00000039u,
-    0x000003afu,0x0004003du,0x0000001fu,0x000003b1u,0x000003b0u,0x0004003du,0x00000006u,0x000003b2u,
-    0x000003acu,0x00050080u,0x00000006u,0x000003b3u,0x000003b2u,0x00000081u,0x00060041u,0x00000274u,
-    0x000003b4u,0x00000037u,0x00000039u,0x000003b3u,0x0004003du,0x0000001fu,0x000003b5u,0x000003b4u,
-    0x0004003du,0x00000006u,0x000003b6u,0x000003acu,0x00050080u,0x00000006u,0x000003b7u,0x000003b6u,
-    0x00000048u,0x00060041u,0x00000274u,0x000003b8u,0x00000037u,0x00000039u,0x000003b7u,0x0004003du,
-    0x0000001fu,0x000003b9u,0x000003b8u,0x0004003du,0x00000006u,0x000003bau,0x000003acu,0x00050080u,
-    0x00000006u,0x000003bbu,0x000003bau,0x000000b3u,0x00060041u,0x00000274u,0x000003bcu,0x00000037u,
-    0x00000039u,0x000003bbu,0x0004003du,0x0000001fu,0x000003bdu,0x000003bcu,0x00050051u,0x00000008u,
-    0x000003beu,0x000003b1u,0x00000000u,0x00050051u,0x00000008u,0x000003bfu,0x000003b1u,0x00000001u,
-    0x00050051u,0x00000008u,0x000003c0u,0x000003b1u,0x00000002u,0x00050051u,0x00000008u,0x000003c1u,
-    0x000003b1u,0x00000003u,0x00050051u,0x00000008u,0x000003c2u,0x000003b5u,0x00000000u,0x00050051u,
-    0x00000008u,0x000003c3u,0x000003b5u,0x00000001u,0x00050051u,0x00000008u,0x000003c4u,0x000003b5u,
-    0x00000002u,0x00050051u,0x00000008u,0x000003c5u,0x000003b5u,0x00000003u,0x00050051u,0x00000008u,
-    0x000003c6u,0x000003b9u,0x00000000u,0x00050051u,0x00000008u,0x000003c7u,0x000003b9u,0x00000001u,
-    0x00050051u,0x00000008u,0x000003c8u,0x000003b9u,0x00000002u,0x00050051u,0x00000008u,0x000003c9u,
-    0x000003b9u,0x00000003u,0x00050051u,0x00000008u,0x000003cau,0x000003bdu,0x00000000u,0x00050051u,
-    0x00000008u,0x000003cbu,0x000003bdu,0x00000001u,0x00050051u,0x00000008u,0x000003ccu,0x000003bdu,
-    0x00000002u,0x00050051u,0x00000008u,0x000003cdu,0x000003bdu,0x00000003u,0x00070050u,0x0000001fu,
-    0x000003ceu,0x000003beu,0x000003bfu,0x000003c0u,0x000003c1u,0x00070050u,0x0000001fu,0x000003cfu,
-    0x000003c2u,0x000003c3u,0x000003c4u,0x000003c5u,0x00070050u,0x0000001fu,0x000003d0u,0x000003c6u,
-    0x000003c7u,0x000003c8u,0x000003c9u,0x00070050u,0x0000001fu,0x000003d1u,0x000003cau,0x000003cbu,
-    0x000003ccu,0x000003cdu,0x00070050u,0x00000381u,0x000003d2u,0x000003ceu,0x000003cfu,0x000003d0u,
-    0x000003d1u,0x0003003eu,0x00000383u,0x000003d2u,0x0004003du,0x00000006u,0x000003d3u,0x000003acu,
-    0x00050080u,0x00000006u,0x000003d4u,0x000003d3u,0x0000003cu,0x00060041u,0x00000274u,0x000003d5u,
-    0x00000037u,0x00000039u,0x000003d4u,0x0004003du,0x0000001fu,0x000003d6u,0x000003d5u,0x0003003eu,
-    0x0000038bu,0x000003d6u,0x0004003du,0x00000006u,0x000003d7u,0x000003acu,0x00050080u,0x00000006u,
-    0x000003d8u,0x000003d7u,0x00000070u,0x00070041u,0x00000041u,0x000003d9u,0x00000037u,0x00000039u,
-    0x000003d8u,0x00000050u,0x0004003du,0x00000008u,0x000003dau,0x000003d9u,0x0003003eu,0x00000390u,
-    0x000003dau,0x0004003du,0x00000006u,0x000003dbu,0x000003acu,0x00050080u,0x00000006u,0x000003dcu,
-    0x000003dbu,0x00000070u,0x00070041u,0x00000041u,0x000003ddu,0x00000037u,0x00000039u,0x000003dcu,
-    0x00000081u,0x0004003du,0x00000008u,0x000003deu,0x000003ddu,0x0004007cu,0x00000006u,0x000003dfu,
-    0x000003deu,0x0003003eu,0x00000395u,0x000003dfu,0x000200f9u,0x000003abu,0x000200f8u,0x000003abu,
-    0x0004003du,0x0000001fu,0x000003e2u,0x000003e1u,0x0003003eu,0x000003e0u,0x000003e2u,0x0004003du,
-    0x00000006u,0x000003e3u,0x00000395u,0x000500abu,0x0000000fu,0x000003e4u,0x000003e3u,0x00000050u,
-    0x000300f7u,0x000003e6u,0x00000000u,0x000400fau,0x000003e4u,0x000003e5u,0x000003e6u,0x000200f8u,
-    0x000003e5u,0x0004003du,0x0000001fu,0x000003e7u,0x000003e1u,0x0008004fu,0x00000017u,0x000003e8u,
-    0x000003e7u,0x000003e7u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000006u,0x000003e9u,
-    0x00000395u,0x00050080u,0x00000006u,0x000003eau,0x000003e9u,0x00000048u,0x00060041u,0x00000274u,
-    0x000003ebu,0x00000037u,0x00000039u,0x000003eau,0x0004003du,0x0000001fu,0x000003ecu,0x000003ebu,
-    0x0008004fu,0x00000017u,0x000003edu,0x000003ecu,0x000003ecu,0x00000000u,0x00000001u,0x00000002u,
-    0x00050081u,0x00000017u,0x000003eeu,0x000003e8u,0x000003edu,0x00050041u,0x0000000eu,0x000003efu,
-    0x000003e0u,0x00000050u,0x00050051u,0x00000008u,0x000003f0u,0x000003eeu,0x00000000u,0x0003003eu,
-    0x000003efu,0x000003f0u,0x00050041u,0x0000000eu,0x000003f1u,0x000003e0u,0x00000081u,0x00050051u,
-    0x00000008u,0x000003f2u,0x000003eeu,0x00000001u,0x0003003eu,0x000003f1u,0x000003f2u,0x00050041u,
-    0x0000000eu,0x000003f3u,0x000003e0u,0x00000048u,0x00050051u,0x00000008u,0x000003f4u,0x000003eeu,
-    0x00000002u,0x0003003eu,0x000003f3u,0x000003f4u,0x0004003du,0x00000006u,0x000003f5u,0x00000395u,
-    0x00050080u,0x00000006u,0x000003f6u,0x000003f5u,0x00000048u,0x00070041u,0x00000041u,0x000003f7u,
-    0x00000037u,0x00000039u,0x000003f6u,0x000000b3u,0x0004003du,0x00000008u,0x000003f8u,0x000003f7u,
-    0x00050041u,0x0000000eu,0x000003f9u,0x000003e0u,0x000000b3u,0x0003003eu,0x000003f9u,0x000003f8u,
-    0x000200f9u,0x000003e6u,0x000200f8u,0x000003e6u,0x00050041u,0x0000002bu,0x000003fbu,0x00000383u,
-    0x00000039u,0x0004003du,0x0000001fu,0x000003fcu,0x000003fbu,0x00050041u,0x0000000eu,0x000003fdu,
-    0x000003e0u,0x00000050u,0x0004003du,0x00000008u,0x000003feu,0x000003fdu,0x0005008eu,0x0000001fu,
-    0x000003ffu,0x000003fcu,0x000003feu,0x0003003eu,0x000003fau,0x000003ffu,0x0004003du,0x0000001fu,
-    0x00000400u,0x000003fau,0x00050041u,0x0000002bu,0x00000401u,0x00000383u,0x000000d4u,0x0004003du,
-    0x0000001fu,0x00000402u,0x00000401u,0x00050041u,0x0000000eu,0x00000403u,0x000003e0u,0x00000081u,
-    0x0004003du,0x00000008u,0x00000404u,0x00000403u,0x0005008eu,0x0000001fu,0x00000405u,0x00000402u,
-    0x00000404u,0x00050081u,0x0000001fu,0x00000406u,0x00000400u,0x00000405u,0x0003003eu,0x000003fau,
-    0x00000406u,0x0004003du,0x0000001fu,0x00000407u,0x000003fau,0x00050041u,0x0000002bu,0x00000408u,
-    0x00000383u,0x000003a8u,0x0004003du,0x0000001fu,0x00000409u,0x00000408u,0x00050041u,0x0000000eu,
-    0x0000040au,0x000003e0u,0x00000048u,0x0004003du,0x00000008u,0x0000040bu,0x0000040au,0x0005008eu,
-    0x0000001fu,0x0000040cu,0x00000409u,0x0000040bu,0x00050081u,0x0000001fu,0x0000040du,0x00000407u,
-    0x0000040cu,0x0003003eu,0x000003fau,0x0000040du,0x0004003du,0x0000001fu,0x0000040eu,0x000003fau,
-    0x00050041u,0x0000002bu,0x00000410u,0x00000383u,0x0000040fu,0x0004003du,0x0000001fu,0x00000411u,
-    0x00000410u,0x00050041u,0x0000000eu,0x00000412u,0x000003e0u,0x000000b3u,0x0004003du,0x00000008u,
-    0x00000413u,0x00000412u,0x0005008eu,0x0000001fu,0x00000414u,0x00000411u,0x00000413u,0x00050081u,
-    0x0000001fu,0x00000415u,0x0000040eu,0x00000414u,0x0003003eu,0x000003fau,0x00000415u,0x00050041u,
-    0x0000000eu,0x00000416u,0x000003fau,0x00000048u,0x0004003du,0x00000008u,0x00000417u,0x00000416u,
-    0x00050041u,0x0000000eu,0x00000418u,0x000003fau,0x000000b3u,0x0004003du,0x00000008u,0x00000419u,
-    0x00000418u,0x00050081u,0x00000008u,0x0000041au,0x00000417u,0x00000419u,0x00050085u,0x00000008u,
-    0x0000041bu,0x0000041au,0x000002fau,0x00050041u,0x0000000eu,0x0000041cu,0x000003fau,0x00000048u,
-    0x0003003eu,0x0000041cu,0x0000041bu,0x0004003du,0x0000001fu,0x0000041du,0x000003fau,0x0007004fu,
-    0x0000027au,0x0000041eu,0x0000041du,0x0000041du,0x00000000u,0x00000001u,0x0004003du,0x0000001fu,
-    0x0000041fu,0x0000038bu,0x0007004fu,0x0000027au,0x00000420u,0x0000041fu,0x0000041fu,0x00000000u,
-    0x00000001u,0x00050085u,0x0000027au,0x00000421u,0x0000041eu,0x00000420u,0x00050041u,0x0000000eu,
-    0x00000422u,0x000003fau,0x000000b3u,0x0004003du,0x00000008u,0x00000423u,0x00000422u,0x0004003du,
-    0x0000001fu,0x00000424u,0x0000038bu,0x0007004fu,0x0000027au,0x00000425u,0x00000424u,0x00000424u,
-    0x00000002u,0x00000003u,0x0005008eu,0x0000027au,0x00000426u,0x00000425u,0x00000423u,0x00050081u,
-    0x0000027au,0x00000427u,0x00000421u,0x00000426u,0x00050041u,0x0000000eu,0x00000428u,0x000003fau,
-    0x00000050u,0x00050051u,0x00000008u,0x00000429u,0x00000427u,0x00000000u,0x0003003eu,0x00000428u,
-    0x00000429u,0x00050041u,0x0000000eu,0x0000042au,0x000003fau,0x00000081u,0x00050051u,0x00000008u,
-    0x0000042bu,0x00000427u,0x00000001u,0x0003003eu,0x0000042au,0x0000042bu,0x00050041u,0x000003a5u,
-    0x00000430u,0x00000386u,0x000003a4u,0x0004003du,0x00000038u,0x00000431u,0x00000430u,0x000500abu,
-    0x0000000fu,0x00000432u,0x00000431u,0x00000039u,0x0004003du,0x0000001fu,0x00000433u,0x000003fau,
-    0x0004003du,0x0000001fu,0x00000434u,0x000003e1u,0x000600a9u,0x0000001fu,0x00000435u,0x00000432u,
-    0x00000433u,0x00000434u,0x00050041u,0x00000436u,0x00000437u,0x0000042fu,0x00000039u,0x0003003eu,
-    0x00000437u,0x00000435u,0x0004003du,0x00000017u,0x0000043au,0x00000279u,0x0003003eu,0x00000439u,
-    0x0000043au,0x0004003du,0x0000001fu,0x0000043cu,0x00000288u,0x0003003eu,0x0000043bu,0x0000043cu,
-    0x0004003du,0x00000006u,0x0000043du,0x00000395u,0x000500abu,0x0000000fu,0x0000043eu,0x0000043du,
-    0x00000050u,0x000300f7u,0x00000440u,0x00000000u,0x000400fau,0x0000043eu,0x0000043fu,0x00000440u,
-    0x000200f8u,0x0000043fu,0x0004003du,0x00000006u,0x00000443u,0x00000395u,0x0003003eu,0x00000442u,
-    0x00000443u,0x0004003du,0x0000001fu,0x00000445u,0x000003e1u,0x0008004fu,0x00000017u,0x00000446u,
-    0x00000445u,0x00000445u,0x00000000u,0x00000001u,0x00000002u,0x0003003eu,0x00000444u,0x00000446u,
-    0x0004003du,0x00000017u,0x00000448u,0x00000441u,0x0003003eu,0x00000447u,0x00000448u,0x00090039u,
-    0x00000002u,0x0000044bu,0x00000032u,0x00000442u,0x00000444u,0x00000447u,0x00000449u,0x0000044au,
-    0x0004003du,0x00000017u,0x0000044cu,0x00000449u,0x0003003eu,0x00000439u,0x0000044cu,0x0004003du,
-    0x0000001fu,0x0000044du,0x0000044au,0x0003003eu,0x0000043bu,0x0000044du,0x000200f9u,0x00000440u,
-    0x000200f8u,0x00000440u,0x00050041u,0x000003a5u,0x00000450u,0x00000386u,0x000003a4u,0x0004003du,
-    0x00000038u,0x00000451u,0x00000450u,0x000500abu,0x0000000fu,0x00000452u,0x00000451u,0x00000039u,
-    0x000300f7u,0x00000455u,0x00000000u,0x000400fau,0x00000452u,0x00000454u,0x00000457u,0x000200f8u,
-    0x00000454u,0x0004003du,0x00000008u,0x00000456u,0x00000390u,0x0003003eu,0x00000453u,0x00000456u,
-    0x000200f9u,0x00000455u,0x000200f8u,0x00000457u,0x00050041u,0x00000280u,0x0000045au,0x00000459u,
-    0x00000050u,0x0004003du,0x00000008u,0x0000045bu,0x0000045au,0x0003003eu,0x00000453u,0x0000045bu,
-    0x000200f9u,0x00000455u,0x000200f8u,0x00000455u,0x0004003du,0x00000008u,0x0000045cu,0x00000453u,
-    0x00050041u,0x00000280u,0x0000045du,0x00000459u,0x00000081u,0x0004003du,0x00000008u,0x0000045eu,
-    0x0000045du,0x00050050u,0x0000027au,0x0000045fu,0x0000045cu,0x0000045eu,0x0003003eu,0x0000044fu,
-    0x0000045fu,0x00050041u,0x000003a5u,0x00000461u,0x00000386u,0x000003a4u,0x0004003du,0x00000038u,
-    0x00000462u,0x00000461u,0x000500aau,0x0000000fu,0x00000463u,0x00000462u,0x000003a8u,0x0004003du,
-    0x00000006u,0x00000466u,0x00000465u,0x000600a9u,0x00000006u,0x00000467u,0x00000463u,0x00000050u,
-    0x00000466u,0x0003003eu,0x00000460u,0x00000467u,0x000100fdu,0x00010038u,0x00050036u,0x00000008u,
-    0x0000000cu,0x00000000u,0x00000009u,0x00030037u,0x00000007u,0x0000000au,0x00030037u,0x00000007u,
-    0x0000000bu,0x000200f8u,0x0000000du,0x0004003du,0x00000006u,0x0000003au,0x0000000au,0x0004003du,
-    0x00000006u,0x0000003bu,0x0000000bu,0x00050086u,0x00000006u,0x0000003du,0x0000003bu,0x0000003cu,
-    0x00050080u,0x00000006u,0x0000003eu,0x0000003au,0x0000003du,0x0004003du,0x00000006u,0x0000003fu,
-    0x0000000bu,0x00050089u,0x00000006u,0x00000040u,0x0000003fu,0x0000003cu,0x00070041u,0x00000041u,
-    0x00000042u,0x00000037u,0x00000039u,0x0000003eu,0x00000040u,0x0004003du,0x00000008u,0x00000043u,
-    0x00000042u,0x000200feu,0x00000043u,0x00010038u,0x00050036u,0x00000008u,0x00000015u,0x00000000u,
-    0x00000011u,0x00030037u,0x00000007u,0x00000012u,0x00030037u,0x0000000eu,0x00000013u,0x00030037u,
-    0x00000010u,0x00000014u,0x000200f8u,0x00000016u,0x0004003bu,0x0000000eu,0x00000046u,0x00000007u,
-    0x0004003bu,0x00000007u,0x00000049u,0x00000007u,0x0004003bu,0x00000007u,0x0000004bu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x0000005fu,0x00000007u,0x0004003bu,0x00000007u,0x00000064u,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000069u,0x00000007u,0x0004003bu,0x00000007u,0x0000006eu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000076u,0x00000007u,0x0004003bu,0x00000007u,0x0000007fu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000083u,0x00000007u,0x0004003bu,0x0000000eu,0x0000008cu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000096u,0x00000007u,0x0004003bu,0x00000007u,0x0000009au,0x00000007u,
-    0x0004003bu,0x00000007u,0x0000009cu,0x00000007u,0x0004003bu,0x00000007u,0x000000a2u,0x00000007u,
-    0x0004003bu,0x00000007u,0x000000a4u,0x00000007u,0x0004003du,0x00000008u,0x00000047u,0x00000013u,
-    0x0004003du,0x00000006u,0x0000004au,0x00000012u,0x0003003eu,0x00000049u,0x0000004au,0x0003003eu,
-    0x0000004bu,0x00000048u,0x00060039u,0x00000008u,0x0000004cu,0x0000000cu,0x00000049u,0x0000004bu,
-    0x0007000cu,0x00000008u,0x0000004du,0x00000001u,0x00000028u,0x00000047u,0x0000004cu,0x0003003eu,
-    0x00000046u,0x0000004du,0x0004003du,0x00000006u,0x0000004eu,0x00000012u,0x00050080u,0x00000006u,
-    0x0000004fu,0x0000004eu,0x0000003cu,0x00070041u,0x00000041u,0x00000051u,0x00000037u,0x00000039u,
-    0x0000004fu,0x00000050u,0x0004003du,0x00000008u,0x00000052u,0x00000051u,0x000500b7u,0x0000000fu,
-    0x00000054u,0x00000052u,0x00000053u,0x0004003du,0x00000008u,0x00000055u,0x00000046u,0x000500beu,
-    0x0000000fu,0x00000057u,0x00000055u,0x00000056u,0x000500a7u,0x0000000fu,0x00000058u,0x00000054u,
-    0x00000057u,0x0004003du,0x00000008u,0x00000059u,0x00000046u,0x000500bcu,0x0000000fu,0x0000005bu,
-    0x00000059u,0x0000005au,0x000500a7u,0x0000000fu,0x0000005cu,0x00000058u,0x0000005bu,0x000300f7u,
-    0x0000005eu,0x00000000u,0x000400fau,0x0000005cu,0x0000005du,0x0000005eu,0x000200f8u,0x0000005du,
-    0x0004003du,0x00000008u,0x00000060u,0x00000046u,0x00050083u,0x00000008u,0x00000061u,0x00000060u,
-    0x00000056u,0x00050085u,0x00000008u,0x00000063u,0x00000061u,0x00000062u,0x0003003eu,0x0000005fu,
-    0x00000063u,0x0004003du,0x00000008u,0x00000065u,0x0000005fu,0x0004006du,0x00000006u,0x00000066u,
-    0x00000065u,0x0007000cu,0x00000006u,0x00000068u,0x00000001u,0x00000026u,0x00000066u,0x00000067u,
-    0x0003003eu,0x00000064u,0x00000068u,0x0004003du,0x00000008u,0x0000006au,0x0000005fu,0x0004003du,
-    0x00000006u,0x0000006bu,0x00000064u,0x00040070u,0x00000008u,0x0000006cu,0x0000006bu,0x00050083u,
-    0x00000008u,0x0000006du,0x0000006au,0x0000006cu,0x0003003eu,0x00000069u,0x0000006du,0x0004003du,
-    0x00000006u,0x0000006fu,0x00000012u,0x00050080u,0x00000006u,0x00000071u,0x0000006fu,0x00000070u,
-    0x0004003du,0x0000000fu,0x00000072u,0x00000014u,0x000600a9u,0x00000006u,0x00000074u,0x00000072u,
-    0x00000073u,0x00000050u,0x00050080u,0x00000006u,0x00000075u,0x00000071u,0x00000074u,0x0003003eu,
-    0x0000006eu,0x00000075u,0x0004003du,0x00000006u,0x00000077u,0x0000006eu,0x0004003du,0x00000006u,
-    0x00000078u,0x00000064u,0x00050086u,0x00000006u,0x00000079u,0x00000078u,0x0000003cu,0x00050080u,
-    0x00000006u,0x0000007au,0x00000077u,0x00000079u,0x0004003du,0x00000006u,0x0000007bu,0x00000064u,
-    0x00050089u,0x00000006u,0x0000007cu,0x0000007bu,0x0000003cu,0x00070041u,0x00000041u,0x0000007du,
-    0x00000037u,0x00000039u,0x0000007au,0x0000007cu,0x0004003du,0x00000008u,0x0000007eu,0x0000007du,
-    0x0003003eu,0x00000076u,0x0000007eu,0x0004003du,0x00000006u,0x00000080u,0x00000064u,0x00050080u,
-    0x00000006u,0x00000082u,0x00000080u,0x00000081u,0x0003003eu,0x0000007fu,0x00000082u,0x0004003du,
-    0x00000006u,0x00000084u,0x0000006eu,0x0004003du,0x00000006u,0x00000085u,0x0000007fu,0x00050086u,
-    0x00000006u,0x00000086u,0x00000085u,0x0000003cu,0x00050080u,0x00000006u,0x00000087u,0x00000084u,
-    0x00000086u,0x0004003du,0x00000006u,0x00000088u,0x0000007fu,0x00050089u,0x00000006u,0x00000089u,
-    0x00000088u,0x0000003cu,0x00070041u,0x00000041u,0x0000008au,0x00000037u,0x00000039u,0x00000087u,
-    0x00000089u,0x0004003du,0x00000008u,0x0000008bu,0x0000008au,0x0003003eu,0x00000083u,0x0000008bu,
-    0x0004003du,0x00000008u,0x0000008du,0x00000076u,0x0004003du,0x00000008u,0x0000008eu,0x00000069u,
-    0x0004003du,0x00000008u,0x0000008fu,0x00000083u,0x0004003du,0x00000008u,0x00000090u,0x00000076u,
-    0x00050083u,0x00000008u,0x00000091u,0x0000008fu,0x00000090u,0x00050085u,0x00000008u,0x00000092u,
-    0x0000008eu,0x00000091u,0x00050081u,0x00000008u,0x00000093u,0x0000008du,0x00000092u,0x0003003eu,
-    0x0000008cu,0x00000093u,0x0004003du,0x00000008u,0x00000094u,0x0000008cu,0x000200feu,0x00000094u,
-    0x000200f8u,0x0000005eu,0x0004003du,0x0000000fu,0x00000097u,0x00000014u,0x000600a9u,0x00000006u,
-    0x00000099u,0x00000097u,0x00000098u,0x00000081u,0x0004003du,0x00000006u,0x0000009bu,0x00000012u,
-    0x0003003eu,0x0000009au,0x0000009bu,0x0003003eu,0x0000009cu,0x00000099u,0x00060039u,0x00000008u,
-    0x0000009du,0x0000000cu,0x0000009au,0x0000009cu,0x0004003du,0x00000008u,0x0000009eu,0x00000046u,
-    0x0004003du,0x0000000fu,0x0000009fu,0x00000014u,0x000600a9u,0x00000006u,0x000000a1u,0x0000009fu,
-    0x000000a0u,0x00000050u,0x0004003du,0x00000006u,0x000000a3u,0x00000012u,0x0003003eu,0x000000a2u,
-    0x000000a3u,0x0003003eu,0x000000a4u,0x000000a1u,0x00060039u,0x00000008u,0x000000a5u,0x0000000cu,
-    0x000000a2u,0x000000a4u,0x0007000cu,0x00000008u,0x000000a6u,0x00000001u,0x0000001au,0x0000009eu,
-    0x000000a5u,0x00050085u,0x00000008u,0x000000a7u,0x0000009du,0x000000a6u,0x0003003eu,0x00000096u,
-    0x000000a7u,0x0004003du,0x00000008u,0x000000a8u,0x00000096u,0x000200feu,0x000000a8u,0x00010038u,
-    0x00050036u,0x00000017u,0x0000001du,0x00000000u,0x00000019u,0x00030037u,0x00000007u,0x0000001au,
-    0x00030037u,0x00000018u,0x0000001bu,0x00030037u,0x00000018u,0x0000001cu,0x000200f8u,0x0000001eu,
-    0x0004003bu,0x0000000eu,0x000000abu,0x00000007u,0x0004003bu,0x00000007u,0x000000acu,0x00000007u,
-    0x0004003bu,0x00000018u,0x000000b5u,0x00000007u,0x0004003bu,0x0000000eu,0x000000d6u,0x00000007u,
-    0x0004003bu,0x00000007u,0x000000d7u,0x00000007u,0x0004003bu,0x00000018u,0x000000dfu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x000000f6u,0x00000007u,0x0004003bu,0x0000000eu,0x000000f9u,0x00000007u,
-    0x0004003bu,0x00000007u,0x00000101u,0x00000007u,0x0003003eu,0x000000abu,0x00000053u,0x0003003eu,
-    0x000000acu,0x00000050u,0x000200f9u,0x000000adu,0x000200f8u,0x000000adu,0x000400f6u,0x000000afu,
-    0x000000b0u,0x00000000u,0x000200f9u,0x000000b1u,0x000200f8u,0x000000b1u,0x0004003du,0x00000006u,
-    0x000000b2u,0x000000acu,0x000500b0u,0x0000000fu,0x000000b4u,0x000000b2u,0x000000b3u,0x000400fau,
-    0x000000b4u,0x000000aeu,0x000000afu,0x000200f8u,0x000000aeu,0x0004003du,0x00000006u,0x000000b6u,
-    0x000000acu,0x0004003du,0x00000006u,0x000000b7u,0x000000acu,0x00050041u,0x0000000eu,0x000000b8u,
-    0x0000001bu,0x000000b7u,0x0004003du,0x00000008u,0x000000b9u,0x000000b8u,0x0004003du,0x00000006u,
-    0x000000bau,0x0000001au,0x00050080u,0x00000006u,0x000000bbu,0x000000bau,0x000000b3u,0x0004003du,
-    0x00000006u,0x000000bcu,0x000000acu,0x00070041u,0x00000041u,0x000000bdu,0x00000037u,0x00000039u,
-    0x000000bbu,0x000000bcu,0x0004003du,0x00000008u,0x000000beu,0x000000bdu,0x00050083u,0x00000008u,
-    0x000000bfu,0x000000b9u,0x000000beu,0x00050041u,0x0000000eu,0x000000c0u,0x000000b5u,0x000000b6u,
-    0x0003003eu,0x000000c0u,0x000000bfu,0x0004003du,0x00000008u,0x000000c1u,0x000000abu,0x0004003du,
-    0x00000006u,0x000000c2u,0x000000acu,0x00050041u,0x0000000eu,0x000000c3u,0x000000b5u,0x000000c2u,
-    0x0004003du,0x00000008u,0x000000c4u,0x000000c3u,0x0004003du,0x00000006u,0x000000c5u,0x000000acu,
-    0x00050041u,0x0000000eu,0x000000c6u,0x0000001cu,0x000000c5u,0x0004003du,0x00000008u,0x000000c7u,
-    0x000000c6u,0x00050085u,0x00000008u,0x000000c8u,0x000000c4u,0x000000c7u,0x00050081u,0x00000008u,
-    0x000000c9u,0x000000c1u,0x000000c8u,0x0003003eu,0x000000abu,0x000000c9u,0x0004003du,0x00000008u,
-    0x000000cau,0x000000abu,0x0004003du,0x00000006u,0x000000cbu,0x000000acu,0x00050041u,0x0000000eu,
-    0x000000ccu,0x000000b5u,0x000000cbu,0x0004003du,0x00000008u,0x000000cdu,0x000000ccu,0x0004003du,
-    0x00000006u,0x000000ceu,0x000000acu,0x00050041u,0x0000000eu,0x000000cfu,0x0000001cu,0x000000ceu,
-    0x0004003du,0x00000008u,0x000000d0u,0x000000cfu,0x00050085u,0x00000008u,0x000000d1u,0x000000cdu,
-    0x000000d0u,0x00050081u,0x00000008u,0x000000d2u,0x000000cau,0x000000d1u,0x0003003eu,0x000000abu,
-    0x000000d2u,0x000200f9u,0x000000b0u,0x000200f8u,0x000000b0u,0x0004003du,0x00000006u,0x000000d3u,
-    0x000000acu,0x00050080u,0x00000006u,0x000000d5u,0x000000d3u,0x000000d4u,0x0003003eu,0x000000acu,
-    0x000000d5u,0x000200f9u,0x000000adu,0x000200f8u,0x000000afu,0x0003003eu,0x000000d6u,0x00000053u,
-    0x0003003eu,0x000000d7u,0x00000050u,0x000200f9u,0x000000d8u,0x000200f8u,0x000000d8u,0x000400f6u,
-    0x000000dau,0x000000dbu,0x00000000u,0x000200f9u,0x000000dcu,0x000200f8u,0x000000dcu,0x0004003du,
-    0x00000006u,0x000000ddu,0x000000d7u,0x000500b0u,0x0000000fu,0x000000deu,0x000000ddu,0x000000b3u,
-    0x000400fau,0x000000deu,0x000000d9u,0x000000dau,0x000200f8u,0x000000d9u,0x0004003du,0x00000006u,
-    0x000000e0u,0x000000d7u,0x0004003du,0x00000006u,0x000000e1u,0x000000d7u,0x00050041u,0x0000000eu,
-    0x000000e2u,0x000000b5u,0x000000e1u,0x0004003du,0x00000008u,0x000000e3u,0x000000e2u,0x0004003du,
-    0x00000006u,0x000000e4u,0x000000d7u,0x00050041u,0x0000000eu,0x000000e5u,0x0000001cu,0x000000e4u,
-    0x0004003du,0x00000008u,0x000000e6u,0x000000e5u,0x0004003du,0x00000008u,0x000000e7u,0x000000abu,
-    0x00050085u,0x00000008u,0x000000e8u,0x000000e6u,0x000000e7u,0x00050083u,0x00000008u,0x000000e9u,
-    0x000000e3u,0x000000e8u,0x00050041u,0x0000000eu,0x000000eau,0x000000dfu,0x000000e0u,0x0003003eu,
-    0x000000eau,0x000000e9u,0x0004003du,0x00000008u,0x000000ebu,0x000000d6u,0x0004003du,0x00000006u,
-    0x000000ecu,0x000000d7u,0x00050041u,0x0000000eu,0x000000edu,0x000000dfu,0x000000ecu,0x0004003du,
-    0x00000008u,0x000000eeu,0x000000edu,0x0004003du,0x00000006u,0x000000efu,0x000000d7u,0x00050041u,
-    0x0000000eu,0x000000f0u,0x000000dfu,0x000000efu,0x0004003du,0x00000008u,0x000000f1u,0x000000f0u,
-    0x00050085u,0x00000008u,0x000000f2u,0x000000eeu,0x000000f1u,0x00050081u,0x00000008u,0x000000f3u,
-    0x000000ebu,0x000000f2u,0x0003003eu,0x000000d6u,0x000000f3u,0x000200f9u,0x000000dbu,0x000200f8u,
-    0x000000dbu,0x0004003du,0x00000006u,0x000000f4u,0x000000d7u,0x00050080u,0x00000006u,0x000000f5u,
-    0x000000f4u,0x000000d4u,0x0003003eu,0x000000d7u,0x000000f5u,0x000200f9u,0x000000d8u,0x000200f8u,
-    0x000000dau,0x0004003du,0x00000008u,0x000000f7u,0x000000d6u,0x000500bau,0x0000000fu,0x000000f8u,
-    0x000000f7u,0x00000053u,0x000300f7u,0x000000fbu,0x00000000u,0x000400fau,0x000000f8u,0x000000fau,
-    0x000000ffu,0x000200f8u,0x000000fau,0x0004003du,0x00000008u,0x000000fcu,0x000000d6u,0x0006000cu,
-    0x00000008u,0x000000fdu,0x00000001u,0x0000001fu,0x000000fcu,0x00050088u,0x00000008u,0x000000feu,
-    0x0000005au,0x000000fdu,0x0003003eu,0x000000f9u,0x000000feu,0x000200f9u,0x000000fbu,0x000200f8u,
-    0x000000ffu,0x0003003eu,0x000000f9u,0x00000053u,0x000200f9u,0x000000fbu,0x000200f8u,0x000000fbu,
-    0x0004003du,0x00000008u,0x00000100u,0x000000f9u,0x0003003eu,0x000000f6u,0x00000100u,0x0003003eu,
-    0x00000101u,0x00000050u,0x000200f9u,0x00000102u,0x000200f8u,0x00000102u,0x000400f6u,0x00000104u,
-    0x00000105u,0x00000000u,0x000200f9u,0x00000106u,0x000200f8u,0x00000106u,0x0004003du,0x00000006u,
-    0x00000107u,0x00000101u,0x000500b0u,0x0000000fu,0x00000108u,0x00000107u,0x000000b3u,0x000400fau,
-    0x00000108u,0x00000103u,0x00000104u,0x000200f8u,0x00000103u,0x0004003du,0x00000006u,0x00000109u,
-    0x00000101u,0x0004003du,0x00000006u,0x0000010au,0x00000101u,0x00050041u,0x0000000eu,0x0000010bu,
-    0x000000dfu,0x0000010au,0x0004003du,0x00000008u,0x0000010cu,0x0000010bu,0x0004003du,0x00000008u,
-    0x0000010du,0x000000f6u,0x00050085u,0x00000008u,0x0000010eu,0x0000010cu,0x0000010du,0x00050041u,
-    0x0000000eu,0x0000010fu,0x000000dfu,0x00000109u,0x0003003eu,0x0000010fu,0x0000010eu,0x000200f9u,
-    0x00000105u,0x000200f8u,0x00000105u,0x0004003du,0x00000006u,0x00000110u,0x00000101u,0x00050080u,
-    0x00000006u,0x00000111u,0x00000110u,0x000000d4u,0x0003003eu,0x00000101u,0x00000111u,0x000200f9u,
-    0x00000102u,0x000200f8u,0x00000104u,0x0004003du,0x00000017u,0x00000112u,0x000000dfu,0x000200feu,
-    0x00000112u,0x00010038u,0x00050036u,0x0000001fu,0x00000029u,0x00000000u,0x00000020u,0x00030037u,
-    0x00000007u,0x00000021u,0x00030037u,0x00000007u,0x00000022u,0x00030037u,0x00000007u,0x00000023u,
-    0x00030037u,0x00000018u,0x00000024u,0x00030037u,0x00000018u,0x00000025u,0x00030037u,0x00000018u,
-    0x00000026u,0x00030037u,0x00000018u,0x00000027u,0x00030037u,0x00000010u,0x00000028u,0x000200f8u,
-    0x0000002au,0x0004003bu,0x00000010u,0x00000115u,0x00000007u,0x0004003bu,0x00000010u,0x00000119u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000011bu,0x00000007u,0x0004003bu,0x00000007u,0x0000011du,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000124u,0x00000007u,0x0004003bu,0x00000007u,0x00000126u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000012eu,0x00000007u,0x0004003bu,0x00000007u,0x00000130u,
-    0x00000007u,0x0004003bu,0x00000010u,0x00000134u,0x00000007u,0x0004003bu,0x00000007u,0x00000143u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000145u,0x00000007u,0x0004003bu,0x00000010u,0x0000014bu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000152u,0x00000007u,0x0004003bu,0x00000007u,0x00000154u,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000158u,0x00000007u,0x0004003bu,0x00000018u,0x00000160u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000165u,0x00000007u,0x0004003bu,0x00000018u,0x00000167u,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000169u,0x00000007u,0x0004003bu,0x0000002bu,0x0000016du,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000178u,0x00000007u,0x0004003bu,0x00000018u,0x00000179u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000017au,0x00000007u,0x0004003bu,0x0000000eu,0x00000182u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000183u,0x00000007u,0x0004003bu,0x0000000eu,0x000001a1u,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001a2u,0x00000007u,0x0004003bu,0x00000007u,0x000001bau,
-    0x00000007u,0x0004003bu,0x0000000eu,0x000001bcu,0x00000007u,0x0004003bu,0x00000010u,0x000001beu,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001c4u,0x00000007u,0x0004003bu,0x0000000eu,0x000001ccu,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001d2u,0x00000007u,0x0004003bu,0x00000007u,0x000001e9u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000205u,0x00000007u,0x0004003bu,0x00000007u,0x0000020fu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000211u,0x00000007u,0x0004003bu,0x0000000eu,0x00000224u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000228u,0x00000007u,0x0004003bu,0x0000000eu,0x0000023eu,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000240u,0x00000007u,0x0004003bu,0x00000007u,0x00000244u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000246u,0x00000007u,0x0004003bu,0x00000010u,0x00000248u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x0000024cu,0x00000007u,0x0004003bu,0x00000007u,0x0000024eu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000250u,0x00000007u,0x0004003bu,0x00000007u,0x00000252u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000254u,0x00000007u,0x0004003du,0x00000006u,0x00000116u,
-    0x00000023u,0x000500c7u,0x00000006u,0x00000117u,0x00000116u,0x0000003cu,0x000500abu,0x0000000fu,
-    0x00000118u,0x00000117u,0x00000050u,0x0003003eu,0x00000115u,0x00000118u,0x0004003du,0x00000006u,
-    0x0000011cu,0x00000022u,0x0003003eu,0x0000011bu,0x0000011cu,0x0003003eu,0x0000011du,0x0000011au,
-    0x00060039u,0x00000008u,0x0000011eu,0x0000000cu,0x0000011bu,0x0000011du,0x000500b7u,0x0000000fu,
-    0x0000011fu,0x0000011eu,0x00000053u,0x000400a8u,0x0000000fu,0x00000120u,0x0000011fu,0x000300f7u,
-    0x00000122u,0x00000000u,0x000400fau,0x00000120u,0x00000121u,0x00000122u,0x000200f8u,0x00000121u,
-    0x0004003du,0x00000006u,0x00000125u,0x00000022u,0x0003003eu,0x00000124u,0x00000125u,0x0003003eu,
-    0x00000126u,0x00000123u,0x00060039u,0x00000008u,0x00000127u,0x0000000cu,0x00000124u,0x00000126u,
-    0x000500b7u,0x0000000fu,0x00000128u,0x00000127u,0x00000053u,0x000200f9u,0x00000122u,0x000200f8u,
-    0x00000122u,0x000700f5u,0x0000000fu,0x00000129u,0x0000011fu,0x0000002au,0x00000128u,0x00000121u,
-    0x000400a8u,0x0000000fu,0x0000012au,0x00000129u,0x000300f7u,0x0000012cu,0x00000000u,0x000400fau,
-    0x0000012au,0x0000012bu,0x0000012cu,0x000200f8u,0x0000012bu,0x0004003du,0x00000006u,0x0000012fu,
-    0x00000022u,0x0003003eu,0x0000012eu,0x0000012fu,0x0003003eu,0x00000130u,0x0000012du,0x00060039u,
-    0x00000008u,0x00000131u,0x0000000cu,0x0000012eu,0x00000130u,0x000500b7u,0x0000000fu,0x00000132u,
-    0x00000131u,0x00000053u,0x000200f9u,0x0000012cu,0x000200f8u,0x0000012cu,0x000700f5u,0x0000000fu,
-    0x00000133u,0x00000129u,0x00000122u,0x00000132u,0x0000012bu,0x0003003eu,0x00000119u,0x00000133u,
-    0x0004003du,0x00000006u,0x00000135u,0x00000023u,0x000500c7u,0x00000006u,0x00000137u,0x00000135u,
-    0x00000136u,0x000500abu,0x0000000fu,0x00000138u,0x00000137u,0x00000050u,0x000300f7u,0x0000013au,
-    0x00000000u,0x000400fau,0x00000138u,0x00000139u,0x0000013au,0x000200f8u,0x00000139u,0x0004003du,
-    0x0000000fu,0x0000013bu,0x00000119u,0x000400a8u,0x0000000fu,0x0000013cu,0x0000013bu,0x000300f7u,
-    0x0000013eu,0x00000000u,0x000400fau,0x0000013cu,0x0000013du,0x0000013eu,0x000200f8u,0x0000013du,
-    0x0004003du,0x0000000fu,0x0000013fu,0x00000115u,0x000300f7u,0x00000141u,0x00000000u,0x000400fau,
-    0x0000013fu,0x00000140u,0x00000141u,0x000200f8u,0x00000140u,0x0004003du,0x00000006u,0x00000144u,
-    0x00000022u,0x0003003eu,0x00000143u,0x00000144u,0x0003003eu,0x00000145u,0x00000142u,0x00060039u,
-    0x00000008u,0x00000146u,0x0000000cu,0x00000143u,0x00000145u,0x000500b7u,0x0000000fu,0x00000147u,
-    0x00000146u,0x00000053u,0x000200f9u,0x00000141u,0x000200f8u,0x00000141u,0x000700f5u,0x0000000fu,
-    0x00000148u,0x0000013fu,0x0000013du,0x00000147u,0x00000140u,0x000200f9u,0x0000013eu,0x000200f8u,
-    0x0000013eu,0x000700f5u,0x0000000fu,0x00000149u,0x0000013bu,0x00000139u,0x00000148u,0x00000141u,
-    0x000200f9u,0x0000013au,0x000200f8u,0x0000013au,0x000700f5u,0x0000000fu,0x0000014au,0x00000138u,
-    0x0000012cu,0x00000149u,0x0000013eu,0x0003003eu,0x00000134u,0x0000014au,0x0004003du,0x00000006u,
-    0x0000014cu,0x00000023u,0x000500c7u,0x00000006u,0x0000014eu,0x0000014cu,0x0000014du,0x000500abu,
-    0x0000000fu,0x0000014fu,0x0000014eu,0x00000050u,0x000300f7u,0x00000151u,0x00000000u,0x000400fau,
-    0x0000014fu,0x00000150u,0x00000151u,0x000200f8u,0x00000150u,0x0004003du,0x00000006u,0x00000153u,
-    0x00000022u,0x0003003eu,0x00000152u,0x00000153u,0x0003003eu,0x00000154u,0x00000142u,0x00060039u,
-    0x00000008u,0x00000155u,0x0000000cu,0x00000152u,0x00000154u,0x000500b7u,0x0000000fu,0x00000156u,
-    0x00000155u,0x00000053u,0x000200f9u,0x00000151u,0x000200f8u,0x00000151u,0x000700f5u,0x0000000fu,
-    0x00000157u,0x0000014fu,0x0000013au,0x00000156u,0x00000150u,0x0003003eu,0x0000014bu,0x00000157u,
-    0x0003003eu,0x00000158u,0x00000159u,0x0004003du,0x0000000fu,0x0000015au,0x00000134u,0x0004003du,
-    0x0000000fu,0x0000015bu,0x0000014bu,0x000500a6u,0x0000000fu,0x0000015cu,0x0000015au,0x0000015bu,
-    0x000300f7u,0x0000015eu,0x00000000u,0x000400fau,0x0000015cu,0x0000015du,0x0000015eu,0x000200f8u,
-    0x0000015du,0x0004003du,0x0000000fu,0x0000015fu,0x00000028u,0x000300f7u,0x00000162u,0x00000000u,
-    0x000400fau,0x0000015fu,0x00000161u,0x00000164u,0x000200f8u,0x00000161u,0x0004003du,0x00000017u,
-    0x00000163u,0x00000027u,0x0003003eu,0x00000160u,0x00000163u,0x000200f9u,0x00000162u,0x000200f8u,
-    0x00000164u,0x0004003du,0x00000006u,0x00000166u,0x00000021u,0x0003003eu,0x00000165u,0x00000166u,
-    0x0004003du,0x00000017u,0x00000168u,0x00000024u,0x0003003eu,0x00000167u,0x00000168u,0x0004003du,
-    0x00000017u,0x0000016au,0x00000025u,0x0003003eu,0x00000169u,0x0000016au,0x00070039u,0x00000017u,
-    0x0000016bu,0x0000001du,0x00000165u,0x00000167u,0x00000169u,0x0003003eu,0x00000160u,0x0000016bu,
-    0x000200f9u,0x00000162u,0x000200f8u,0x00000162u,0x0004003du,0x00000017u,0x0000016cu,0x00000160u,
-    0x0003003eu,0x00000158u,0x0000016cu,0x000200f9u,0x0000015eu,0x000200f8u,0x0000015eu,0x0004003du,
-    0x00000017u,0x0000016eu,0x00000026u,0x00050051u,0x00000008u,0x0000016fu,0x0000016eu,0x00000000u,
-    0x00050051u,0x00000008u,0x00000170u,0x0000016eu,0x00000001u,0x00050051u,0x00000008u,0x00000171u,
-    0x0000016eu,0x00000002u,0x00070050u,0x0000001fu,0x00000172u,0x0000016fu,0x00000170u,0x00000171u,
-    0x0000005au,0x0003003eu,0x0000016du,0x00000172u,0x0004003du,0x00000006u,0x00000173u,0x00000023u,
-    0x000500c7u,0x00000006u,0x00000174u,0x00000173u,0x00000136u,0x000500abu,0x0000000fu,0x00000175u,
-    0x00000174u,0x00000050u,0x000300f7u,0x00000177u,0x00000000u,0x000400fau,0x00000175u,0x00000176u,
-    0x00000177u,0x000200f8u,0x00000176u,0x0003003eu,0x00000178u,0x00000159u,0x0003003eu,0x00000179u,
-    0x00000159u,0x0003003eu,0x0000017au,0x00000050u,0x000200f9u,0x0000017bu,0x000200f8u,0x0000017bu,
-    0x000400f6u,0x0000017du,0x0000017eu,0x00000000u,0x000200f9u,0x0000017fu,0x000200f8u,0x0000017fu,
-    0x0004003du,0x00000006u,0x00000180u,0x0000017au,0x000500b0u,0x0000000fu,0x00000181u,0x00000180u,
-    0x000000b3u,0x000400fau,0x00000181u,0x0000017cu,0x0000017du,0x000200f8u,0x0000017cu,0x0003003eu,
-    0x00000182u,0x00000053u,0x0003003eu,0x00000183u,0x00000050u,0x000200f9u,0x00000184u,0x000200f8u,
-    0x00000184u,0x000400f6u,0x00000186u,0x00000187u,0x00000000u,0x000200f9u,0x00000188u,0x000200f8u,
-    0x00000188u,0x0004003du,0x00000006u,0x00000189u,0x00000183u,0x000500b0u,0x0000000fu,0x0000018au,
-    0x00000189u,0x000000b3u,0x000400fau,0x0000018au,0x00000185u,0x00000186u,0x000200f8u,0x00000185u,
-    0x0004003du,0x00000008u,0x0000018bu,0x00000182u,0x0004003du,0x00000006u,0x0000018cu,0x00000021u,
-    0x00050080u,0x00000006u,0x0000018du,0x0000018cu,0x0000003cu,0x0004003du,0x00000006u,0x0000018eu,
-    0x00000183u,0x00050080u,0x00000006u,0x0000018fu,0x0000018du,0x0000018eu,0x0004003du,0x00000006u,
-    0x00000190u,0x0000017au,0x00070041u,0x00000041u,0x00000191u,0x00000037u,0x00000039u,0x0000018fu,
-    0x00000190u,0x0004003du,0x00000008u,0x00000192u,0x00000191u,0x0004003du,0x00000006u,0x00000193u,
-    0x00000183u,0x00050041u,0x0000000eu,0x00000194u,0x00000025u,0x00000193u,0x0004003du,0x00000008u,
-    0x00000195u,0x00000194u,0x00050085u,0x00000008u,0x00000196u,0x00000192u,0x00000195u,0x00050081u,
-    0x00000008u,0x00000197u,0x0000018bu,0x00000196u,0x0003003eu,0x00000182u,0x00000197u,0x000200f9u,
-    0x00000187u,0x000200f8u,0x00000187u,0x0004003du,0x00000006u,0x00000198u,0x00000183u,0x00050080u,
-    0x00000006u,0x00000199u,0x00000198u,0x000000d4u,0x0003003eu,0x00000183u,0x00000199u,0x000200f9u,
-    0x00000184u,0x000200f8u,0x00000186u,0x0004003du,0x00000006u,0x0000019au,0x0000017au,0x0004003du,
-    0x00000008u,0x0000019bu,0x00000182u,0x0007000cu,0x00000008u,0x0000019cu,0x00000001u,0x00000028u,
-    0x0000019bu,0x00000053u,0x00050041u,0x0000000eu,0x0000019du,0x00000178u,0x0000019au,0x0003003eu,
-    0x0000019du,0x0000019cu,0x0004003du,0x0000000fu,0x0000019eu,0x00000134u,0x000300f7u,0x000001a0u,
-    0x00000000u,0x000400fau,0x0000019eu,0x0000019fu,0x000001a0u,0x000200f8u,0x0000019fu,0x0003003eu,
-    0x000001a1u,0x00000053u,0x0003003eu,0x000001a2u,0x00000050u,0x000200f9u,0x000001a3u,0x000200f8u,
-    0x000001a3u,0x000400f6u,0x000001a5u,0x000001a6u,0x00000000u,0x000200f9u,0x000001a7u,0x000200f8u,
-    0x000001a7u,0x0004003du,0x00000006u,0x000001a8u,0x000001a2u,0x000500b0u,0x0000000fu,0x000001a9u,
-    0x000001a8u,0x000000b3u,0x000400fau,0x000001a9u,0x000001a4u,0x000001a5u,0x000200f8u,0x000001a4u,
-    0x0004003du,0x00000008u,0x000001aau,0x000001a1u,0x0004003du,0x00000006u,0x000001abu,0x00000021u,
-    0x00050080u,0x00000006u,0x000001acu,0x000001abu,0x0000003cu,0x0004003du,0x00000006u,0x000001adu,
-    0x000001a2u,0x00050080u,0x00000006u,0x000001aeu,0x000001acu,0x000001adu,0x0004003du,0x00000006u,
-    0x000001afu,0x0000017au,0x00070041u,0x00000041u,0x000001b0u,0x00000037u,0x00000039u,0x000001aeu,
-    0x000001afu,0x0004003du,0x00000008u,0x000001b1u,0x000001b0u,0x0004003du,0x00000006u,0x000001b2u,
-    0x000001a2u,0x00050041u,0x0000000eu,0x000001b3u,0x00000158u,0x000001b2u,0x0004003du,0x00000008u,
-    0x000001b4u,0x000001b3u,0x00050085u,0x00000008u,0x000001b5u,0x000001b1u,0x000001b4u,0x00050081u,
-    0x00000008u,0x000001b6u,0x000001aau,0x000001b5u,0x0003003eu,0x000001a1u,0x000001b6u,0x000200f9u,
-    0x000001a6u,0x000200f8u,0x000001a6u,0x0004003du,0x00000006u,0x000001b7u,0x000001a2u,0x00050080u,
-    0x00000006u,0x000001b8u,0x000001b7u,0x000000d4u,0x0003003eu,0x000001a2u,0x000001b8u,0x000200f9u,
-    0x000001a3u,0x000200f8u,0x000001a5u,0x0004003du,0x00000006u,0x000001b9u,0x0000017au,0x0004003du,
-    0x00000006u,0x000001bbu,0x00000022u,0x0003003eu,0x000001bau,0x000001bbu,0x0004003du,0x00000008u,
-    0x000001bdu,0x000001a1u,0x0003003eu,0x000001bcu,0x000001bdu,0x0004003du,0x0000000fu,0x000001bfu,
-    0x00000115u,0x0003003eu,0x000001beu,0x000001bfu,0x00070039u,0x00000008u,0x000001c0u,0x00000015u,
-    0x000001bau,0x000001bcu,0x000001beu,0x00050041u,0x0000000eu,0x000001c1u,0x00000179u,0x000001b9u,
-    0x0003003eu,0x000001c1u,0x000001c0u,0x000200f9u,0x000001a0u,0x000200f8u,0x000001a0u,0x000200f9u,
-    0x0000017eu,0x000200f8u,0x0000017eu,0x0004003du,0x00000006u,0x000001c2u,0x0000017au,0x00050080u,
-    0x00000006u,0x000001c3u,0x000001c2u,0x000000d4u,0x0003003eu,0x0000017au,0x000001c3u,0x000200f9u,
-    0x0000017bu,0x000200f8u,0x0000017du,0x0003003eu,0x000001c4u,0x00000050u,0x000200f9u,0x000001c5u,
-    0x000200f8u,0x000001c5u,0x000400f6u,0x000001c7u,0x000001c8u,0x00000000u,0x000200f9u,0x000001c9u,
-    0x000200f8u,0x000001c9u,0x0004003du,0x00000006u,0x000001cau,0x000001c4u,0x000500b0u,0x0000000fu,
-    0x000001cbu,0x000001cau,0x0000003cu,0x000400fau,0x000001cbu,0x000001c6u,0x000001c7u,0x000200f8u,
-    0x000001c6u,0x0004003du,0x00000006u,0x000001cdu,0x00000021u,0x00050080u,0x00000006u,0x000001ceu,
-    0x000001cdu,0x000000a0u,0x0004003du,0x00000006u,0x000001cfu,0x000001c4u,0x00070041u,0x00000041u,
-    0x000001d0u,0x00000037u,0x00000039u,0x000001ceu,0x000001cfu,0x0004003du,0x00000008u,0x000001d1u,
-    0x000001d0u,0x0003003eu,0x000001ccu,0x000001d1u,0x0003003eu,0x000001d2u,0x00000050u,0x000200f9u,
-    0x000001d3u,0x000200f8u,0x000001d3u,0x000400f6u,0x000001d5u,0x000001d6u,0x00000000u,0x000200f9u,
-    0x000001d7u,0x000200f8u,0x000001d7u,0x0004003du,0x00000006u,0x000001d8u,0x000001d2u,0x000500b0u,
-    0x0000000fu,0x000001d9u,0x000001d8u,0x000000b3u,0x000400fau,0x000001d9u,0x000001d4u,0x000001d5u,
-    0x000200f8u,0x000001d4u,0x0004003du,0x00000008u,0x000001dau,0x000001ccu,0x0004003du,0x00000006u,
-    0x000001dbu,0x00000021u,0x00050080u,0x00000006u,0x000001dcu,0x000001dbu,0x00000098u,0x0004003du,
-    0x00000006u,0x000001ddu,0x000001d2u,0x00050080u,0x00000006u,0x000001deu,0x000001dcu,0x000001ddu,
-    0x0004003du,0x00000006u,0x000001dfu,0x000001c4u,0x00070041u,0x00000041u,0x000001e0u,0x00000037u,
-    0x00000039u,0x000001deu,0x000001dfu,0x0004003du,0x00000008u,0x000001e1u,0x000001e0u,0x0004003du,
-    0x00000006u,0x000001e2u,0x000001d2u,0x00050041u,0x0000000eu,0x000001e3u,0x00000178u,0x000001e2u,
-    0x0004003du,0x00000008u,0x000001e4u,0x000001e3u,0x00050085u,0x00000008u,0x000001e5u,0x000001e1u,
-    0x000001e4u,0x00050081u,0x00000008u,0x000001e6u,0x000001dau,0x000001e5u,0x0003003eu,0x000001ccu,
-    0x000001e6u,0x000200f9u,0x000001d6u,0x000200f8u,0x000001d6u,0x0004003du,0x00000006u,0x000001e7u,
-    0x000001d2u,0x00050080u,0x00000006u,0x000001e8u,0x000001e7u,0x000000d4u,0x0003003eu,0x000001d2u,
-    0x000001e8u,0x000200f9u,0x000001d3u,0x000200f8u,0x000001d5u,0x0003003eu,0x000001e9u,0x00000050u,
-    0x000200f9u,0x000001eau,0x000200f8u,0x000001eau,0x000400f6u,0x000001ecu,0x000001edu,0x00000000u,
-    0x000200f9u,0x000001eeu,0x000200f8u,0x000001eeu,0x0004003du,0x00000006u,0x000001efu,0x000001e9u,
-    0x000500b0u,0x0000000fu,0x000001f0u,0x000001efu,0x000000b3u,0x000400fau,0x000001f0u,0x000001ebu,
-    0x000001ecu,0x000200f8u,0x000001ebu,0x0004003du,0x00000008u,0x000001f1u,0x000001ccu,0x0004003du,
-    0x00000006u,0x000001f2u,0x00000021u,0x00050080u,0x00000006u,0x000001f4u,0x000001f2u,0x000001f3u,
-    0x0004003du,0x00000006u,0x000001f5u,0x000001e9u,0x00050080u,0x00000006u,0x000001f6u,0x000001f4u,
-    0x000001f5u,0x0004003du,0x00000006u,0x000001f7u,0x000001c4u,0x00070041u,0x00000041u,0x000001f8u,
-    0x00000037u,0x00000039u,0x000001f6u,0x000001f7u,0x0004003du,0x00000008u,0x000001f9u,0x000001f8u,
-    0x0004003du,0x00000006u,0x000001fau,0x000001e9u,0x00050041u,0x0000000eu,0x000001fbu,0x00000179u,
-    0x000001fau,0x0004003du,0x00000008u,0x000001fcu,0x000001fbu,0x00050085u,0x00000008u,0x000001fdu,
-    0x000001f9u,0x000001fcu,0x00050081u,0x00000008u,0x000001feu,0x000001f1u,0x000001fdu,0x0003003eu,
-    0x000001ccu,0x000001feu,0x000200f9u,0x000001edu,0x000200f8u,0x000001edu,0x0004003du,0x00000006u,
-    0x000001ffu,0x000001e9u,0x00050080u,0x00000006u,0x00000200u,0x000001ffu,0x000000d4u,0x0003003eu,
-    0x000001e9u,0x00000200u,0x000200f9u,0x000001eau,0x000200f8u,0x000001ecu,0x0004003du,0x00000006u,
-    0x00000201u,0x000001c4u,0x000500b0u,0x0000000fu,0x00000202u,0x00000201u,0x000000b3u,0x000300f7u,
-    0x00000204u,0x00000000u,0x000400fau,0x00000202u,0x00000203u,0x00000204u,0x000200f8u,0x00000203u,
-    0x0004003du,0x00000006u,0x00000206u,0x000001c4u,0x00050041u,0x0000000eu,0x00000207u,0x00000026u,
-    0x00000206u,0x0004003du,0x00000008u,0x00000208u,0x00000207u,0x00050085u,0x00000008u,0x0000020au,
-    0x00000208u,0x00000209u,0x0003003eu,0x00000205u,0x0000020au,0x0004003du,0x00000008u,0x0000020bu,
-    0x000001ccu,0x0004003du,0x00000008u,0x0000020cu,0x00000205u,0x00050083u,0x00000008u,0x0000020eu,
-    0x0000020cu,0x0000020du,0x0004003du,0x00000006u,0x00000210u,0x00000022u,0x0003003eu,0x0000020fu,
-    0x00000210u,0x0003003eu,0x00000211u,0x000000b3u,0x00060039u,0x00000008u,0x00000212u,0x0000000cu,
-    0x0000020fu,0x00000211u,0x00050085u,0x00000008u,0x00000213u,0x0000020eu,0x00000212u,0x00050081u,
-    0x00000008u,0x00000214u,0x0000005au,0x00000213u,0x00050085u,0x00000008u,0x00000215u,0x0000020bu,
-    0x00000214u,0x0003003eu,0x000001ccu,0x00000215u,0x000200f9u,0x00000204u,0x000200f8u,0x00000204u,
-    0x0004003du,0x00000006u,0x00000216u,0x000001c4u,0x0004003du,0x00000008u,0x00000217u,0x000001ccu,
-    0x0008000cu,0x00000008u,0x00000218u,0x00000001u,0x0000002bu,0x00000217u,0x00000053u,0x0000020du,
-    0x0004006eu,0x00000038u,0x00000219u,0x00000218u,0x0004006fu,0x00000008u,0x0000021au,0x00000219u,
-    0x00050088u,0x00000008u,0x0000021bu,0x0000021au,0x00000209u,0x00050041u,0x0000000eu,0x0000021cu,
-    0x0000016du,0x00000216u,0x0003003eu,0x0000021cu,0x0000021bu,0x000200f9u,0x000001c8u,0x000200f8u,
-    0x000001c8u,0x0004003du,0x00000006u,0x0000021du,0x000001c4u,0x00050080u,0x00000006u,0x0000021eu,
-    0x0000021du,0x000000d4u,0x0003003eu,0x000001c4u,0x0000021eu,0x000200f9u,0x000001c5u,0x000200f8u,
-    0x000001c7u,0x000200f9u,0x00000177u,0x000200f8u,0x00000177u,0x0004003du,0x00000006u,0x0000021fu,
-    0x00000023u,0x000500c7u,0x00000006u,0x00000220u,0x0000021fu,0x0000014du,0x000500abu,0x0000000fu,
-    0x00000221u,0x00000220u,0x00000050u,0x000300f7u,0x00000223u,0x00000000u,0x000400fau,0x00000221u,
-    0x00000222u,0x00000223u,0x000200f8u,0x00000222u,0x0003003eu,0x00000224u,0x00000053u,0x0004003du,
-    0x0000000fu,0x00000225u,0x0000014bu,0x000300f7u,0x00000227u,0x00000000u,0x000400fau,0x00000225u,
-    0x00000226u,0x00000227u,0x000200f8u,0x00000226u,0x0003003eu,0x00000228u,0x00000050u,0x000200f9u,
-    0x00000229u,0x000200f8u,0x00000229u,0x000400f6u,0x0000022bu,0x0000022cu,0x00000000u,0x000200f9u,
-    0x0000022du,0x000200f8u,0x0000022du,0x0004003du,0x00000006u,0x0000022eu,0x00000228u,0x000500b0u,
-    0x0000000fu,0x0000022fu,0x0000022eu,0x000000b3u,0x000400fau,0x0000022fu,0x0000022au,0x0000022bu,
-    0x000200f8u,0x0000022au,0x0004003du,0x00000008u,0x00000230u,0x00000224u,0x0004003du,0x00000006u,
-    0x00000231u,0x00000021u,0x00050080u,0x00000006u,0x00000232u,0x00000231u,0x0000003cu,0x0004003du,
-    0x00000006u,0x00000233u,0x00000228u,0x00050080u,0x00000006u,0x00000234u,0x00000232u,0x00000233u,
-    0x00070041u,0x00000041u,0x00000235u,0x00000037u,0x00000039u,0x00000234u,0x00000050u,0x0004003du,
-    0x00000008u,0x00000236u,0x00000235u,0x0004003du,0x00000006u,0x00000237u,0x00000228u,0x00050041u,
-    0x0000000eu,0x00000238u,0x00000158u,0x00000237u,0x0004003du,0x00000008u,0x00000239u,0x00000238u,
-    0x00050085u,0x00000008u,0x0000023au,0x00000236u,0x00000239u,0x00050081u,0x00000008u,0x0000023bu,
-    0x00000230u,0x0000023au,0x0003003eu,0x00000224u,0x0000023bu,0x000200f9u,0x0000022cu,0x000200f8u,
-    0x0000022cu,0x0004003du,0x00000006u,0x0000023cu,0x00000228u,0x00050080u,0x00000006u,0x0000023du,
-    0x0000023cu,0x000000d4u,0x0003003eu,0x00000228u,0x0000023du,0x000200f9u,0x00000229u,0x000200f8u,
-    0x0000022bu,0x000200f9u,0x00000227u,0x000200f8u,0x00000227u,0x0004003du,0x0000000fu,0x0000023fu,
-    0x0000014bu,0x000300f7u,0x00000242u,0x00000000u,0x000400fau,0x0000023fu,0x00000241u,0x0000024au,
-    0x000200f8u,0x00000241u,0x0004003du,0x00000006u,0x00000245u,0x00000022u,0x0003003eu,0x00000244u,
-    0x00000245u,0x0004003du,0x00000008u,0x00000247u,0x00000224u,0x0003003eu,0x00000246u,0x00000247u,
-    0x0003003eu,0x00000248u,0x00000243u,0x00070039u,0x00000008u,0x00000249u,0x00000015u,0x00000244u,
-    0x00000246u,0x00000248u,0x0003003eu,0x00000240u,0x00000249u,0x000200f9u,0x00000242u,0x000200f8u,
-    0x0000024au,0x0003003eu,0x00000240u,0x00000053u,0x000200f9u,0x00000242u,0x000200f8u,0x00000242u,
-    0x0004003du,0x00000008u,0x0000024bu,0x00000240u,0x0003003eu,0x0000023eu,0x0000024bu,0x0004003du,
-    0x00000006u,0x0000024fu,0x00000022u,0x0003003eu,0x0000024eu,0x0000024fu,0x0003003eu,0x00000250u,
-    0x0000024du,0x00060039u,0x00000008u,0x00000251u,0x0000000cu,0x0000024eu,0x00000250u,0x0004003du,
-    0x00000006u,0x00000253u,0x00000022u,0x0003003eu,0x00000252u,0x00000253u,0x0003003eu,0x00000254u,
-    0x00000142u,0x00060039u,0x00000008u,0x00000255u,0x0000000cu,0x00000252u,0x00000254u,0x0004003du,
-    0x00000008u,0x00000256u,0x0000023eu,0x00050085u,0x00000008u,0x00000257u,0x00000255u,0x00000256u,
-    0x00050081u,0x00000008u,0x00000258u,0x00000251u,0x00000257u,0x0003003eu,0x0000024cu,0x00000258u,
-    0x0004003du,0x00000008u,0x00000259u,0x0000024cu,0x0008000cu,0x00000008u,0x0000025au,0x00000001u,
-    0x0000002bu,0x00000259u,0x00000053u,0x0000020du,0x0004006eu,0x00000038u,0x0000025bu,0x0000025au,
-    0x0004006fu,0x00000008u,0x0000025cu,0x0000025bu,0x00050088u,0x00000008u,0x0000025du,0x0000025cu,
-    0x00000209u,0x00050041u,0x0000000eu,0x0000025eu,0x0000016du,0x000000b3u,0x0003003eu,0x0000025eu,
-    0x0000025du,0x000200f9u,0x00000223u,0x000200f8u,0x00000223u,0x0004003du,0x0000001fu,0x0000025fu,
-    0x0000016du,0x000200feu,0x0000025fu,0x00010038u,0x00050036u,0x00000002u,0x00000032u,0x00000000u,
-    0x0000002cu,0x00030037u,0x00000007u,0x0000002du,0x00030037u,0x00000018u,0x0000002eu,0x00030037u,
-    0x00000018u,0x0000002fu,0x00030037u,0x00000018u,0x00000030u,0x00030037u,0x0000002bu,0x00000031u,
-    0x000200f8u,0x00000033u,0x0004003bu,0x00000007u,0x00000262u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000267u,0x00000007u,0x0004003bu,0x00000007u,0x0000026cu,0x00000007u,0x0004003bu,0x0000002bu,
-    0x00000271u,0x00000007u,0x0004003bu,0x00000018u,0x00000277u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x00000286u,0x00000007u,0x0004003bu,0x00000018u,0x00000296u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000297u,0x00000007u,0x0004003bu,0x00000018u,0x00000299u,0x00000007u,0x0004003bu,0x00000018u,
-    0x0000029bu,0x00000007u,0x0004003bu,0x00000007u,0x0000029eu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002a6u,0x00000007u,0x0004003bu,0x00000018u,0x000002abu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002dau,0x00000007u,0x0004003bu,0x0000000eu,0x000002deu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002efu,0x00000007u,0x0004003bu,0x0000000eu,0x000002f2u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000313u,0x00000007u,0x0004003bu,0x00000007u,0x00000315u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000317u,0x00000007u,0x0004003bu,0x00000018u,0x00000319u,0x00000007u,0x0004003bu,0x00000018u,
-    0x0000031bu,0x00000007u,0x0004003bu,0x00000018u,0x0000031du,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000320u,0x00000007u,0x0004003bu,0x00000010u,0x00000322u,0x00000007u,0x0004003bu,0x0000000eu,
-    0x0000032bu,0x00000007u,0x0004003bu,0x00000007u,0x0000032du,0x00000007u,0x0004003bu,0x00000007u,
-    0x0000032fu,0x00000007u,0x0004003bu,0x00000007u,0x00000332u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000334u,0x00000007u,0x0004003bu,0x0000033au,0x0000033bu,0x00000007u,0x0004003bu,0x0000033au,
-    0x0000033fu,0x00000007u,0x0004003bu,0x0000033au,0x00000347u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000369u,0x00000007u,0x0004003bu,0x00000007u,0x0000036bu,0x00000007u,0x0004003bu,0x00000007u,
-    0x0000036du,0x00000007u,0x0004003bu,0x00000018u,0x0000036fu,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000371u,0x00000007u,0x0004003bu,0x00000018u,0x00000373u,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000376u,0x00000007u,0x0004003bu,0x00000010u,0x00000377u,0x00000007u,0x0004003du,0x00000006u,
-    0x00000263u,0x0000002du,0x00070041u,0x00000041u,0x00000264u,0x00000037u,0x00000039u,0x00000263u,
-    0x00000050u,0x0004003du,0x00000008u,0x00000265u,0x00000264u,0x0004007cu,0x00000006u,0x00000266u,
-    0x00000265u,0x0003003eu,0x00000262u,0x00000266u,0x0004003du,0x00000006u,0x00000268u,0x0000002du,
-    0x00070041u,0x00000041u,0x00000269u,0x00000037u,0x00000039u,0x00000268u,0x00000081u,0x0004003du,
-    0x00000008u,0x0000026au,0x00000269u,0x0004007cu,0x00000006u,0x0000026bu,0x0000026au,0x0003003eu,
-    0x00000267u,0x0000026bu,0x0004003du,0x00000006u,0x0000026du,0x0000002du,0x00070041u,0x00000041u,
-    0x0000026eu,0x00000037u,0x00000039u,0x0000026du,0x00000048u,0x0004003du,0x00000008u,0x0000026fu,
-    0x0000026eu,0x0004007cu,0x00000006u,0x00000270u,0x0000026fu,0x0003003eu,0x0000026cu,0x00000270u,
-    0x0004003du,0x00000006u,0x00000272u,0x0000002du,0x00050080u,0x00000006u,0x00000273u,0x00000272u,
-    0x00000081u,0x00060041u,0x00000274u,0x00000275u,0x00000037u,0x00000039u,0x00000273u,0x0004003du,
-    0x0000001fu,0x00000276u,0x00000275u,0x0003003eu,0x00000271u,0x00000276u,0x0004003du,0x00000017u,
-    0x0000027bu,0x00000279u,0x0007004fu,0x0000027au,0x0000027cu,0x0000027bu,0x0000027bu,0x00000000u,
-    0x00000001u,0x0004003du,0x0000001fu,0x0000027du,0x00000271u,0x0007004fu,0x0000027au,0x0000027eu,
-    0x0000027du,0x0000027du,0x00000001u,0x00000002u,0x00050081u,0x0000027au,0x0000027fu,0x0000027cu,
-    0x0000027eu,0x00050041u,0x00000280u,0x00000281u,0x00000279u,0x00000048u,0x0004003du,0x00000008u,
-    0x00000282u,0x00000281u,0x00050051u,0x00000008u,0x00000283u,0x0000027fu,0x00000000u,0x00050051u,
-    0x00000008u,0x00000284u,0x0000027fu,0x00000001u,0x00060050u,0x00000017u,0x00000285u,0x00000283u,
-    0x00000284u,0x00000282u,0x0003003eu,0x00000277u,0x00000285u,0x0004003du,0x0000001fu,0x00000289u,
-    0x00000288u,0x0008004fu,0x00000017u,0x0000028au,0x00000289u,0x00000289u,0x00000000u,0x00000001u,
-    0x00000002u,0x00050041u,0x0000000eu,0x0000028bu,0x00000271u,0x00000050u,0x0004003du,0x00000008u,
-    0x0000028cu,0x0000028bu,0x00050051u,0x00000008u,0x0000028du,0x0000028au,0x00000000u,0x00050051u,
-    0x00000008u,0x0000028eu,0x0000028au,0x00000001u,0x00050051u,0x00000008u,0x0000028fu,0x0000028au,
-    0x00000002u,0x00070050u,0x0000001fu,0x00000290u,0x0000028du,0x0000028eu,0x0000028fu,0x0000028cu,
-    0x0003003eu,0x00000286u,0x00000290u,0x0004003du,0x00000006u,0x00000291u,0x00000267u,0x000500c7u,
-    0x00000006u,0x00000292u,0x00000291u,0x00000081u,0x000500abu,0x0000000fu,0x00000293u,0x00000292u,
-    0x00000050u,0x000300f7u,0x00000295u,0x00000000u,0x000400fau,0x00000293u,0x00000294u,0x00000361u,
-    0x000200f8u,0x00000294u,0x0004003du,0x00000006u,0x00000298u,0x0000002du,0x0003003eu,0x00000297u,
-    0x00000298u,0x0004003du,0x00000017u,0x0000029au,0x0000002eu,0x0003003eu,0x00000299u,0x0000029au,
-    0x0004003du,0x00000017u,0x0000029cu,0x0000002fu,0x0003003eu,0x0000029bu,0x0000029cu,0x00070039u,
-    0x00000017u,0x0000029du,0x0000001du,0x00000297u,0x00000299u,0x0000029bu,0x0003003eu,0x00000296u,
-    0x0000029du,0x0003003eu,0x0000029eu,0x00000050u,0x000200f9u,0x0000029fu,0x000200f8u,0x0000029fu,
-    0x000400f6u,0x000002a1u,0x000002a2u,0x00000000u,0x000200f9u,0x000002a3u,0x000200f8u,0x000002a3u,
-    0x0004003du,0x00000006u,0x000002a4u,0x0000029eu,0x000500b0u,0x0000000fu,0x000002a5u,0x000002a4u,
-    0x000000b3u,0x000400fau,0x000002a5u,0x000002a0u,0x000002a1u,0x000200f8u,0x000002a0u,0x0004003du,
-    0x00000006u,0x000002a7u,0x0000029eu,0x000500aau,0x0000000fu,0x000002a8u,0x000002a7u,0x00000081u,
-    0x000600a9u,0x00000008u,0x000002aau,0x000002a8u,0x0000005au,0x000002a9u,0x0003003eu,0x000002a6u,
-    0x000002aau,0x0004003du,0x00000006u,0x000002acu,0x0000029eu,0x0004003du,0x00000006u,0x000002adu,
-    0x0000002du,0x00050080u,0x00000006u,0x000002aeu,0x000002adu,0x0000011au,0x0004003du,0x00000006u,
-    0x000002afu,0x0000029eu,0x00070041u,0x00000041u,0x000002b0u,0x00000037u,0x00000039u,0x000002aeu,
-    0x000002afu,0x0004003du,0x00000008u,0x000002b1u,0x000002b0u,0x0004003du,0x00000008u,0x000002b2u,
-    0x000002a6u,0x00050085u,0x00000008u,0x000002b3u,0x000002b1u,0x000002b2u,0x00050041u,0x0000000eu,
-    0x000002b4u,0x00000296u,0x00000050u,0x0004003du,0x00000008u,0x000002b5u,0x000002b4u,0x00050085u,
-    0x00000008u,0x000002b6u,0x000002b3u,0x000002b5u,0x00050041u,0x0000000eu,0x000002b7u,0x000002abu,
-    0x000002acu,0x0003003eu,0x000002b7u,0x000002b6u,0x0004003du,0x00000006u,0x000002b8u,0x0000029eu,
-    0x0004003du,0x00000006u,0x000002b9u,0x0000029eu,0x00050041u,0x0000000eu,0x000002bau,0x000002abu,
-    0x000002b9u,0x0004003du,0x00000008u,0x000002bbu,0x000002bau,0x0004003du,0x00000006u,0x000002bcu,
-    0x0000002du,0x00050080u,0x00000006u,0x000002bdu,0x000002bcu,0x00000123u,0x0004003du,0x00000006u,
-    0x000002beu,0x0000029eu,0x00070041u,0x00000041u,0x000002bfu,0x00000037u,0x00000039u,0x000002bdu,
-    0x000002beu,0x0004003du,0x00000008u,0x000002c0u,0x000002bfu,0x0004003du,0x00000008u,0x000002c1u,
-    0x000002a6u,0x00050085u,0x00000008u,0x000002c2u,0x000002c0u,0x000002c1u,0x00050041u,0x0000000eu,
-    0x000002c3u,0x00000296u,0x00000081u,0x0004003du,0x00000008u,0x000002c4u,0x000002c3u,0x00050085u,
-    0x00000008u,0x000002c5u,0x000002c2u,0x000002c4u,0x00050081u,0x00000008u,0x000002c6u,0x000002bbu,
-    0x000002c5u,0x00050041u,0x0000000eu,0x000002c7u,0x000002abu,0x000002b8u,0x0003003eu,0x000002c7u,
-    0x000002c6u,0x0004003du,0x00000006u,0x000002c8u,0x0000029eu,0x0004003du,0x00000006u,0x000002c9u,
-    0x0000029eu,0x00050041u,0x0000000eu,0x000002cau,0x000002abu,0x000002c9u,0x0004003du,0x00000008u,
-    0x000002cbu,0x000002cau,0x0004003du,0x00000006u,0x000002ccu,0x0000002du,0x00050080u,0x00000006u,
-    0x000002cdu,0x000002ccu,0x0000012du,0x0004003du,0x00000006u,0x000002ceu,0x0000029eu,0x00070041u,
-    0x00000041u,0x000002cfu,0x00000037u,0x00000039u,0x000002cdu,0x000002ceu,0x0004003du,0x00000008u,
-    0x000002d0u,0x000002cfu,0x0004003du,0x00000008u,0x000002d1u,0x000002a6u,0x00050085u,0x00000008u,
-    0x000002d2u,0x000002d0u,0x000002d1u,0x00050041u,0x0000000eu,0x000002d3u,0x00000296u,0x00000048u,
-    0x0004003du,0x00000008u,0x000002d4u,0x000002d3u,0x00050085u,0x00000008u,0x000002d5u,0x000002d2u,
-    0x000002d4u,0x00050081u,0x00000008u,0x000002d6u,0x000002cbu,0x000002d5u,0x00050041u,0x0000000eu,
-    0x000002d7u,0x000002abu,0x000002c8u,0x0003003eu,0x000002d7u,0x000002d6u,0x000200f9u,0x000002a2u,
-    0x000200f8u,0x000002a2u,0x0004003du,0x00000006u,0x000002d8u,0x0000029eu,0x00050080u,0x00000006u,
-    0x000002d9u,0x000002d8u,0x000000d4u,0x0003003eu,0x0000029eu,0x000002d9u,0x000200f9u,0x0000029fu,
-    0x000200f8u,0x000002a1u,0x00050041u,0x0000000eu,0x000002dbu,0x000002abu,0x00000048u,0x0004003du,
-    0x00000008u,0x000002dcu,0x000002dbu,0x00050081u,0x00000008u,0x000002ddu,0x000002dcu,0x0000005au,
-    0x0003003eu,0x000002dau,0x000002ddu,0x00050041u,0x0000000eu,0x000002dfu,0x000002abu,0x00000050u,
-    0x0004003du,0x00000008u,0x000002e0u,0x000002dfu,0x00050041u,0x0000000eu,0x000002e1u,0x000002abu,
-    0x00000050u,0x0004003du,0x00000008u,0x000002e2u,0x000002e1u,0x00050085u,0x00000008u,0x000002e3u,
-    0x000002e0u,0x000002e2u,0x00050041u,0x0000000eu,0x000002e4u,0x000002abu,0x00000081u,0x0004003du,
-    0x00000008u,0x000002e5u,0x000002e4u,0x00050041u,0x0000000eu,0x000002e6u,0x000002abu,0x00000081u,
-    0x0004003du,0x00000008u,0x000002e7u,0x000002e6u,0x00050085u,0x00000008u,0x000002e8u,0x000002e5u,
-    0x000002e7u,0x00050081u,0x00000008u,0x000002e9u,0x000002e3u,0x000002e8u,0x0003003eu,0x000002deu,
-    0x000002e9u,0x0004003du,0x00000008u,0x000002eau,0x000002deu,0x0004003du,0x00000008u,0x000002ebu,
-    0x000002dau,0x0004003du,0x00000008u,0x000002ecu,0x000002dau,0x00050085u,0x00000008u,0x000002edu,
-    0x000002ebu,0x000002ecu,0x00050081u,0x00000008u,0x000002eeu,0x000002eau,0x000002edu,0x0003003eu,
-    0x000002deu,0x000002eeu,0x0004003du,0x00000008u,0x000002f0u,0x000002deu,0x000500bau,0x0000000fu,
-    0x000002f1u,0x000002f0u,0x00000053u,0x000300f7u,0x000002f4u,0x00000000u,0x000400fau,0x000002f1u,
-    0x000002f3u,0x000002f8u,0x000200f8u,0x000002f3u,0x0004003du,0x00000008u,0x000002f5u,0x000002deu,
-    0x0006000cu,0x00000008u,0x000002f6u,0x00000001u,0x0000001fu,0x000002f5u,0x00050088u,0x00000008u,
-    0x000002f7u,0x0000005au,0x000002f6u,0x0003003eu,0x000002f2u,0x000002f7u,0x000200f9u,0x000002f4u,
-    0x000200f8u,0x000002f8u,0x0003003eu,0x000002f2u,0x00000053u,0x000200f9u,0x000002f4u,0x000200f8u,
-    0x000002f4u,0x0004003du,0x00000008u,0x000002f9u,0x000002f2u,0x0003003eu,0x000002efu,0x000002f9u,
-    0x00050041u,0x0000000eu,0x000002fbu,0x000002abu,0x00000050u,0x0004003du,0x00000008u,0x000002fcu,
-    0x000002fbu,0x0004003du,0x00000008u,0x000002fdu,0x000002efu,0x00050085u,0x00000008u,0x000002feu,
-    0x000002fcu,0x000002fdu,0x00050085u,0x00000008u,0x000002ffu,0x000002feu,0x000002fau,0x00050081u,
-    0x00000008u,0x00000300u,0x000002fau,0x000002ffu,0x00050041u,0x0000000eu,0x00000301u,0x000002abu,
-    0x00000081u,0x0004003du,0x00000008u,0x00000302u,0x00000301u,0x0004003du,0x00000008u,0x00000303u,
-    0x000002efu,0x00050085u,0x00000008u,0x00000304u,0x00000302u,0x00000303u,0x00050085u,0x00000008u,
-    0x00000305u,0x00000304u,0x000002fau,0x00050081u,0x00000008u,0x00000306u,0x000002fau,0x00000305u,
-    0x00060050u,0x00000017u,0x00000307u,0x00000300u,0x00000306u,0x0000005au,0x0003003eu,0x00000277u,
-    0x00000307u,0x0003003eu,0x00000286u,0x00000308u,0x0004003du,0x00000006u,0x00000309u,0x00000262u,
-    0x000500c7u,0x00000006u,0x0000030au,0x00000309u,0x0000003cu,0x000500abu,0x0000000fu,0x0000030bu,
-    0x0000030au,0x00000050u,0x000300f7u,0x0000030du,0x00000000u,0x000400fau,0x0000030bu,0x0000030cu,
-    0x0000030du,0x000200f8u,0x0000030cu,0x0004003du,0x00000006u,0x0000030eu,0x00000262u,0x000500c7u,
-    0x00000006u,0x0000030fu,0x0000030eu,0x00000136u,0x000500abu,0x0000000fu,0x00000310u,0x0000030fu,
-    0x00000050u,0x000300f7u,0x00000312u,0x00000000u,0x000400fau,0x00000310u,0x00000311u,0x00000324u,
-    0x000200f8u,0x00000311u,0x0004003du,0x00000006u,0x00000314u,0x0000002du,0x0003003eu,0x00000313u,
-    0x00000314u,0x0004003du,0x00000006u,0x00000316u,0x0000026cu,0x0003003eu,0x00000315u,0x00000316u,
-    0x0004003du,0x00000006u,0x00000318u,0x00000262u,0x0003003eu,0x00000317u,0x00000318u,0x0004003du,
-    0x00000017u,0x0000031au,0x0000002eu,0x0003003eu,0x00000319u,0x0000031au,0x0004003du,0x00000017u,
-    0x0000031cu,0x0000002fu,0x0003003eu,0x0000031bu,0x0000031cu,0x0004003du,0x0000001fu,0x0000031eu,
-    0x00000288u,0x0008004fu,0x00000017u,0x0000031fu,0x0000031eu,0x0000031eu,0x00000000u,0x00000001u,
-    0x00000002u,0x0003003eu,0x0000031du,0x0000031fu,0x0004003du,0x00000017u,0x00000321u,0x00000296u,
-    0x0003003eu,0x00000320u,0x00000321u,0x0003003eu,0x00000322u,0x00000243u,0x000c0039u,0x0000001fu,
-    0x00000323u,0x00000029u,0x00000313u,0x00000315u,0x00000317u,0x00000319u,0x0000031bu,0x0000031du,
-    0x00000320u,0x00000322u,0x0003003eu,0x00000286u,0x00000323u,0x000200f9u,0x00000312u,0x000200f8u,
-    0x00000324u,0x0004003du,0x0000001fu,0x00000325u,0x00000288u,0x0008004fu,0x00000017u,0x00000326u,
-    0x00000325u,0x00000325u,0x00000000u,0x00000001u,0x00000002u,0x00050051u,0x00000008u,0x00000327u,
-    0x00000326u,0x00000000u,0x00050051u,0x00000008u,0x00000328u,0x00000326u,0x00000001u,0x00050051u,
-    0x00000008u,0x00000329u,0x00000326u,0x00000002u,0x00070050u,0x0000001fu,0x0000032au,0x00000327u,
-    0x00000328u,0x00000329u,0x0000005au,0x0003003eu,0x00000286u,0x0000032au,0x000200f9u,0x00000312u,
-    0x000200f8u,0x00000312u,0x000200f9u,0x0000030du,0x000200f8u,0x0000030du,0x0004003du,0x00000006u,
-    0x0000032eu,0x0000026cu,0x0003003eu,0x0000032du,0x0000032eu,0x0003003eu,0x0000032fu,0x0000032cu,
-    0x00060039u,0x00000008u,0x00000330u,0x0000000cu,0x0000032du,0x0000032fu,0x0004003du,0x00000006u,
-    0x00000333u,0x0000026cu,0x0003003eu,0x00000332u,0x00000333u,0x0003003eu,0x00000334u,0x00000331u,
-    0x00060039u,0x00000008u,0x00000335u,0x0000000cu,0x00000332u,0x00000334u,0x00050041u,0x0000000eu,
-    0x00000336u,0x000002abu,0x00000048u,0x0004003du,0x00000008u,0x00000337u,0x00000336u,0x00050085u,
-    0x00000008u,0x00000338u,0x00000335u,0x00000337u,0x00050081u,0x00000008u,0x00000339u,0x00000330u,
-    0x00000338u,0x0003003eu,0x0000032bu,0x00000339u,0x0004003du,0x00000008u,0x0000033cu,0x0000032bu,
-    0x000500beu,0x0000000fu,0x0000033eu,0x0000033cu,0x0000033du,0x000300f7u,0x00000341u,0x00000000u,
-    0x000400fau,0x0000033eu,0x00000340u,0x00000343u,0x000200f8u,0x00000340u,0x0003003eu,0x0000033fu,
-    0x00000342u,0x000200f9u,0x00000341u,0x000200f8u,0x00000343u,0x0004003du,0x00000008u,0x00000344u,
-    0x0000032bu,0x000500b8u,0x0000000fu,0x00000346u,0x00000344u,0x00000345u,0x000300f7u,0x00000349u,
-    0x00000000u,0x000400fau,0x00000346u,0x00000348u,0x0000034bu,0x000200f8u,0x00000348u,0x0003003eu,
-    0x00000347u,0x0000034au,0x000200f9u,0x00000349u,0x000200f8u,0x0000034bu,0x0004003du,0x00000008u,
-    0x0000034cu,0x0000032bu,0x0004006eu,0x00000038u,0x0000034du,0x0000034cu,0x0003003eu,0x00000347u,
-    0x0000034du,0x000200f9u,0x00000349u,0x000200f8u,0x00000349u,0x0004003du,0x00000038u,0x0000034eu,
-    0x00000347u,0x0003003eu,0x0000033fu,0x0000034eu,0x000200f9u,0x00000341u,0x000200f8u,0x00000341u,
-    0x0004003du,0x00000038u,0x0000034fu,0x0000033fu,0x0003003eu,0x0000033bu,0x0000034fu,0x0004003du,
-    0x00000038u,0x00000350u,0x0000033bu,0x0004007cu,0x00000006u,0x00000351u,0x00000350u,0x000500c7u,
-    0x00000006u,0x00000353u,0x00000351u,0x00000352u,0x00040070u,0x00000008u,0x00000354u,0x00000353u,
-    0x00050088u,0x00000008u,0x00000355u,0x00000354u,0x00000209u,0x00050041u,0x0000000eu,0x00000356u,
-    0x00000286u,0x000000b3u,0x0003003eu,0x00000356u,0x00000355u,0x0004003du,0x00000006u,0x00000357u,
-    0x00000267u,0x000500c7u,0x00000006u,0x00000358u,0x00000357u,0x00000048u,0x000500abu,0x0000000fu,
-    0x00000359u,0x00000358u,0x00000050u,0x000300f7u,0x0000035bu,0x00000000u,0x000400fau,0x00000359u,
-    0x0000035au,0x0000035bu,0x000200f8u,0x0000035au,0x00050041u,0x0000000eu,0x0000035cu,0x00000286u,
-    0x000000b3u,0x0004003du,0x00000008u,0x0000035du,0x0000035cu,0x00050085u,0x00000008u,0x0000035fu,
-    0x0000035du,0x0000035eu,0x00050041u,0x0000000eu,0x00000360u,0x00000286u,0x000000b3u,0x0003003eu,
-    0x00000360u,0x0000035fu,0x000200f9u,0x0000035bu,0x000200f8u,0x0000035bu,0x000200f9u,0x00000295u,
-    0x000200f8u,0x00000361u,0x0004003du,0x00000006u,0x00000362u,0x00000262u,0x000500c7u,0x00000006u,
-    0x00000364u,0x00000362u,0x00000363u,0x000500abu,0x0000000fu,0x00000365u,0x00000364u,0x00000050u,
-    0x000300f7u,0x00000367u,0x00000000u,0x000400fau,0x00000365u,0x00000366u,0x00000367u,0x000200f8u,
-    0x00000366u,0x0004003du,0x00000006u,0x0000036au,0x0000002du,0x0003003eu,0x00000369u,0x0000036au,
-    0x0004003du,0x00000006u,0x0000036cu,0x0000026cu,0x0003003eu,0x0000036bu,0x0000036cu,0x0004003du,
-    0x00000006u,0x0000036eu,0x00000262u,0x0003003eu,0x0000036du,0x0000036eu,0x0004003du,0x00000017u,
-    0x00000370u,0x0000002eu,0x0003003eu,0x0000036fu,0x00000370u,0x0004003du,0x00000017u,0x00000372u,
-    0x0000002fu,0x0003003eu,0x00000371u,0x00000372u,0x0004003du,0x0000001fu,0x00000374u,0x00000288u,
-    0x0008004fu,0x00000017u,0x00000375u,0x00000374u,0x00000374u,0x00000000u,0x00000001u,0x00000002u,
-    0x0003003eu,0x00000373u,0x00000375u,0x0003003eu,0x00000376u,0x00000159u,0x0003003eu,0x00000377u,
-    0x00000368u,0x000c0039u,0x0000001fu,0x00000378u,0x00000029u,0x00000369u,0x0000036bu,0x0000036du,
-    0x0000036fu,0x00000371u,0x00000373u,0x00000376u,0x00000377u,0x0003003eu,0x00000286u,0x00000378u,
-    0x00050041u,0x0000000eu,0x00000379u,0x00000286u,0x000000b3u,0x0004003du,0x00000008u,0x0000037au,
-    0x00000379u,0x00050041u,0x0000000eu,0x0000037bu,0x00000271u,0x00000050u,0x0004003du,0x00000008u,
-    0x0000037cu,0x0000037bu,0x00050085u,0x00000008u,0x0000037du,0x0000037au,0x0000037cu,0x00050041u,
-    0x0000000eu,0x0000037eu,0x00000286u,0x000000b3u,0x0003003eu,0x0000037eu,0x0000037du,0x000200f9u,
-    0x00000367u,0x000200f8u,0x00000367u,0x000200f9u,0x00000295u,0x000200f8u,0x00000295u,0x0004003du,
-    0x00000017u,0x0000037fu,0x00000277u,0x0003003eu,0x00000030u,0x0000037fu,0x0004003du,0x0000001fu,
-    0x00000380u,0x00000286u,0x0003003eu,0x00000031u,0x00000380u,0x000100fdu,0x00010038u,
-};
-
-constexpr std::uint32_t vulkanBatchFragmentSPIRV[]={
-    0x07230203u,0x00010500u,0x0008000bu,0x0000032eu,0x00000000u,0x00020011u,0x00000001u,0x00020011u,
-    0x00000032u,0x00020011u,0x000014b5u,0x00020011u,0x000014b6u,0x00020011u,0x000014bbu,0x0006000bu,
-    0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,0x00000000u,0x00000001u,
-    0x000f000fu,0x00000004u,0x00000004u,0x6e69616du,0x00000000u,0x00000014u,0x00000017u,0x00000123u,
-    0x0000012bu,0x00000135u,0x00000144u,0x0000017bu,0x0000019au,0x000001d5u,0x00000220u,0x00030010u,
-    0x00000004u,0x00000007u,0x00030003u,0x00000002u,0x000001c2u,0x00080004u,0x455f4c47u,0x6e5f5458u,
-    0x6e756e6fu,0x726f6669u,0x75715f6du,0x66696c61u,0x00726569u,0x00040005u,0x00000004u,0x6e69616du,
-    0x00000000u,0x00060005u,0x0000000cu,0x746c6966u,0x78467265u,0x76286161u,0x003b3266u,0x00030005u,
-    0x0000000bu,0x00007675u,0x00040005u,0x0000000eu,0x65786970u,0x0000006cu,0x00060005u,0x00000014u,
-    0x63746162u,0x78655468u,0x65727574u,0x00000073u,0x00060005u,0x00000017u,0x74786574u,0x49657275u,
-    0x7865646eu,0x00000000u,0x00040005u,0x00000028u,0x746e6563u,0x00007265u,0x00040005u,0x00000032u,
-    0x6464696du,0x0000656cu,0x00030005u,0x0000003bu,0x0000776eu,0x00030005u,0x0000004au,0x0000656eu,
-    0x00030005u,0x00000058u,0x00007773u,0x00030005u,0x00000066u,0x00006573u,0x00030005u,0x00000074u,
-    0x00776f6cu,0x00040005u,0x0000007eu,0x68676968u,0x00000000u,0x00050005u,0x00000096u,0x65726964u,
-    0x6f697463u,0x0000006eu,0x00050005u,0x000000a6u,0x75646572u,0x6f697463u,0x0000006eu,0x00040005u,
-    0x000000c7u,0x7272616eu,0x0000776fu,0x00040005u,0x000000e4u,0x65646977u,0x00000000u,0x00050005u,
-    0x00000101u,0x646e6163u,0x74616469u,0x00000065u,0x00080005u,0x00000117u,0x6574616du,0x6c616972u,
-    0x74786554u,0x46657275u,0x74636e75u,0x006e6f69u,0x00040005u,0x0000011cu,0x65657267u,0x0000006eu,
-    0x00060005u,0x00000123u,0x465f6c67u,0x43676172u,0x64726f6fu,0x00000000u,0x00060005u,0x0000012bu,
-    0x67617266u,0x746e656du,0x6f6c6f43u,0x00000072u,0x00030005u,0x00000133u,0x00007675u,0x00030005u,
-    0x00000135u,0x00717675u,0x00030005u,0x0000013du,0x00646f6cu,0x00060005u,0x00000144u,0x50646f6cu,
-    0x6d617261u,0x72657465u,0x00000073u,0x00040005u,0x0000014bu,0x65786574u,0x0000006cu,0x00080005u,
-    0x0000014cu,0x6574616du,0x6c616972u,0x696e694du,0x61636966u,0x6e6f6974u,0x00000000u,0x00040005u,
-    0x00000176u,0x72756f73u,0x00006563u,0x00040005u,0x0000017bu,0x6f6c6f63u,0x00000072u,0x00050005u,
-    0x00000183u,0x74736564u,0x74616e69u,0x006e6f69u,0x00040005u,0x00000191u,0x75736572u,0x0000746cu,
-    0x00060005u,0x00000198u,0x77617244u,0x61726150u,0x6574656du,0x00007372u,0x00070006u,0x00000198u,
-    0x00000000u,0x74786574u,0x46657275u,0x74636e75u,0x006e6f69u,0x00060006u,0x00000198u,0x00000001u,
-    0x68706c61u,0x73655461u,0x00000074u,0x00060006u,0x00000198u,0x00000002u,0x53646f6cu,0x656c6163u,
-    0x00000000u,0x00070006u,0x00000198u,0x00000003u,0x696e696du,0x61636966u,0x6e6f6974u,0x00000000u,
-    0x00040005u,0x0000019au,0x77617264u,0x00000000u,0x00040005u,0x000001bdu,0x74706564u,0x00000068u,
-    0x00050005u,0x000001c9u,0x72756f73u,0x65446563u,0x00687470u,0x00060005u,0x000001d3u,0x70796c47u,
-    0x6d615368u,0x6e696c70u,0x00000067u,0x00050006u,0x000001d3u,0x00000000u,0x6e756f62u,0x00007364u,
-    0x00060005u,0x000001d5u,0x70796c67u,0x6d615368u,0x6e696c70u,0x00000067u,0x00030005u,0x000001feu,
-    0x00000071u,0x00030005u,0x0000020eu,0x00646f6cu,0x00030005u,0x00000219u,0x00007675u,0x00070005u,
-    0x00000220u,0x70796c67u,0x756f4268u,0x4973646eu,0x7865646eu,0x00000000u,0x00050005u,0x00000225u,
-    0x74636572u,0x6c676e61u,0x00000065u,0x00080005u,0x0000022fu,0x6574616du,0x6c616972u,0x6d616c43u,
-    0x706f5470u,0x7466654cu,0x00000000u,0x00040005u,0x00000233u,0x65747865u,0x0000746eu,0x00040005u,
-    0x0000024bu,0x65786970u,0x0000006cu,0x00040005u,0x00000250u,0x61726170u,0x0000006du,0x00050005u,
-    0x0000025cu,0x72726f63u,0x65746365u,0x00000064u,0x00050005u,0x00000283u,0x706d6173u,0x6f43656cu,
-    0x00726f6cu,0x00070005u,0x000002b5u,0x6574616du,0x6c616972u,0x74786554u,0x6e697275u,0x00000067u,
-    0x00040005u,0x000002b9u,0x75736572u,0x0000746cu,0x00070005u,0x000002f6u,0x6574616du,0x6c616972u,
-    0x68706c41u,0x73655461u,0x00000074u,0x00090005u,0x0000030fu,0x776f6873u,0x65736163u,0x69766e45u,
-    0x6d6e6f72u,0x42746e65u,0x646e656cu,0x00000000u,0x00040005u,0x00000313u,0x72756f73u,0x00006563u,
-    0x00050005u,0x0000031du,0x72756f73u,0x6c416563u,0x00616870u,0x00040047u,0x00000014u,0x00000021u,
-    0x00000000u,0x00040047u,0x00000014u,0x00000022u,0x00000002u,0x00030047u,0x00000017u,0x0000000eu,
-    0x00040047u,0x00000017u,0x0000001eu,0x00000004u,0x00030047u,0x0000001bu,0x000014b4u,0x00030047u,
-    0x0000001du,0x000014b4u,0x00030047u,0x0000001eu,0x000014b4u,0x00030047u,0x00000021u,0x000014b4u,
-    0x00030047u,0x0000002bu,0x000014b4u,0x00030047u,0x0000002cu,0x000014b4u,0x00030047u,0x0000002du,
-    0x000014b4u,0x00030047u,0x0000003eu,0x000014b4u,0x00030047u,0x0000003fu,0x000014b4u,0x00030047u,
-    0x00000040u,0x000014b4u,0x00030047u,0x0000004du,0x000014b4u,0x00030047u,0x0000004eu,0x000014b4u,
-    0x00030047u,0x0000004fu,0x000014b4u,0x00030047u,0x0000005bu,0x000014b4u,0x00030047u,0x0000005cu,
-    0x000014b4u,0x00030047u,0x0000005du,0x000014b4u,0x00030047u,0x00000069u,0x000014b4u,0x00030047u,
-    0x0000006au,0x000014b4u,0x00030047u,0x0000006bu,0x000014b4u,0x00030047u,0x000000cbu,0x000014b4u,
-    0x00030047u,0x000000ccu,0x000014b4u,0x00030047u,0x000000cdu,0x000014b4u,0x00030047u,0x000000d8u,
-    0x000014b4u,0x00030047u,0x000000d9u,0x000014b4u,0x00030047u,0x000000dau,0x000014b4u,0x00030047u,
-    0x000000eau,0x000014b4u,0x00030047u,0x000000ebu,0x000014b4u,0x00030047u,0x000000ecu,0x000014b4u,
-    0x00030047u,0x000000f5u,0x000014b4u,0x00030047u,0x000000f6u,0x000014b4u,0x00030047u,0x000000f7u,
-    0x000014b4u,0x00040047u,0x00000117u,0x00000001u,0x00000000u,0x00030047u,0x0000011fu,0x000014b4u,
-    0x00030047u,0x00000120u,0x000014b4u,0x00030047u,0x00000121u,0x000014b4u,0x00040047u,0x00000123u,
-    0x0000000bu,0x0000000fu,0x00030047u,0x00000127u,0x000014b4u,0x00040047u,0x0000012bu,0x0000001eu,
-    0x00000000u,0x00040047u,0x00000135u,0x0000001eu,0x00000000u,0x00030047u,0x00000144u,0x0000000eu,
-    0x00040047u,0x00000144u,0x0000001eu,0x00000002u,0x00040047u,0x0000014cu,0x00000001u,0x00000002u,
-    0x00030047u,0x00000153u,0x000014b4u,0x00030047u,0x00000154u,0x000014b4u,0x00030047u,0x00000155u,
-    0x000014b4u,0x00030047u,0x00000164u,0x000014b4u,0x00030047u,0x00000165u,0x000014b4u,0x00030047u,
-    0x00000166u,0x000014b4u,0x00030047u,0x0000016bu,0x000014b4u,0x00030047u,0x0000016cu,0x000014b4u,
-    0x00030047u,0x0000016du,0x000014b4u,0x00040047u,0x0000017bu,0x0000001eu,0x00000001u,0x00030047u,
-    0x00000186u,0x000014b4u,0x00030047u,0x00000187u,0x000014b4u,0x00030047u,0x00000188u,0x000014b4u,
-    0x00030047u,0x0000018cu,0x000014b4u,0x00030047u,0x00000198u,0x00000002u,0x00050048u,0x00000198u,
-    0x00000000u,0x00000023u,0x00000000u,0x00050048u,0x00000198u,0x00000001u,0x00000023u,0x00000004u,
-    0x00050048u,0x00000198u,0x00000002u,0x00000023u,0x00000008u,0x00050048u,0x00000198u,0x00000003u,
-    0x00000023u,0x0000000cu,0x00030047u,0x000001bfu,0x000014b4u,0x00030047u,0x000001c0u,0x000014b4u,
-    0x00030047u,0x000001c1u,0x000014b4u,0x00030047u,0x000001c5u,0x000014b4u,0x00040047u,0x000001d2u,
-    0x00000006u,0x00000010u,0x00030047u,0x000001d3u,0x00000002u,0x00040048u,0x000001d3u,0x00000000u,
-    0x00000018u,0x00050048u,0x000001d3u,0x00000000u,0x00000023u,0x00000000u,0x00030047u,0x000001d5u,
-    0x00000018u,0x00040047u,0x000001d5u,0x00000021u,0x00000000u,0x00040047u,0x000001d5u,0x00000022u,
-    0x00000001u,0x00030047u,0x000001eeu,0x000014b4u,0x00030047u,0x000001efu,0x000014b4u,0x00030047u,
-    0x000001f0u,0x000014b4u,0x00030047u,0x00000220u,0x0000000eu,0x00040047u,0x00000220u,0x0000001eu,
-    0x00000003u,0x00040047u,0x0000022fu,0x00000001u,0x00000004u,0x00030047u,0x00000235u,0x000014b4u,
-    0x00030047u,0x00000236u,0x000014b4u,0x00030047u,0x00000237u,0x000014b4u,0x00030047u,0x00000238u,
-    0x000014b4u,0x00030047u,0x00000256u,0x000014b4u,0x00030047u,0x00000257u,0x000014b4u,0x00030047u,
-    0x00000258u,0x000014b4u,0x00030047u,0x00000286u,0x000014b4u,0x00030047u,0x00000287u,0x000014b4u,
-    0x00030047u,0x00000288u,0x000014b4u,0x00030047u,0x00000290u,0x000014b4u,0x00030047u,0x00000291u,
-    0x000014b4u,0x00030047u,0x00000292u,0x000014b4u,0x00030047u,0x000002a1u,0x000014b4u,0x00030047u,
-    0x000002a2u,0x000014b4u,0x00030047u,0x000002a3u,0x000014b4u,0x00030047u,0x000002a8u,0x000014b4u,
-    0x00030047u,0x000002a9u,0x000014b4u,0x00030047u,0x000002aau,0x000014b4u,0x00040047u,0x000002b5u,
-    0x00000001u,0x00000003u,0x00040047u,0x000002f6u,0x00000001u,0x00000001u,0x00040047u,0x0000030fu,
-    0x00000001u,0x00000005u,0x00020013u,0x00000002u,0x00030021u,0x00000003u,0x00000002u,0x00030016u,
-    0x00000006u,0x00000020u,0x00040017u,0x00000007u,0x00000006u,0x00000002u,0x00040020u,0x00000008u,
-    0x00000007u,0x00000007u,0x00040017u,0x00000009u,0x00000006u,0x00000004u,0x00040021u,0x0000000au,
-    0x00000009u,0x00000008u,0x0004002bu,0x00000006u,0x0000000fu,0x3f800000u,0x00090019u,0x00000010u,
-    0x00000006u,0x00000001u,0x00000000u,0x00000000u,0x00000000u,0x00000001u,0x00000000u,0x0003001bu,
-    0x00000011u,0x00000010u,0x0003001du,0x00000012u,0x00000011u,0x00040020u,0x00000013u,0x00000000u,
-    0x00000012u,0x0004003bu,0x00000013u,0x00000014u,0x00000000u,0x00040015u,0x00000015u,0x00000020u,
-    0x00000000u,0x00040020u,0x00000016u,0x00000001u,0x00000015u,0x0004003bu,0x00000016u,0x00000017u,
-    0x00000001u,0x0004002bu,0x00000015u,0x00000019u,0x00000002u,0x00040020u,0x0000001cu,0x00000000u,
-    0x00000011u,0x00040015u,0x0000001fu,0x00000020u,0x00000001u,0x0004002bu,0x0000001fu,0x00000020u,
-    0x00000000u,0x00040017u,0x00000022u,0x0000001fu,0x00000002u,0x00040020u,0x00000027u,0x00000007u,
-    0x00000009u,0x0004002bu,0x00000006u,0x0000002fu,0x00000000u,0x00040020u,0x00000031u,0x00000007u,
-    0x00000006u,0x00040017u,0x00000033u,0x00000006u,0x00000003u,0x0004002bu,0x00000006u,0x00000036u,
-    0x3e991687u,0x0004002bu,0x00000006u,0x00000037u,0x3f1645a2u,0x0004002bu,0x00000006u,0x00000038u,
-    0x3de978d5u,0x0006002cu,0x00000033u,0x00000039u,0x00000036u,0x00000037u,0x00000038u,0x0004002bu,
-    0x00000006u,0x00000042u,0xbf800000u,0x0005002cu,0x00000007u,0x00000043u,0x00000042u,0x00000042u,
-    0x0005002cu,0x00000007u,0x00000051u,0x0000000fu,0x00000042u,0x0005002cu,0x00000007u,0x0000005fu,
-    0x00000042u,0x0000000fu,0x0005002cu,0x00000007u,0x0000006du,0x0000000fu,0x0000000fu,0x0004002bu,
-    0x00000006u,0x0000008bu,0x3d000000u,0x0004002bu,0x00000006u,0x0000008du,0x3e000000u,0x00020014u,
-    0x00000090u,0x0004002bu,0x00000006u,0x000000afu,0x3c000000u,0x0004002bu,0x00000015u,0x000000b2u,
-    0x00000000u,0x0004002bu,0x00000015u,0x000000b6u,0x00000001u,0x0004002bu,0x00000006u,0x000000bfu,
-    0xc1000000u,0x0005002cu,0x00000007u,0x000000c0u,0x000000bfu,0x000000bfu,0x0004002bu,0x00000006u,
-    0x000000c1u,0x41000000u,0x0005002cu,0x00000007u,0x000000c2u,0x000000c1u,0x000000c1u,0x00040020u,
-    0x000000c6u,0x00000007u,0x00000033u,0x0004002bu,0x00000006u,0x000000c8u,0x3f000000u,0x0004002bu,
-    0x00000006u,0x000000d0u,0x40c00000u,0x0004002bu,0x00000006u,0x000000e7u,0x3e800000u,0x0004002bu,
-    0x00000015u,0x0000010eu,0x00000003u,0x00040032u,0x0000001fu,0x00000117u,0x00000000u,0x0004002bu,
-    0x0000001fu,0x00000118u,0x00000009u,0x00060034u,0x00000090u,0x00000119u,0x000000aau,0x00000117u,
-    0x00000118u,0x00040020u,0x00000122u,0x00000001u,0x00000009u,0x0004003bu,0x00000122u,0x00000123u,
-    0x00000001u,0x00040020u,0x0000012au,0x00000003u,0x00000009u,0x0004003bu,0x0000012au,0x0000012bu,
-    0x00000003u,0x0004002bu,0x0000001fu,0x0000012fu,0x0000000au,0x00060034u,0x00000090u,0x00000130u,
-    0x000000aau,0x00000117u,0x0000012fu,0x00040020u,0x00000134u,0x00000001u,0x00000033u,0x0004003bu,
-    0x00000134u,0x00000135u,0x00000001u,0x00040020u,0x00000138u,0x00000001u,0x00000006u,0x00040020u,
-    0x00000143u,0x00000001u,0x00000007u,0x0004003bu,0x00000143u,0x00000144u,0x00000001u,0x00040032u,
-    0x0000001fu,0x0000014cu,0x00000000u,0x0004002bu,0x0000001fu,0x0000014du,0xfffffffeu,0x00060034u,
-    0x00000090u,0x0000014eu,0x000000aau,0x0000014cu,0x0000014du,0x0004002bu,0x0000001fu,0x0000016fu,
-    0x00000002u,0x00060034u,0x00000090u,0x00000170u,0x000000b1u,0x0000014cu,0x0000016fu,0x0004002bu,
-    0x00000006u,0x00000179u,0x437f0000u,0x0004003bu,0x00000122u,0x0000017bu,0x00000001u,0x0004002bu,
-    0x00000006u,0x00000193u,0x43000000u,0x0006001eu,0x00000198u,0x0000001fu,0x0000001fu,0x00000006u,
-    0x0000001fu,0x00040020u,0x00000199u,0x00000009u,0x00000198u,0x0004003bu,0x00000199u,0x0000019au,
-    0x00000009u,0x00040020u,0x0000019bu,0x00000009u,0x00000006u,0x0004002bu,0x00000006u,0x000001afu,
-    0x3fff0000u,0x0004002bu,0x0000001fu,0x000001b6u,0x00000005u,0x00060034u,0x00000090u,0x000001b7u,
-    0x000000aau,0x00000117u,0x000001b6u,0x0004002bu,0x0000001fu,0x000001b8u,0x00000006u,0x00060034u,
-    0x00000090u,0x000001b9u,0x000000aau,0x00000117u,0x000001b8u,0x00060034u,0x00000090u,0x000001bau,
-    0x000000a6u,0x000001b7u,0x000001b9u,0x00040020u,0x000001c8u,0x00000007u,0x00000015u,0x0003001du,
-    0x000001d2u,0x00000009u,0x0003001eu,0x000001d3u,0x000001d2u,0x00040020u,0x000001d4u,0x0000000cu,
-    0x000001d3u,0x0004003bu,0x000001d4u,0x000001d5u,0x0000000cu,0x0004002bu,0x0000001fu,0x000001d6u,
-    0x00000003u,0x00040020u,0x000001d7u,0x00000009u,0x0000001fu,0x0004002bu,0x00000015u,0x000001dcu,
-    0x00000008u,0x0004002bu,0x00000015u,0x000001deu,0x000000ffu,0x00040020u,0x000001e1u,0x0000000cu,
-    0x00000009u,0x0004002bu,0x0000001fu,0x000001e5u,0x00000007u,0x00060034u,0x00000090u,0x000001e6u,
-    0x000000aau,0x00000117u,0x000001e5u,0x0004002bu,0x0000001fu,0x000001e7u,0x00000008u,0x00060034u,
-    0x00000090u,0x000001e8u,0x000000aau,0x00000117u,0x000001e7u,0x00060034u,0x00000090u,0x000001e9u,
-    0x000000a6u,0x000001e6u,0x000001e8u,0x0004003bu,0x00000016u,0x00000220u,0x00000001u,0x00040032u,
-    0x0000001fu,0x0000022fu,0x00000000u,0x00060034u,0x00000090u,0x00000230u,0x000000abu,0x0000022fu,
-    0x00000020u,0x0005002cu,0x00000007u,0x0000023cu,0x000000c8u,0x000000c8u,0x0004002bu,0x00000006u,
-    0x0000023fu,0x3fc00000u,0x0005002cu,0x00000007u,0x00000240u,0x0000023fu,0x0000023fu,0x0004002bu,
-    0x0000001fu,0x00000244u,0x00000004u,0x00060034u,0x00000090u,0x00000245u,0x000000aau,0x00000117u,
-    0x00000244u,0x0004002bu,0x0000001fu,0x00000246u,0x0000000bu,0x00060034u,0x00000090u,0x00000247u,
-    0x000000aau,0x00000117u,0x00000246u,0x00060034u,0x00000090u,0x00000248u,0x000000a6u,0x00000245u,
-    0x00000247u,0x00060034u,0x00000090u,0x0000024cu,0x000000aau,0x00000117u,0x00000244u,0x0004002bu,
-    0x0000001fu,0x00000266u,0x00000001u,0x0004002bu,0x00000006u,0x0000026au,0x42c80000u,0x0004002bu,
-    0x0000001fu,0x0000027fu,0xffffffffu,0x00060034u,0x00000090u,0x00000280u,0x000000aau,0x0000014cu,
-    0x0000027fu,0x00060034u,0x00000090u,0x0000028cu,0x000000aau,0x0000014cu,0x0000014du,0x00060034u,
-    0x00000090u,0x000002acu,0x000000b1u,0x0000014cu,0x0000016fu,0x00040032u,0x0000001fu,0x000002b5u,
-    0x00000001u,0x00060034u,0x00000090u,0x000002b6u,0x000000aau,0x000002b5u,0x00000020u,0x0004002bu,
-    0x00000006u,0x000002bcu,0x3f008081u,0x00060034u,0x00000090u,0x000002c5u,0x000000aau,0x00000117u,
-    0x00000020u,0x00060034u,0x00000090u,0x000002ccu,0x000000aau,0x00000117u,0x00000266u,0x00060034u,
-    0x00000090u,0x000002d1u,0x000000aau,0x00000117u,0x0000016fu,0x00040032u,0x0000001fu,0x000002f6u,
-    0x00000000u,0x00060034u,0x00000090u,0x000002f7u,0x000000aau,0x000002f6u,0x00000266u,0x00060034u,
-    0x00000090u,0x00000301u,0x000000aau,0x000002f6u,0x0000016fu,0x0004002bu,0x00000006u,0x00000309u,
-    0x42400000u,0x00040032u,0x0000001fu,0x0000030fu,0x00000000u,0x00060034u,0x00000090u,0x00000310u,
-    0x000000abu,0x0000030fu,0x00000020u,0x0006002cu,0x00000033u,0x00000317u,0x0000002fu,0x0000002fu,
-    0x0000002fu,0x0006002cu,0x00000033u,0x00000318u,0x00000179u,0x00000179u,0x00000179u,0x00050036u,
-    0x00000002u,0x00000004u,0x00000000u,0x00000003u,0x000200f8u,0x00000005u,0x0004003bu,0x00000031u,
-    0x0000011cu,0x00000007u,0x0004003bu,0x00000008u,0x00000133u,0x00000007u,0x0004003bu,0x00000031u,
-    0x0000013du,0x00000007u,0x0004003bu,0x00000027u,0x0000014bu,0x00000007u,0x0004003bu,0x00000027u,
-    0x0000014fu,0x00000007u,0x0004003bu,0x00000027u,0x0000015fu,0x00000007u,0x0004003bu,0x000000c6u,
-    0x00000176u,0x00000007u,0x0004003bu,0x000000c6u,0x00000183u,0x00000007u,0x0004003bu,0x000000c6u,
-    0x00000191u,0x00000007u,0x0004003bu,0x00000031u,0x000001bdu,0x00000007u,0x0004003bu,0x000001c8u,
-    0x000001c9u,0x00000007u,0x0004003bu,0x00000031u,0x000001feu,0x00000007u,0x0004003bu,0x00000031u,
-    0x00000202u,0x00000007u,0x0004003bu,0x00000031u,0x0000020eu,0x00000007u,0x0004003bu,0x00000008u,
-    0x00000219u,0x00000007u,0x0004003bu,0x00000027u,0x00000225u,0x00000007u,0x0004003bu,0x00000008u,
-    0x00000233u,0x00000007u,0x0004003bu,0x00000027u,0x0000024bu,0x00000007u,0x0004003bu,0x00000027u,
-    0x0000024du,0x00000007u,0x0004003bu,0x00000008u,0x00000250u,0x00000007u,0x0004003bu,0x000000c6u,
-    0x0000025cu,0x00000007u,0x0004003bu,0x00000027u,0x00000283u,0x00000007u,0x0004003bu,0x00000027u,
-    0x0000029cu,0x00000007u,0x0004003bu,0x00000027u,0x000002b9u,0x00000007u,0x0004003bu,0x000000c6u,
-    0x00000313u,0x00000007u,0x0004003bu,0x00000031u,0x0000031du,0x00000007u,0x000300f7u,0x0000011bu,
-    0x00000000u,0x000400fau,0x00000119u,0x0000011au,0x0000011bu,0x000200f8u,0x0000011au,0x0004003du,
-    0x00000015u,0x0000011du,0x00000017u,0x00050080u,0x00000015u,0x0000011eu,0x0000011du,0x00000019u,
-    0x00040053u,0x00000015u,0x0000011fu,0x0000011eu,0x00050041u,0x0000001cu,0x00000120u,0x00000014u,
-    0x0000011fu,0x0004003du,0x00000011u,0x00000121u,0x00000120u,0x0004003du,0x00000009u,0x00000124u,
-    0x00000123u,0x0007004fu,0x00000007u,0x00000125u,0x00000124u,0x00000124u,0x00000000u,0x00000001u,
-    0x0004006eu,0x00000022u,0x00000126u,0x00000125u,0x00040064u,0x00000010u,0x00000127u,0x00000121u,
-    0x0007005fu,0x00000009u,0x00000128u,0x00000127u,0x00000126u,0x00000002u,0x00000020u,0x00050051u,
-    0x00000006u,0x00000129u,0x00000128u,0x00000001u,0x0003003eu,0x0000011cu,0x00000129u,0x0004003du,
-    0x00000006u,0x0000012cu,0x0000011cu,0x00070050u,0x00000009u,0x0000012du,0x0000012cu,0x0000012cu,
-    0x0000012cu,0x0000000fu,0x0003003eu,0x0000012bu,0x0000012du,0x000100fdu,0x000200f8u,0x0000011bu,
-    0x000300f7u,0x00000132u,0x00000000u,0x000400fau,0x00000130u,0x00000131u,0x00000132u,0x000200f8u,
-    0x00000131u,0x0004003du,0x00000033u,0x00000136u,0x00000135u,0x0007004fu,0x00000007u,0x00000137u,
-    0x00000136u,0x00000136u,0x00000000u,0x00000001u,0x00050041u,0x00000138u,0x00000139u,0x00000135u,
-    0x00000019u,0x0004003du,0x00000006u,0x0000013au,0x00000139u,0x00050050u,0x00000007u,0x0000013bu,
-    0x0000013au,0x0000013au,0x00050088u,0x00000007u,0x0000013cu,0x00000137u,0x0000013bu,0x0003003eu,
-    0x00000133u,0x0000013cu,0x00050041u,0x00000138u,0x0000013eu,0x00000135u,0x00000019u,0x0004003du,
-    0x00000006u,0x0000013fu,0x0000013eu,0x0006000cu,0x00000006u,0x00000140u,0x00000001u,0x00000004u,
-    0x0000013fu,0x0006000cu,0x00000006u,0x00000141u,0x00000001u,0x0000001eu,0x00000140u,0x0004007fu,
-    0x00000006u,0x00000142u,0x00000141u,0x00050041u,0x00000138u,0x00000145u,0x00000144u,0x000000b2u,
-    0x0004003du,0x00000006u,0x00000146u,0x00000145u,0x00050085u,0x00000006u,0x00000147u,0x00000142u,
-    0x00000146u,0x00050041u,0x00000138u,0x00000148u,0x00000144u,0x000000b6u,0x0004003du,0x00000006u,
-    0x00000149u,0x00000148u,0x00050081u,0x00000006u,0x0000014au,0x00000147u,0x00000149u,0x0003003eu,
-    0x0000013du,0x0000014au,0x000300f7u,0x00000151u,0x00000000u,0x000400fau,0x0000014eu,0x00000150u,
-    0x0000015cu,0x000200f8u,0x00000150u,0x0004003du,0x00000015u,0x00000152u,0x00000017u,0x00040053u,
-    0x00000015u,0x00000153u,0x00000152u,0x00050041u,0x0000001cu,0x00000154u,0x00000014u,0x00000153u,
-    0x0004003du,0x00000011u,0x00000155u,0x00000154u,0x0004003du,0x00000007u,0x00000156u,0x00000133u,
-    0x0004003du,0x00000007u,0x00000157u,0x00000133u,0x000400cfu,0x00000007u,0x00000158u,0x00000157u,
-    0x0004003du,0x00000007u,0x00000159u,0x00000133u,0x000400d0u,0x00000007u,0x0000015au,0x00000159u,
-    0x00080058u,0x00000009u,0x0000015bu,0x00000155u,0x00000156u,0x00000004u,0x00000158u,0x0000015au,
-    0x0003003eu,0x0000014fu,0x0000015bu,0x000200f9u,0x00000151u,0x000200f8u,0x0000015cu,0x0004003du,
-    0x00000006u,0x0000015du,0x0000013du,0x000500bcu,0x00000090u,0x0000015eu,0x0000015du,0x0000002fu,
-    0x000300f7u,0x00000161u,0x00000000u,0x000400fau,0x0000015eu,0x00000160u,0x00000169u,0x000200f8u,
-    0x00000160u,0x0004003du,0x00000015u,0x00000162u,0x00000017u,0x00050080u,0x00000015u,0x00000163u,
-    0x00000162u,0x000000b6u,0x00040053u,0x00000015u,0x00000164u,0x00000163u,0x00050041u,0x0000001cu,
-    0x00000165u,0x00000014u,0x00000164u,0x0004003du,0x00000011u,0x00000166u,0x00000165u,0x0004003du,
-    0x00000007u,0x00000167u,0x00000133u,0x00070058u,0x00000009u,0x00000168u,0x00000166u,0x00000167u,
-    0x00000002u,0x0000002fu,0x0003003eu,0x0000015fu,0x00000168u,0x000200f9u,0x00000161u,0x000200f8u,
-    0x00000169u,0x0004003du,0x00000015u,0x0000016au,0x00000017u,0x00040053u,0x00000015u,0x0000016bu,
-    0x0000016au,0x00050041u,0x0000001cu,0x0000016cu,0x00000014u,0x0000016bu,0x0004003du,0x00000011u,
-    0x0000016du,0x0000016cu,0x0004003du,0x00000007u,0x0000016eu,0x00000133u,0x0004003du,0x00000006u,
-    0x00000171u,0x0000013du,0x000600a9u,0x00000006u,0x00000172u,0x00000170u,0x0000002fu,0x00000171u,
-    0x00070058u,0x00000009u,0x00000173u,0x0000016du,0x0000016eu,0x00000002u,0x00000172u,0x0003003eu,
-    0x0000015fu,0x00000173u,0x000200f9u,0x00000161u,0x000200f8u,0x00000161u,0x0004003du,0x00000009u,
-    0x00000174u,0x0000015fu,0x0003003eu,0x0000014fu,0x00000174u,0x000200f9u,0x00000151u,0x000200f8u,
-    0x00000151u,0x0004003du,0x00000009u,0x00000175u,0x0000014fu,0x0003003eu,0x0000014bu,0x00000175u,
-    0x0004003du,0x00000009u,0x00000177u,0x0000014bu,0x0008004fu,0x00000033u,0x00000178u,0x00000177u,
-    0x00000177u,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000033u,0x0000017au,0x00000178u,
-    0x00000179u,0x0004003du,0x00000009u,0x0000017cu,0x0000017bu,0x0008004fu,0x00000033u,0x0000017du,
-    0x0000017cu,0x0000017cu,0x00000000u,0x00000001u,0x00000002u,0x00050085u,0x00000033u,0x0000017eu,
-    0x0000017au,0x0000017du,0x00060050u,0x00000033u,0x0000017fu,0x0000002fu,0x0000002fu,0x0000002fu,
-    0x00060050u,0x00000033u,0x00000180u,0x00000179u,0x00000179u,0x00000179u,0x0008000cu,0x00000033u,
-    0x00000181u,0x00000001u,0x0000002bu,0x0000017eu,0x0000017fu,0x00000180u,0x0006000cu,0x00000033u,
-    0x00000182u,0x00000001u,0x00000008u,0x00000181u,0x0003003eu,0x00000176u,0x00000182u,0x0004003du,
-    0x00000015u,0x00000184u,0x00000017u,0x00050080u,0x00000015u,0x00000185u,0x00000184u,0x00000019u,
-    0x00040053u,0x00000015u,0x00000186u,0x00000185u,0x00050041u,0x0000001cu,0x00000187u,0x00000014u,
-    0x00000186u,0x0004003du,0x00000011u,0x00000188u,0x00000187u,0x0004003du,0x00000009u,0x00000189u,
-    0x00000123u,0x0007004fu,0x00000007u,0x0000018au,0x00000189u,0x00000189u,0x00000000u,0x00000001u,
-    0x0004006eu,0x00000022u,0x0000018bu,0x0000018au,0x00040064u,0x00000010u,0x0000018cu,0x00000188u,
-    0x0007005fu,0x00000009u,0x0000018du,0x0000018cu,0x0000018bu,0x00000002u,0x00000020u,0x0008004fu,
-    0x00000033u,0x0000018eu,0x0000018du,0x0000018du,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,
-    0x00000033u,0x0000018fu,0x0000018eu,0x00000179u,0x0006000cu,0x00000033u,0x00000190u,0x00000001u,
-    0x00000001u,0x0000018fu,0x0003003eu,0x00000183u,0x00000190u,0x0004003du,0x00000033u,0x00000192u,
-    0x00000183u,0x0005008eu,0x00000033u,0x00000194u,0x00000192u,0x00000193u,0x0004003du,0x00000033u,
-    0x00000195u,0x00000183u,0x0004003du,0x00000033u,0x00000196u,0x00000176u,0x00050083u,0x00000033u,
-    0x00000197u,0x00000195u,0x00000196u,0x00050041u,0x0000019bu,0x0000019cu,0x0000019au,0x0000016fu,
-    0x0004003du,0x00000006u,0x0000019du,0x0000019cu,0x00050085u,0x00000006u,0x0000019eu,0x0000019du,
-    0x00000193u,0x0005008eu,0x00000033u,0x0000019fu,0x00000197u,0x0000019eu,0x00050081u,0x00000033u,
-    0x000001a0u,0x00000194u,0x0000019fu,0x00060050u,0x00000033u,0x000001a1u,0x00000193u,0x00000193u,
-    0x00000193u,0x00050088u,0x00000033u,0x000001a2u,0x000001a0u,0x000001a1u,0x0006000cu,0x00000033u,
-    0x000001a3u,0x00000001u,0x00000008u,0x000001a2u,0x0003003eu,0x00000191u,0x000001a3u,0x0004003du,
-    0x00000033u,0x000001a4u,0x00000191u,0x00060050u,0x00000033u,0x000001a5u,0x0000002fu,0x0000002fu,
-    0x0000002fu,0x00060050u,0x00000033u,0x000001a6u,0x00000179u,0x00000179u,0x00000179u,0x0008000cu,
-    0x00000033u,0x000001a7u,0x00000001u,0x0000002bu,0x000001a4u,0x000001a5u,0x000001a6u,0x00060050u,
-    0x00000033u,0x000001a8u,0x00000179u,0x00000179u,0x00000179u,0x00050088u,0x00000033u,0x000001a9u,
-    0x000001a7u,0x000001a8u,0x00050041u,0x00000031u,0x000001aau,0x0000014bu,0x0000010eu,0x0004003du,
-    0x00000006u,0x000001abu,0x000001aau,0x00050041u,0x00000138u,0x000001acu,0x0000017bu,0x0000010eu,
-    0x0004003du,0x00000006u,0x000001adu,0x000001acu,0x00050085u,0x00000006u,0x000001aeu,0x000001abu,
-    0x000001adu,0x00050085u,0x00000006u,0x000001b0u,0x000001aeu,0x000001afu,0x00050051u,0x00000006u,
-    0x000001b1u,0x000001a9u,0x00000000u,0x00050051u,0x00000006u,0x000001b2u,0x000001a9u,0x00000001u,
-    0x00050051u,0x00000006u,0x000001b3u,0x000001a9u,0x00000002u,0x00070050u,0x00000009u,0x000001b4u,
-    0x000001b1u,0x000001b2u,0x000001b3u,0x000001b0u,0x0003003eu,0x0000012bu,0x000001b4u,0x000100fdu,
-    0x000200f8u,0x00000132u,0x000300f7u,0x000001bcu,0x00000000u,0x000400fau,0x000001bau,0x000001bbu,
-    0x000001bcu,0x000200f8u,0x000001bbu,0x0004003du,0x00000015u,0x000001beu,0x00000017u,0x00040053u,
-    0x00000015u,0x000001bfu,0x000001beu,0x00050041u,0x0000001cu,0x000001c0u,0x00000014u,0x000001bfu,
-    0x0004003du,0x00000011u,0x000001c1u,0x000001c0u,0x0004003du,0x00000009u,0x000001c2u,0x00000123u,
-    0x0007004fu,0x00000007u,0x000001c3u,0x000001c2u,0x000001c2u,0x00000000u,0x00000001u,0x0004006eu,
-    0x00000022u,0x000001c4u,0x000001c3u,0x00040064u,0x00000010u,0x000001c5u,0x000001c1u,0x0007005fu,
-    0x00000009u,0x000001c6u,0x000001c5u,0x000001c4u,0x00000002u,0x00000020u,0x00050051u,0x00000006u,
-    0x000001c7u,0x000001c6u,0x00000000u,0x0003003eu,0x000001bdu,0x000001c7u,0x0004003du,0x00000006u,
-    0x000001cau,0x000001bdu,0x00050083u,0x00000006u,0x000001cbu,0x0000000fu,0x000001cau,0x0008000cu,
-    0x00000006u,0x000001ccu,0x00000001u,0x0000002bu,0x000001cbu,0x0000002fu,0x0000000fu,0x00050041u,
-    0x0000019bu,0x000001cdu,0x0000019au,0x0000016fu,0x0004003du,0x00000006u,0x000001ceu,0x000001cdu,
-    0x00050085u,0x00000006u,0x000001cfu,0x000001ccu,0x000001ceu,0x0006000cu,0x00000006u,0x000001d0u,
-    0x00000001u,0x00000001u,0x000001cfu,0x0004006du,0x00000015u,0x000001d1u,0x000001d0u,0x0003003eu,
-    0x000001c9u,0x000001d1u,0x00050041u,0x000001d7u,0x000001d8u,0x0000019au,0x000001d6u,0x0004003du,
-    0x0000001fu,0x000001d9u,0x000001d8u,0x0004007cu,0x00000015u,0x000001dau,0x000001d9u,0x0004003du,
-    0x00000015u,0x000001dbu,0x000001c9u,0x000500c2u,0x00000015u,0x000001ddu,0x000001dbu,0x000001dcu,
-    0x0007000cu,0x00000015u,0x000001dfu,0x00000001u,0x00000026u,0x000001ddu,0x000001deu,0x00050080u,
-    0x00000015u,0x000001e0u,0x000001dau,0x000001dfu,0x00060041u,0x000001e1u,0x000001e2u,0x000001d5u,
-    0x00000020u,0x000001e0u,0x0004003du,0x00000009u,0x000001e3u,0x000001e2u,0x0003003eu,0x0000012bu,
-    0x000001e3u,0x000100fdu,0x000200f8u,0x000001bcu,0x000300f7u,0x000001ebu,0x00000000u,0x000400fau,
-    0x000001e9u,0x000001eau,0x000001ebu,0x000200f8u,0x000001eau,0x0004003du,0x00000015u,0x000001ecu,
-    0x00000017u,0x00050080u,0x00000015u,0x000001edu,0x000001ecu,0x00000019u,0x00040053u,0x00000015u,
-    0x000001eeu,0x000001edu,0x00050041u,0x0000001cu,0x000001efu,0x00000014u,0x000001eeu,0x0004003du,
-    0x00000011u,0x000001f0u,0x000001efu,0x0004003du,0x00000033u,0x000001f1u,0x00000135u,0x0007004fu,
-    0x00000007u,0x000001f2u,0x000001f1u,0x000001f1u,0x00000000u,0x00000001u,0x00050041u,0x00000138u,
-    0x000001f3u,0x00000135u,0x00000019u,0x0004003du,0x00000006u,0x000001f4u,0x000001f3u,0x00050050u,
-    0x00000007u,0x000001f5u,0x000001f4u,0x000001f4u,0x00050088u,0x00000007u,0x000001f6u,0x000001f2u,
-    0x000001f5u,0x00070058u,0x00000009u,0x000001f7u,0x000001f0u,0x000001f6u,0x00000002u,0x0000002fu,
-    0x0008004fu,0x00000033u,0x000001f8u,0x000001f7u,0x000001f7u,0x00000000u,0x00000001u,0x00000002u,
-    0x00050051u,0x00000006u,0x000001f9u,0x000001f8u,0x00000000u,0x00050051u,0x00000006u,0x000001fau,
-    0x000001f8u,0x00000001u,0x00050051u,0x00000006u,0x000001fbu,0x000001f8u,0x00000002u,0x00070050u,
-    0x00000009u,0x000001fcu,0x000001f9u,0x000001fau,0x000001fbu,0x0000000fu,0x0003003eu,0x0000012bu,
-    0x000001fcu,0x000100fdu,0x000200f8u,0x000001ebu,0x00050041u,0x00000138u,0x000001ffu,0x00000144u,
-    0x000000b2u,0x0004003du,0x00000006u,0x00000200u,0x000001ffu,0x000500b4u,0x00000090u,0x00000201u,
-    0x00000200u,0x0000002fu,0x000300f7u,0x00000204u,0x00000000u,0x000400fau,0x00000201u,0x00000203u,
-    0x00000207u,0x000200f8u,0x00000203u,0x00050041u,0x00000138u,0x00000205u,0x00000135u,0x00000019u,
-    0x0004003du,0x00000006u,0x00000206u,0x00000205u,0x0003003eu,0x00000202u,0x00000206u,0x000200f9u,
-    0x00000204u,0x000200f8u,0x00000207u,0x00050041u,0x00000138u,0x00000208u,0x00000123u,0x0000010eu,
-    0x0004003du,0x00000006u,0x00000209u,0x00000208u,0x00050041u,0x00000138u,0x0000020au,0x00000144u,
-    0x000000b2u,0x0004003du,0x00000006u,0x0000020bu,0x0000020au,0x00050085u,0x00000006u,0x0000020cu,
-    0x00000209u,0x0000020bu,0x0003003eu,0x00000202u,0x0000020cu,0x000200f9u,0x00000204u,0x000200f8u,
-    0x00000204u,0x0004003du,0x00000006u,0x0000020du,0x00000202u,0x0003003eu,0x000001feu,0x0000020du,
-    0x0004003du,0x00000006u,0x0000020fu,0x000001feu,0x0006000cu,0x00000006u,0x00000210u,0x00000001u,
-    0x00000004u,0x0000020fu,0x0006000cu,0x00000006u,0x00000211u,0x00000001u,0x0000001eu,0x00000210u,
-    0x0004007fu,0x00000006u,0x00000212u,0x00000211u,0x00050041u,0x0000019bu,0x00000213u,0x0000019au,
-    0x0000016fu,0x0004003du,0x00000006u,0x00000214u,0x00000213u,0x00050085u,0x00000006u,0x00000215u,
-    0x00000212u,0x00000214u,0x00050041u,0x00000138u,0x00000216u,0x00000144u,0x000000b6u,0x0004003du,
-    0x00000006u,0x00000217u,0x00000216u,0x00050081u,0x00000006u,0x00000218u,0x00000215u,0x00000217u,
-    0x0003003eu,0x0000020eu,0x00000218u,0x0004003du,0x00000033u,0x0000021au,0x00000135u,0x0007004fu,
-    0x00000007u,0x0000021bu,0x0000021au,0x0000021au,0x00000000u,0x00000001u,0x00050041u,0x00000138u,
-    0x0000021cu,0x00000135u,0x00000019u,0x0004003du,0x00000006u,0x0000021du,0x0000021cu,0x00050050u,
-    0x00000007u,0x0000021eu,0x0000021du,0x0000021du,0x00050088u,0x00000007u,0x0000021fu,0x0000021bu,
-    0x0000021eu,0x0003003eu,0x00000219u,0x0000021fu,0x0004003du,0x00000015u,0x00000221u,0x00000220u,
-    0x000500abu,0x00000090u,0x00000222u,0x00000221u,0x000000b2u,0x000300f7u,0x00000224u,0x00000000u,
-    0x000400fau,0x00000222u,0x00000223u,0x00000224u,0x000200f8u,0x00000223u,0x0004003du,0x00000015u,
-    0x00000226u,0x00000220u,0x00060041u,0x000001e1u,0x00000227u,0x000001d5u,0x00000020u,0x00000226u,
-    0x0004003du,0x00000009u,0x00000228u,0x00000227u,0x0003003eu,0x00000225u,0x00000228u,0x0004003du,
-    0x00000007u,0x00000229u,0x00000219u,0x0004003du,0x00000009u,0x0000022au,0x00000225u,0x0007004fu,
-    0x00000007u,0x0000022bu,0x0000022au,0x0000022au,0x00000000u,0x00000001u,0x0004003du,0x00000009u,
-    0x0000022cu,0x00000225u,0x0007004fu,0x00000007u,0x0000022du,0x0000022cu,0x0000022cu,0x00000002u,
-    0x00000003u,0x0008000cu,0x00000007u,0x0000022eu,0x00000001u,0x0000002bu,0x00000229u,0x0000022bu,
-    0x0000022du,0x0003003eu,0x00000219u,0x0000022eu,0x000200f9u,0x00000224u,0x000200f8u,0x00000224u,
-    0x000300f7u,0x00000232u,0x00000000u,0x000400fau,0x00000230u,0x00000231u,0x00000232u,0x000200f8u,
-    0x00000231u,0x0004003du,0x00000015u,0x00000234u,0x00000017u,0x00040053u,0x00000015u,0x00000235u,
-    0x00000234u,0x00050041u,0x0000001cu,0x00000236u,0x00000014u,0x00000235u,0x0004003du,0x00000011u,
-    0x00000237u,0x00000236u,0x00040064u,0x00000010u,0x00000238u,0x00000237u,0x00050067u,0x00000022u,
-    0x00000239u,0x00000238u,0x00000020u,0x0004006fu,0x00000007u,0x0000023au,0x00000239u,0x0003003eu,
-    0x00000233u,0x0000023au,0x0004003du,0x00000007u,0x0000023bu,0x00000219u,0x0004003du,0x00000007u,
-    0x0000023du,0x00000233u,0x00050088u,0x00000007u,0x0000023eu,0x0000023cu,0x0000023du,0x0004003du,
-    0x00000007u,0x00000241u,0x00000233u,0x00050088u,0x00000007u,0x00000242u,0x00000240u,0x00000241u,
-    0x0008000cu,0x00000007u,0x00000243u,0x00000001u,0x0000002bu,0x0000023bu,0x0000023eu,0x00000242u,
-    0x0003003eu,0x00000219u,0x00000243u,0x000200f9u,0x00000232u,0x000200f8u,0x00000232u,0x000300f7u,
-    0x0000024au,0x00000000u,0x000400fau,0x00000248u,0x00000249u,0x0000024au,0x000200f8u,0x00000249u,
-    0x000300f7u,0x0000024fu,0x00000000u,0x000400fau,0x0000024cu,0x0000024eu,0x00000253u,0x000200f8u,
-    0x0000024eu,0x0004003du,0x00000007u,0x00000251u,0x00000219u,0x0003003eu,0x00000250u,0x00000251u,
-    0x00050039u,0x00000009u,0x00000252u,0x0000000cu,0x00000250u,0x0003003eu,0x0000024du,0x00000252u,
-    0x000200f9u,0x0000024fu,0x000200f8u,0x00000253u,0x0004003du,0x00000015u,0x00000254u,0x00000017u,
-    0x00050080u,0x00000015u,0x00000255u,0x00000254u,0x00000019u,0x00040053u,0x00000015u,0x00000256u,
-    0x00000255u,0x00050041u,0x0000001cu,0x00000257u,0x00000014u,0x00000256u,0x0004003du,0x00000011u,
-    0x00000258u,0x00000257u,0x0004003du,0x00000007u,0x00000259u,0x00000219u,0x00070058u,0x00000009u,
-    0x0000025au,0x00000258u,0x00000259u,0x00000002u,0x0000002fu,0x0003003eu,0x0000024du,0x0000025au,
-    0x000200f9u,0x0000024fu,0x000200f8u,0x0000024fu,0x0004003du,0x00000009u,0x0000025bu,0x0000024du,
-    0x0003003eu,0x0000024bu,0x0000025bu,0x0004003du,0x00000009u,0x0000025du,0x0000024bu,0x0008004fu,
-    0x00000033u,0x0000025eu,0x0000025du,0x0000025du,0x00000000u,0x00000001u,0x00000002u,0x00060050u,
-    0x00000033u,0x0000025fu,0x000000c8u,0x000000c8u,0x000000c8u,0x00050083u,0x00000033u,0x00000260u,
-    0x0000025eu,0x0000025fu,0x00050041u,0x0000019bu,0x00000261u,0x0000019au,0x0000016fu,0x0004003du,
-    0x00000006u,0x00000262u,0x00000261u,0x0005008eu,0x00000033u,0x00000263u,0x00000260u,0x00000262u,
-    0x00060050u,0x00000033u,0x00000264u,0x000000c8u,0x000000c8u,0x000000c8u,0x00050081u,0x00000033u,
-    0x00000265u,0x00000263u,0x00000264u,0x00050041u,0x000001d7u,0x00000267u,0x0000019au,0x00000266u,
-    0x0004003du,0x0000001fu,0x00000268u,0x00000267u,0x0004006fu,0x00000006u,0x00000269u,0x00000268u,
-    0x00050088u,0x00000006u,0x0000026bu,0x00000269u,0x0000026au,0x00060050u,0x00000033u,0x0000026cu,
-    0x0000026bu,0x0000026bu,0x0000026bu,0x00050081u,0x00000033u,0x0000026du,0x00000265u,0x0000026cu,
-    0x00060050u,0x00000033u,0x0000026eu,0x0000002fu,0x0000002fu,0x0000002fu,0x00060050u,0x00000033u,
-    0x0000026fu,0x0000000fu,0x0000000fu,0x0000000fu,0x0008000cu,0x00000033u,0x00000270u,0x00000001u,
-    0x0000002bu,0x0000026du,0x0000026eu,0x0000026fu,0x0003003eu,0x0000025cu,0x00000270u,0x0004003du,
-    0x00000033u,0x00000271u,0x0000025cu,0x00050041u,0x000001d7u,0x00000272u,0x0000019au,0x000001d6u,
-    0x0004003du,0x0000001fu,0x00000273u,0x00000272u,0x0004006fu,0x00000006u,0x00000274u,0x00000273u,
-    0x00050088u,0x00000006u,0x00000275u,0x0000026au,0x00000274u,0x00060050u,0x00000033u,0x00000276u,
-    0x00000275u,0x00000275u,0x00000275u,0x0007000cu,0x00000033u,0x00000277u,0x00000001u,0x0000001au,
-    0x00000271u,0x00000276u,0x00050041u,0x00000031u,0x00000278u,0x0000024bu,0x0000010eu,0x0004003du,
-    0x00000006u,0x00000279u,0x00000278u,0x00050051u,0x00000006u,0x0000027au,0x00000277u,0x00000000u,
-    0x00050051u,0x00000006u,0x0000027bu,0x00000277u,0x00000001u,0x00050051u,0x00000006u,0x0000027cu,
-    0x00000277u,0x00000002u,0x00070050u,0x00000009u,0x0000027du,0x0000027au,0x0000027bu,0x0000027cu,
-    0x00000279u,0x0003003eu,0x0000012bu,0x0000027du,0x000100fdu,0x000200f8u,0x0000024au,0x000300f7u,
-    0x00000282u,0x00000000u,0x000400fau,0x00000280u,0x00000281u,0x0000028bu,0x000200f8u,0x00000281u,
-    0x0004003du,0x00000015u,0x00000284u,0x00000017u,0x00050080u,0x00000015u,0x00000285u,0x00000284u,
-    0x00000019u,0x00040053u,0x00000015u,0x00000286u,0x00000285u,0x00050041u,0x0000001cu,0x00000287u,
-    0x00000014u,0x00000286u,0x0004003du,0x00000011u,0x00000288u,0x00000287u,0x0004003du,0x00000007u,
-    0x00000289u,0x00000219u,0x00070058u,0x00000009u,0x0000028au,0x00000288u,0x00000289u,0x00000002u,
-    0x0000002fu,0x0003003eu,0x00000283u,0x0000028au,0x000200f9u,0x00000282u,0x000200f8u,0x0000028bu,
-    0x000300f7u,0x0000028eu,0x00000000u,0x000400fau,0x0000028cu,0x0000028du,0x00000299u,0x000200f8u,
-    0x0000028du,0x0004003du,0x00000015u,0x0000028fu,0x00000017u,0x00040053u,0x00000015u,0x00000290u,
-    0x0000028fu,0x00050041u,0x0000001cu,0x00000291u,0x00000014u,0x00000290u,0x0004003du,0x00000011u,
-    0x00000292u,0x00000291u,0x0004003du,0x00000007u,0x00000293u,0x00000219u,0x0004003du,0x00000007u,
-    0x00000294u,0x00000219u,0x000400cfu,0x00000007u,0x00000295u,0x00000294u,0x0004003du,0x00000007u,
-    0x00000296u,0x00000219u,0x000400d0u,0x00000007u,0x00000297u,0x00000296u,0x00080058u,0x00000009u,
-    0x00000298u,0x00000292u,0x00000293u,0x00000004u,0x00000295u,0x00000297u,0x0003003eu,0x00000283u,
-    0x00000298u,0x000200f9u,0x0000028eu,0x000200f8u,0x00000299u,0x0004003du,0x00000006u,0x0000029au,
-    0x0000020eu,0x000500bcu,0x00000090u,0x0000029bu,0x0000029au,0x0000002fu,0x000300f7u,0x0000029eu,
-    0x00000000u,0x000400fau,0x0000029bu,0x0000029du,0x000002a6u,0x000200f8u,0x0000029du,0x0004003du,
-    0x00000015u,0x0000029fu,0x00000017u,0x00050080u,0x00000015u,0x000002a0u,0x0000029fu,0x000000b6u,
-    0x00040053u,0x00000015u,0x000002a1u,0x000002a0u,0x00050041u,0x0000001cu,0x000002a2u,0x00000014u,
-    0x000002a1u,0x0004003du,0x00000011u,0x000002a3u,0x000002a2u,0x0004003du,0x00000007u,0x000002a4u,
-    0x00000219u,0x00070058u,0x00000009u,0x000002a5u,0x000002a3u,0x000002a4u,0x00000002u,0x0000002fu,
-    0x0003003eu,0x0000029cu,0x000002a5u,0x000200f9u,0x0000029eu,0x000200f8u,0x000002a6u,0x0004003du,
-    0x00000015u,0x000002a7u,0x00000017u,0x00040053u,0x00000015u,0x000002a8u,0x000002a7u,0x00050041u,
-    0x0000001cu,0x000002a9u,0x00000014u,0x000002a8u,0x0004003du,0x00000011u,0x000002aau,0x000002a9u,
-    0x0004003du,0x00000007u,0x000002abu,0x00000219u,0x0004003du,0x00000006u,0x000002adu,0x0000020eu,
-    0x000600a9u,0x00000006u,0x000002aeu,0x000002acu,0x0000002fu,0x000002adu,0x00070058u,0x00000009u,
-    0x000002afu,0x000002aau,0x000002abu,0x00000002u,0x000002aeu,0x0003003eu,0x0000029cu,0x000002afu,
-    0x000200f9u,0x0000029eu,0x000200f8u,0x0000029eu,0x0004003du,0x00000009u,0x000002b0u,0x0000029cu,
-    0x0003003eu,0x00000283u,0x000002b0u,0x000200f9u,0x0000028eu,0x000200f8u,0x0000028eu,0x000200f9u,
-    0x00000282u,0x000200f8u,0x00000282u,0x00050041u,0x00000031u,0x000002b1u,0x00000283u,0x0000010eu,
-    0x0004003du,0x00000006u,0x000002b2u,0x000002b1u,0x00050085u,0x00000006u,0x000002b3u,0x000002b2u,
-    0x000001afu,0x00050041u,0x00000031u,0x000002b4u,0x00000283u,0x0000010eu,0x0003003eu,0x000002b4u,
-    0x000002b3u,0x000300f7u,0x000002b8u,0x00000000u,0x000400fau,0x000002b6u,0x000002b7u,0x000002c4u,
-    0x000200f8u,0x000002b7u,0x0004003du,0x00000009u,0x000002bau,0x0000017bu,0x0008004fu,0x00000033u,
-    0x000002bbu,0x000002bau,0x000002bau,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000033u,
-    0x000002bdu,0x000002bbu,0x000002bcu,0x00050041u,0x00000138u,0x000002beu,0x0000017bu,0x0000010eu,
-    0x0004003du,0x00000006u,0x000002bfu,0x000002beu,0x00050051u,0x00000006u,0x000002c0u,0x000002bdu,
-    0x00000000u,0x00050051u,0x00000006u,0x000002c1u,0x000002bdu,0x00000001u,0x00050051u,0x00000006u,
-    0x000002c2u,0x000002bdu,0x00000002u,0x00070050u,0x00000009u,0x000002c3u,0x000002c0u,0x000002c1u,
-    0x000002c2u,0x000002bfu,0x0003003eu,0x000002b9u,0x000002c3u,0x000200f9u,0x000002b8u,0x000200f8u,
-    0x000002c4u,0x000300f7u,0x000002c7u,0x00000000u,0x000400fau,0x000002c5u,0x000002c6u,0x000002cbu,
-    0x000200f8u,0x000002c6u,0x0004003du,0x00000009u,0x000002c8u,0x00000283u,0x0004003du,0x00000009u,
-    0x000002c9u,0x0000017bu,0x00050085u,0x00000009u,0x000002cau,0x000002c8u,0x000002c9u,0x0003003eu,
-    0x000002b9u,0x000002cau,0x000200f9u,0x000002c7u,0x000200f8u,0x000002cbu,0x000300f7u,0x000002ceu,
-    0x00000000u,0x000400fau,0x000002ccu,0x000002cdu,0x000002d0u,0x000200f8u,0x000002cdu,0x0004003du,
-    0x00000009u,0x000002cfu,0x00000283u,0x0003003eu,0x000002b9u,0x000002cfu,0x000200f9u,0x000002ceu,
-    0x000200f8u,0x000002d0u,0x000300f7u,0x000002d3u,0x00000000u,0x000400fau,0x000002d1u,0x000002d2u,
-    0x000002e6u,0x000200f8u,0x000002d2u,0x0004003du,0x00000009u,0x000002d4u,0x00000283u,0x0008004fu,
-    0x00000033u,0x000002d5u,0x000002d4u,0x000002d4u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,
-    0x00000009u,0x000002d6u,0x0000017bu,0x0008004fu,0x00000033u,0x000002d7u,0x000002d6u,0x000002d6u,
-    0x00000000u,0x00000001u,0x00000002u,0x00050085u,0x00000033u,0x000002d8u,0x000002d5u,0x000002d7u,
-    0x00050041u,0x00000138u,0x000002d9u,0x0000017bu,0x0000010eu,0x0004003du,0x00000006u,0x000002dau,
-    0x000002d9u,0x00060050u,0x00000033u,0x000002dbu,0x000002dau,0x000002dau,0x000002dau,0x00050081u,
-    0x00000033u,0x000002dcu,0x000002d8u,0x000002dbu,0x00050041u,0x00000031u,0x000002ddu,0x00000283u,
-    0x0000010eu,0x0004003du,0x00000006u,0x000002deu,0x000002ddu,0x00050041u,0x00000138u,0x000002dfu,
-    0x0000017bu,0x0000010eu,0x0004003du,0x00000006u,0x000002e0u,0x000002dfu,0x00050081u,0x00000006u,
-    0x000002e1u,0x000002deu,0x000002e0u,0x00050051u,0x00000006u,0x000002e2u,0x000002dcu,0x00000000u,
-    0x00050051u,0x00000006u,0x000002e3u,0x000002dcu,0x00000001u,0x00050051u,0x00000006u,0x000002e4u,
-    0x000002dcu,0x00000002u,0x00070050u,0x00000009u,0x000002e5u,0x000002e2u,0x000002e3u,0x000002e4u,
-    0x000002e1u,0x0003003eu,0x000002b9u,0x000002e5u,0x000200f9u,0x000002d3u,0x000200f8u,0x000002e6u,
-    0x0004003du,0x00000009u,0x000002e7u,0x00000283u,0x0008004fu,0x00000033u,0x000002e8u,0x000002e7u,
-    0x000002e7u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000009u,0x000002e9u,0x0000017bu,
-    0x0008004fu,0x00000033u,0x000002eau,0x000002e9u,0x000002e9u,0x00000000u,0x00000001u,0x00000002u,
-    0x00050085u,0x00000033u,0x000002ebu,0x000002e8u,0x000002eau,0x00050041u,0x00000138u,0x000002ecu,
-    0x0000017bu,0x0000010eu,0x0004003du,0x00000006u,0x000002edu,0x000002ecu,0x00060050u,0x00000033u,
-    0x000002eeu,0x000002edu,0x000002edu,0x000002edu,0x00050081u,0x00000033u,0x000002efu,0x000002ebu,
-    0x000002eeu,0x00050041u,0x00000031u,0x000002f0u,0x00000283u,0x0000010eu,0x0004003du,0x00000006u,
-    0x000002f1u,0x000002f0u,0x00050051u,0x00000006u,0x000002f2u,0x000002efu,0x00000000u,0x00050051u,
-    0x00000006u,0x000002f3u,0x000002efu,0x00000001u,0x00050051u,0x00000006u,0x000002f4u,0x000002efu,
-    0x00000002u,0x00070050u,0x00000009u,0x000002f5u,0x000002f2u,0x000002f3u,0x000002f4u,0x000002f1u,
-    0x0003003eu,0x000002b9u,0x000002f5u,0x000200f9u,0x000002d3u,0x000200f8u,0x000002d3u,0x000200f9u,
-    0x000002ceu,0x000200f8u,0x000002ceu,0x000200f9u,0x000002c7u,0x000200f8u,0x000002c7u,0x000200f9u,
-    0x000002b8u,0x000200f8u,0x000002b8u,0x000300f7u,0x000002f9u,0x00000000u,0x000400fau,0x000002f7u,
-    0x000002f8u,0x000002f9u,0x000200f8u,0x000002f8u,0x00050041u,0x00000031u,0x000002fau,0x000002b9u,
-    0x0000010eu,0x0004003du,0x00000006u,0x000002fbu,0x000002fau,0x000500b4u,0x00000090u,0x000002fcu,
-    0x000002fbu,0x0000002fu,0x000200f9u,0x000002f9u,0x000200f8u,0x000002f9u,0x000700f5u,0x00000090u,
-    0x000002fdu,0x000002f7u,0x000002b8u,0x000002fcu,0x000002f8u,0x000300f7u,0x000002ffu,0x00000000u,
-    0x000400fau,0x000002fdu,0x000002feu,0x000002ffu,0x000200f8u,0x000002feu,0x000100fcu,0x000200f8u,
-    0x000002ffu,0x000300f7u,0x00000303u,0x00000000u,0x000400fau,0x00000301u,0x00000302u,0x00000303u,
-    0x000200f8u,0x00000302u,0x00050041u,0x00000031u,0x00000304u,0x000002b9u,0x0000010eu,0x0004003du,
-    0x00000006u,0x00000305u,0x00000304u,0x00050085u,0x00000006u,0x00000306u,0x00000305u,0x00000193u,
-    0x0008000cu,0x00000006u,0x00000307u,0x00000001u,0x0000002bu,0x00000306u,0x0000002fu,0x00000179u,
-    0x0006000cu,0x00000006u,0x00000308u,0x00000001u,0x00000008u,0x00000307u,0x000500bcu,0x00000090u,
-    0x0000030au,0x00000308u,0x00000309u,0x000200f9u,0x00000303u,0x000200f8u,0x00000303u,0x000700f5u,
-    0x00000090u,0x0000030bu,0x00000301u,0x000002ffu,0x0000030au,0x00000302u,0x000300f7u,0x0000030du,
-    0x00000000u,0x000400fau,0x0000030bu,0x0000030cu,0x0000030du,0x000200f8u,0x0000030cu,0x000100fcu,
-    0x000200f8u,0x0000030du,0x000300f7u,0x00000312u,0x00000000u,0x000400fau,0x00000310u,0x00000311u,
-    0x00000312u,0x000200f8u,0x00000311u,0x0004003du,0x00000009u,0x00000314u,0x000002b9u,0x0008004fu,
-    0x00000033u,0x00000315u,0x00000314u,0x00000314u,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,
-    0x00000033u,0x00000316u,0x00000315u,0x00000179u,0x0008000cu,0x00000033u,0x00000319u,0x00000001u,
-    0x0000002bu,0x00000316u,0x00000317u,0x00000318u,0x0006000cu,0x00000033u,0x0000031au,0x00000001u,
-    0x00000008u,0x00000319u,0x00060050u,0x00000033u,0x0000031bu,0x00000179u,0x00000179u,0x00000179u,
-    0x00050088u,0x00000033u,0x0000031cu,0x0000031au,0x0000031bu,0x0003003eu,0x00000313u,0x0000031cu,
-    0x00050041u,0x00000031u,0x0000031eu,0x000002b9u,0x0000010eu,0x0004003du,0x00000006u,0x0000031fu,
-    0x0000031eu,0x00050085u,0x00000006u,0x00000320u,0x0000031fu,0x00000193u,0x0008000cu,0x00000006u,
-    0x00000321u,0x00000001u,0x0000002bu,0x00000320u,0x0000002fu,0x00000179u,0x0006000cu,0x00000006u,
-    0x00000322u,0x00000001u,0x00000008u,0x00000321u,0x00050088u,0x00000006u,0x00000323u,0x00000322u,
-    0x00000193u,0x0003003eu,0x0000031du,0x00000323u,0x0004003du,0x00000033u,0x00000324u,0x00000313u,
-    0x0004003du,0x00000006u,0x00000325u,0x0000031du,0x0005008eu,0x00000033u,0x00000326u,0x00000324u,
-    0x00000325u,0x00050041u,0x00000031u,0x00000327u,0x000002b9u,0x000000b2u,0x00050051u,0x00000006u,
-    0x00000328u,0x00000326u,0x00000000u,0x0003003eu,0x00000327u,0x00000328u,0x00050041u,0x00000031u,
-    0x00000329u,0x000002b9u,0x000000b6u,0x00050051u,0x00000006u,0x0000032au,0x00000326u,0x00000001u,
-    0x0003003eu,0x00000329u,0x0000032au,0x00050041u,0x00000031u,0x0000032bu,0x000002b9u,0x00000019u,
-    0x00050051u,0x00000006u,0x0000032cu,0x00000326u,0x00000002u,0x0003003eu,0x0000032bu,0x0000032cu,
-    0x000200f9u,0x00000312u,0x000200f8u,0x00000312u,0x0004003du,0x00000009u,0x0000032du,0x000002b9u,
-    0x0003003eu,0x0000012bu,0x0000032du,0x000100fdu,0x00010038u,0x00050036u,0x00000009u,0x0000000cu,
-    0x00000000u,0x0000000au,0x00030037u,0x00000008u,0x0000000bu,0x000200f8u,0x0000000du,0x0004003bu,
-    0x00000008u,0x0000000eu,0x00000007u,0x0004003bu,0x00000027u,0x00000028u,0x00000007u,0x0004003bu,
-    0x00000031u,0x00000032u,0x00000007u,0x0004003bu,0x00000031u,0x0000003bu,0x00000007u,0x0004003bu,
-    0x00000031u,0x0000004au,0x00000007u,0x0004003bu,0x00000031u,0x00000058u,0x00000007u,0x0004003bu,
-    0x00000031u,0x00000066u,0x00000007u,0x0004003bu,0x00000031u,0x00000074u,0x00000007u,0x0004003bu,
-    0x00000031u,0x0000007eu,0x00000007u,0x0004003bu,0x00000008u,0x00000096u,0x00000007u,0x0004003bu,
-    0x00000031u,0x000000a6u,0x00000007u,0x0004003bu,0x000000c6u,0x000000c7u,0x00000007u,0x0004003bu,
-    0x000000c6u,0x000000e4u,0x00000007u,0x0004003bu,0x00000031u,0x00000101u,0x00000007u,0x0004003du,
-    0x00000015u,0x00000018u,0x00000017u,0x00050080u,0x00000015u,0x0000001au,0x00000018u,0x00000019u,
-    0x00040053u,0x00000015u,0x0000001bu,0x0000001au,0x00050041u,0x0000001cu,0x0000001du,0x00000014u,
-    0x0000001bu,0x0004003du,0x00000011u,0x0000001eu,0x0000001du,0x00040064u,0x00000010u,0x00000021u,
-    0x0000001eu,0x00050067u,0x00000022u,0x00000023u,0x00000021u,0x00000020u,0x0004006fu,0x00000007u,
-    0x00000024u,0x00000023u,0x00050050u,0x00000007u,0x00000025u,0x0000000fu,0x0000000fu,0x00050088u,
-    0x00000007u,0x00000026u,0x00000025u,0x00000024u,0x0003003eu,0x0000000eu,0x00000026u,0x0004003du,
-    0x00000015u,0x00000029u,0x00000017u,0x00050080u,0x00000015u,0x0000002au,0x00000029u,0x00000019u,
-    0x00040053u,0x00000015u,0x0000002bu,0x0000002au,0x00050041u,0x0000001cu,0x0000002cu,0x00000014u,
-    0x0000002bu,0x0004003du,0x00000011u,0x0000002du,0x0000002cu,0x0004003du,0x00000007u,0x0000002eu,
-    0x0000000bu,0x00070058u,0x00000009u,0x00000030u,0x0000002du,0x0000002eu,0x00000002u,0x0000002fu,
-    0x0003003eu,0x00000028u,0x00000030u,0x0004003du,0x00000009u,0x00000034u,0x00000028u,0x0008004fu,
-    0x00000033u,0x00000035u,0x00000034u,0x00000034u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,
-    0x00000006u,0x0000003au,0x00000035u,0x00000039u,0x0003003eu,0x00000032u,0x0000003au,0x0004003du,
-    0x00000015u,0x0000003cu,0x00000017u,0x00050080u,0x00000015u,0x0000003du,0x0000003cu,0x00000019u,
-    0x00040053u,0x00000015u,0x0000003eu,0x0000003du,0x00050041u,0x0000001cu,0x0000003fu,0x00000014u,
-    0x0000003eu,0x0004003du,0x00000011u,0x00000040u,0x0000003fu,0x0004003du,0x00000007u,0x00000041u,
-    0x0000000bu,0x0004003du,0x00000007u,0x00000044u,0x0000000eu,0x00050085u,0x00000007u,0x00000045u,
-    0x00000043u,0x00000044u,0x00050081u,0x00000007u,0x00000046u,0x00000041u,0x00000045u,0x00070058u,
-    0x00000009u,0x00000047u,0x00000040u,0x00000046u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,
-    0x00000048u,0x00000047u,0x00000047u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,
-    0x00000049u,0x00000048u,0x00000039u,0x0003003eu,0x0000003bu,0x00000049u,0x0004003du,0x00000015u,
-    0x0000004bu,0x00000017u,0x00050080u,0x00000015u,0x0000004cu,0x0000004bu,0x00000019u,0x00040053u,
-    0x00000015u,0x0000004du,0x0000004cu,0x00050041u,0x0000001cu,0x0000004eu,0x00000014u,0x0000004du,
-    0x0004003du,0x00000011u,0x0000004fu,0x0000004eu,0x0004003du,0x00000007u,0x00000050u,0x0000000bu,
-    0x0004003du,0x00000007u,0x00000052u,0x0000000eu,0x00050085u,0x00000007u,0x00000053u,0x00000051u,
-    0x00000052u,0x00050081u,0x00000007u,0x00000054u,0x00000050u,0x00000053u,0x00070058u,0x00000009u,
-    0x00000055u,0x0000004fu,0x00000054u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x00000056u,
-    0x00000055u,0x00000055u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000057u,
-    0x00000056u,0x00000039u,0x0003003eu,0x0000004au,0x00000057u,0x0004003du,0x00000015u,0x00000059u,
-    0x00000017u,0x00050080u,0x00000015u,0x0000005au,0x00000059u,0x00000019u,0x00040053u,0x00000015u,
-    0x0000005bu,0x0000005au,0x00050041u,0x0000001cu,0x0000005cu,0x00000014u,0x0000005bu,0x0004003du,
-    0x00000011u,0x0000005du,0x0000005cu,0x0004003du,0x00000007u,0x0000005eu,0x0000000bu,0x0004003du,
-    0x00000007u,0x00000060u,0x0000000eu,0x00050085u,0x00000007u,0x00000061u,0x0000005fu,0x00000060u,
-    0x00050081u,0x00000007u,0x00000062u,0x0000005eu,0x00000061u,0x00070058u,0x00000009u,0x00000063u,
-    0x0000005du,0x00000062u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x00000064u,0x00000063u,
-    0x00000063u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000065u,0x00000064u,
-    0x00000039u,0x0003003eu,0x00000058u,0x00000065u,0x0004003du,0x00000015u,0x00000067u,0x00000017u,
-    0x00050080u,0x00000015u,0x00000068u,0x00000067u,0x00000019u,0x00040053u,0x00000015u,0x00000069u,
-    0x00000068u,0x00050041u,0x0000001cu,0x0000006au,0x00000014u,0x00000069u,0x0004003du,0x00000011u,
-    0x0000006bu,0x0000006au,0x0004003du,0x00000007u,0x0000006cu,0x0000000bu,0x0004003du,0x00000007u,
-    0x0000006eu,0x0000000eu,0x00050085u,0x00000007u,0x0000006fu,0x0000006du,0x0000006eu,0x00050081u,
-    0x00000007u,0x00000070u,0x0000006cu,0x0000006fu,0x00070058u,0x00000009u,0x00000071u,0x0000006bu,
-    0x00000070u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x00000072u,0x00000071u,0x00000071u,
-    0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000073u,0x00000072u,0x00000039u,
-    0x0003003eu,0x00000066u,0x00000073u,0x0004003du,0x00000006u,0x00000075u,0x00000032u,0x0004003du,
-    0x00000006u,0x00000076u,0x0000003bu,0x0004003du,0x00000006u,0x00000077u,0x0000004au,0x0007000cu,
-    0x00000006u,0x00000078u,0x00000001u,0x00000025u,0x00000076u,0x00000077u,0x0004003du,0x00000006u,
-    0x00000079u,0x00000058u,0x0004003du,0x00000006u,0x0000007au,0x00000066u,0x0007000cu,0x00000006u,
-    0x0000007bu,0x00000001u,0x00000025u,0x00000079u,0x0000007au,0x0007000cu,0x00000006u,0x0000007cu,
-    0x00000001u,0x00000025u,0x00000078u,0x0000007bu,0x0007000cu,0x00000006u,0x0000007du,0x00000001u,
-    0x00000025u,0x00000075u,0x0000007cu,0x0003003eu,0x00000074u,0x0000007du,0x0004003du,0x00000006u,
-    0x0000007fu,0x00000032u,0x0004003du,0x00000006u,0x00000080u,0x0000003bu,0x0004003du,0x00000006u,
-    0x00000081u,0x0000004au,0x0007000cu,0x00000006u,0x00000082u,0x00000001u,0x00000028u,0x00000080u,
-    0x00000081u,0x0004003du,0x00000006u,0x00000083u,0x00000058u,0x0004003du,0x00000006u,0x00000084u,
-    0x00000066u,0x0007000cu,0x00000006u,0x00000085u,0x00000001u,0x00000028u,0x00000083u,0x00000084u,
-    0x0007000cu,0x00000006u,0x00000086u,0x00000001u,0x00000028u,0x00000082u,0x00000085u,0x0007000cu,
-    0x00000006u,0x00000087u,0x00000001u,0x00000028u,0x0000007fu,0x00000086u,0x0003003eu,0x0000007eu,
-    0x00000087u,0x0004003du,0x00000006u,0x00000088u,0x0000007eu,0x0004003du,0x00000006u,0x00000089u,
-    0x00000074u,0x00050083u,0x00000006u,0x0000008au,0x00000088u,0x00000089u,0x0004003du,0x00000006u,
-    0x0000008cu,0x0000007eu,0x00050085u,0x00000006u,0x0000008eu,0x0000008cu,0x0000008du,0x0007000cu,
-    0x00000006u,0x0000008fu,0x00000001u,0x00000028u,0x0000008bu,0x0000008eu,0x000500b8u,0x00000090u,
-    0x00000091u,0x0000008au,0x0000008fu,0x000300f7u,0x00000093u,0x00000000u,0x000400fau,0x00000091u,
-    0x00000092u,0x00000093u,0x000200f8u,0x00000092u,0x0004003du,0x00000009u,0x00000094u,0x00000028u,
-    0x000200feu,0x00000094u,0x000200f8u,0x00000093u,0x0004003du,0x00000006u,0x00000097u,0x00000058u,
-    0x0004003du,0x00000006u,0x00000098u,0x00000066u,0x00050081u,0x00000006u,0x00000099u,0x00000097u,
-    0x00000098u,0x0004003du,0x00000006u,0x0000009au,0x0000003bu,0x00050083u,0x00000006u,0x0000009bu,
-    0x00000099u,0x0000009au,0x0004003du,0x00000006u,0x0000009cu,0x0000004au,0x00050083u,0x00000006u,
-    0x0000009du,0x0000009bu,0x0000009cu,0x0004003du,0x00000006u,0x0000009eu,0x0000003bu,0x0004003du,
-    0x00000006u,0x0000009fu,0x00000058u,0x00050081u,0x00000006u,0x000000a0u,0x0000009eu,0x0000009fu,
-    0x0004003du,0x00000006u,0x000000a1u,0x0000004au,0x00050083u,0x00000006u,0x000000a2u,0x000000a0u,
-    0x000000a1u,0x0004003du,0x00000006u,0x000000a3u,0x00000066u,0x00050083u,0x00000006u,0x000000a4u,
-    0x000000a2u,0x000000a3u,0x00050050u,0x00000007u,0x000000a5u,0x0000009du,0x000000a4u,0x0003003eu,
-    0x00000096u,0x000000a5u,0x0004003du,0x00000006u,0x000000a7u,0x0000003bu,0x0004003du,0x00000006u,
-    0x000000a8u,0x0000004au,0x00050081u,0x00000006u,0x000000a9u,0x000000a7u,0x000000a8u,0x0004003du,
-    0x00000006u,0x000000aau,0x00000058u,0x00050081u,0x00000006u,0x000000abu,0x000000a9u,0x000000aau,
-    0x0004003du,0x00000006u,0x000000acu,0x00000066u,0x00050081u,0x00000006u,0x000000adu,0x000000abu,
-    0x000000acu,0x00050085u,0x00000006u,0x000000aeu,0x000000adu,0x0000008bu,0x0007000cu,0x00000006u,
-    0x000000b0u,0x00000001u,0x00000028u,0x000000aeu,0x000000afu,0x0003003eu,0x000000a6u,0x000000b0u,
-    0x0004003du,0x00000007u,0x000000b1u,0x00000096u,0x00050041u,0x00000031u,0x000000b3u,0x00000096u,
-    0x000000b2u,0x0004003du,0x00000006u,0x000000b4u,0x000000b3u,0x0006000cu,0x00000006u,0x000000b5u,
-    0x00000001u,0x00000004u,0x000000b4u,0x00050041u,0x00000031u,0x000000b7u,0x00000096u,0x000000b6u,
-    0x0004003du,0x00000006u,0x000000b8u,0x000000b7u,0x0006000cu,0x00000006u,0x000000b9u,0x00000001u,
-    0x00000004u,0x000000b8u,0x0007000cu,0x00000006u,0x000000bau,0x00000001u,0x00000025u,0x000000b5u,
-    0x000000b9u,0x0004003du,0x00000006u,0x000000bbu,0x000000a6u,0x00050081u,0x00000006u,0x000000bcu,
-    0x000000bau,0x000000bbu,0x00050050u,0x00000007u,0x000000bdu,0x000000bcu,0x000000bcu,0x00050088u,
-    0x00000007u,0x000000beu,0x000000b1u,0x000000bdu,0x0008000cu,0x00000007u,0x000000c3u,0x00000001u,
-    0x0000002bu,0x000000beu,0x000000c0u,0x000000c2u,0x0004003du,0x00000007u,0x000000c4u,0x0000000eu,
-    0x00050085u,0x00000007u,0x000000c5u,0x000000c3u,0x000000c4u,0x0003003eu,0x00000096u,0x000000c5u,
-    0x0004003du,0x00000015u,0x000000c9u,0x00000017u,0x00050080u,0x00000015u,0x000000cau,0x000000c9u,
-    0x00000019u,0x00040053u,0x00000015u,0x000000cbu,0x000000cau,0x00050041u,0x0000001cu,0x000000ccu,
-    0x00000014u,0x000000cbu,0x0004003du,0x00000011u,0x000000cdu,0x000000ccu,0x0004003du,0x00000007u,
-    0x000000ceu,0x0000000bu,0x0004003du,0x00000007u,0x000000cfu,0x00000096u,0x00050050u,0x00000007u,
-    0x000000d1u,0x000000d0u,0x000000d0u,0x00050088u,0x00000007u,0x000000d2u,0x000000cfu,0x000000d1u,
-    0x00050083u,0x00000007u,0x000000d3u,0x000000ceu,0x000000d2u,0x00070058u,0x00000009u,0x000000d4u,
-    0x000000cdu,0x000000d3u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x000000d5u,0x000000d4u,
-    0x000000d4u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000015u,0x000000d6u,0x00000017u,
-    0x00050080u,0x00000015u,0x000000d7u,0x000000d6u,0x00000019u,0x00040053u,0x00000015u,0x000000d8u,
-    0x000000d7u,0x00050041u,0x0000001cu,0x000000d9u,0x00000014u,0x000000d8u,0x0004003du,0x00000011u,
-    0x000000dau,0x000000d9u,0x0004003du,0x00000007u,0x000000dbu,0x0000000bu,0x0004003du,0x00000007u,
-    0x000000dcu,0x00000096u,0x00050050u,0x00000007u,0x000000ddu,0x000000d0u,0x000000d0u,0x00050088u,
-    0x00000007u,0x000000deu,0x000000dcu,0x000000ddu,0x00050081u,0x00000007u,0x000000dfu,0x000000dbu,
-    0x000000deu,0x00070058u,0x00000009u,0x000000e0u,0x000000dau,0x000000dfu,0x00000002u,0x0000002fu,
-    0x0008004fu,0x00000033u,0x000000e1u,0x000000e0u,0x000000e0u,0x00000000u,0x00000001u,0x00000002u,
-    0x00050081u,0x00000033u,0x000000e2u,0x000000d5u,0x000000e1u,0x0005008eu,0x00000033u,0x000000e3u,
-    0x000000e2u,0x000000c8u,0x0003003eu,0x000000c7u,0x000000e3u,0x0004003du,0x00000033u,0x000000e5u,
-    0x000000c7u,0x0005008eu,0x00000033u,0x000000e6u,0x000000e5u,0x000000c8u,0x0004003du,0x00000015u,
-    0x000000e8u,0x00000017u,0x00050080u,0x00000015u,0x000000e9u,0x000000e8u,0x00000019u,0x00040053u,
-    0x00000015u,0x000000eau,0x000000e9u,0x00050041u,0x0000001cu,0x000000ebu,0x00000014u,0x000000eau,
-    0x0004003du,0x00000011u,0x000000ecu,0x000000ebu,0x0004003du,0x00000007u,0x000000edu,0x0000000bu,
-    0x0004003du,0x00000007u,0x000000eeu,0x00000096u,0x0005008eu,0x00000007u,0x000000efu,0x000000eeu,
-    0x000000c8u,0x00050083u,0x00000007u,0x000000f0u,0x000000edu,0x000000efu,0x00070058u,0x00000009u,
-    0x000000f1u,0x000000ecu,0x000000f0u,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x000000f2u,
-    0x000000f1u,0x000000f1u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000015u,0x000000f3u,
-    0x00000017u,0x00050080u,0x00000015u,0x000000f4u,0x000000f3u,0x00000019u,0x00040053u,0x00000015u,
-    0x000000f5u,0x000000f4u,0x00050041u,0x0000001cu,0x000000f6u,0x00000014u,0x000000f5u,0x0004003du,
-    0x00000011u,0x000000f7u,0x000000f6u,0x0004003du,0x00000007u,0x000000f8u,0x0000000bu,0x0004003du,
-    0x00000007u,0x000000f9u,0x00000096u,0x0005008eu,0x00000007u,0x000000fau,0x000000f9u,0x000000c8u,
-    0x00050081u,0x00000007u,0x000000fbu,0x000000f8u,0x000000fau,0x00070058u,0x00000009u,0x000000fcu,
-    0x000000f7u,0x000000fbu,0x00000002u,0x0000002fu,0x0008004fu,0x00000033u,0x000000fdu,0x000000fcu,
-    0x000000fcu,0x00000000u,0x00000001u,0x00000002u,0x00050081u,0x00000033u,0x000000feu,0x000000f2u,
-    0x000000fdu,0x0005008eu,0x00000033u,0x000000ffu,0x000000feu,0x000000e7u,0x00050081u,0x00000033u,
-    0x00000100u,0x000000e6u,0x000000ffu,0x0003003eu,0x000000e4u,0x00000100u,0x0004003du,0x00000033u,
-    0x00000102u,0x000000e4u,0x00050094u,0x00000006u,0x00000103u,0x00000102u,0x00000039u,0x0003003eu,
-    0x00000101u,0x00000103u,0x0004003du,0x00000006u,0x00000104u,0x00000101u,0x0004003du,0x00000006u,
-    0x00000105u,0x00000074u,0x000500b8u,0x00000090u,0x00000106u,0x00000104u,0x00000105u,0x0004003du,
-    0x00000006u,0x00000107u,0x00000101u,0x0004003du,0x00000006u,0x00000108u,0x0000007eu,0x000500bau,
-    0x00000090u,0x00000109u,0x00000107u,0x00000108u,0x000500a6u,0x00000090u,0x0000010au,0x00000106u,
-    0x00000109u,0x0004003du,0x00000033u,0x0000010bu,0x000000c7u,0x0004003du,0x00000033u,0x0000010cu,
-    0x000000e4u,0x000600a9u,0x00000033u,0x0000010du,0x0000010au,0x0000010bu,0x0000010cu,0x00050041u,
-    0x00000031u,0x0000010fu,0x00000028u,0x0000010eu,0x0004003du,0x00000006u,0x00000110u,0x0000010fu,
-    0x00050051u,0x00000006u,0x00000111u,0x0000010du,0x00000000u,0x00050051u,0x00000006u,0x00000112u,
-    0x0000010du,0x00000001u,0x00050051u,0x00000006u,0x00000113u,0x0000010du,0x00000002u,0x00070050u,
-    0x00000009u,0x00000114u,0x00000111u,0x00000112u,0x00000113u,0x00000110u,0x000200feu,0x00000114u,
-    0x00010038u,
-};
-
-constexpr std::uint32_t vulkanVertexSPIRV[]={
-    0x07230203u,0x00010000u,0x0008000bu,0x00000463u,0x00000000u,0x00020011u,0x00000001u,0x0006000bu,
-    0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,0x00000000u,0x00000001u,
-    0x0011000fu,0x00000000u,0x00000004u,0x6e69616du,0x00000000u,0x00000279u,0x00000288u,0x000003a4u,
-    0x000003d9u,0x00000427u,0x00000433u,0x00000435u,0x0000043bu,0x00000449u,0x00000453u,0x0000045bu,
-    0x00000460u,0x00030003u,0x00000002u,0x000001c2u,0x00040005u,0x00000004u,0x6e69616du,0x00000000u,
-    0x00090005u,0x0000000cu,0x6974616eu,0x6f436576u,0x69666665u,0x6e656963u,0x31752874u,0x3b31753bu,
-    0x00000000u,0x00050005u,0x0000000au,0x6574616du,0x6c616972u,0x00000000u,0x00040005u,0x0000000bu,
-    0x65646e69u,0x00000078u,0x000b0005u,0x00000015u,0x6974616eu,0x70536576u,0x6c756365u,0x65527261u,
-    0x6e6f7073u,0x75286573u,0x31663b31u,0x3b31623bu,0x00000000u,0x00050005u,0x00000012u,0x6574616du,
-    0x6c616972u,0x00000000u,0x00040005u,0x00000013u,0x65736162u,0x00000000u,0x00060005u,0x00000014u,
-    0x68706c61u,0x74614d61u,0x61697265u,0x0000006cu,0x000a0005u,0x0000001du,0x6974616eu,0x65526576u,
-    0x63656c66u,0x6e6f6974u,0x3b317528u,0x3b336676u,0x3b336676u,0x00000000u,0x00040005u,0x0000001au,
-    0x64616873u,0x00676e69u,0x00050005u,0x0000001bu,0x69736f70u,0x6e6f6974u,0x00000000u,0x00040005u,
-    0x0000001cu,0x6d726f6eu,0x00006c61u,0x000d0005u,0x00000029u,0x6974616eu,0x694c6576u,0x6c6f4374u,
-    0x7528726fu,0x31753b31u,0x3b31753bu,0x3b336676u,0x3b336676u,0x3b336676u,0x3b336676u,0x003b3162u,
-    0x00040005u,0x00000021u,0x64616873u,0x00676e69u,0x00050005u,0x00000022u,0x6574616du,0x6c616972u,
-    0x00000000u,0x00040005u,0x00000023u,0x67616c66u,0x00000073u,0x00050005u,0x00000024u,0x69736f70u,
-    0x6e6f6974u,0x00000000u,0x00040005u,0x00000025u,0x6d726f6eu,0x00006c61u,0x00060005u,0x00000026u,
-    0x68747561u,0x6465726fu,0x6f6c6f43u,0x00000072u,0x00070005u,0x00000027u,0x70657270u,0x64657261u,
-    0x6c666552u,0x69746365u,0x00006e6fu,0x00060005u,0x00000028u,0x52736168u,0x656c6665u,0x6f697463u,
-    0x0000006eu,0x000a0005u,0x00000032u,0x6974616eu,0x68536576u,0x28656461u,0x763b3175u,0x763b3366u,
-    0x763b3366u,0x763b3366u,0x003b3466u,0x00040005u,0x0000002du,0x64616873u,0x00676e69u,0x00050005u,
-    0x0000002eu,0x69736f70u,0x6e6f6974u,0x00000000u,0x00040005u,0x0000002fu,0x6d726f6eu,0x00006c61u,
-    0x00060005u,0x00000030u,0x64616873u,0x65546465u,0x72757478u,0x00000065u,0x00050005u,0x00000031u,
-    0x64616873u,0x6f436465u,0x00726f6cu,0x00060005u,0x00000035u,0x6974614eu,0x72466576u,0x44656d61u,
-    0x00617461u,0x00050006u,0x00000035u,0x00000000u,0x756c6176u,0x00007365u,0x00050005u,0x00000037u,
-    0x6d617266u,0x74614465u,0x00000061u,0x00040005u,0x00000046u,0x696d696cu,0x00646574u,0x00040005u,
-    0x00000049u,0x61726170u,0x0000006du,0x00040005u,0x0000004bu,0x61726170u,0x0000006du,0x00040005u,
-    0x0000005fu,0x6c616373u,0x00006465u,0x00040005u,0x00000064u,0x65646e69u,0x00000078u,0x00050005u,
-    0x00000069u,0x63617266u,0x6e6f6974u,0x00000000u,0x00040005u,0x0000006eu,0x73726966u,0x00000074u,
-    0x00040005u,0x00000076u,0x65776f6cu,0x00000072u,0x00040005u,0x0000007fu,0x7478656eu,0x00000000u,
-    0x00040005u,0x00000083u,0x65707075u,0x00000072u,0x00040005u,0x0000008cu,0x756c6176u,0x00000065u,
-    0x00040005u,0x00000096u,0x756c6176u,0x00000065u,0x00040005u,0x0000009au,0x61726170u,0x0000006du,
-    0x00040005u,0x0000009cu,0x61726170u,0x0000006du,0x00040005u,0x000000a2u,0x61726170u,0x0000006du,
-    0x00040005u,0x000000a4u,0x61726170u,0x0000006du,0x00050005u,0x000000abu,0x63697774u,0x746f4465u,
-    0x00000000u,0x00040005u,0x000000acu,0x73697861u,0x00000000u,0x00050005u,0x000000b5u,0x616c6572u,
-    0x65766974u,0x00000000u,0x00040005u,0x000000d6u,0x61757173u,0x00646572u,0x00040005u,0x000000d7u,
-    0x73697861u,0x00000000u,0x00050005u,0x000000dfu,0x6c666572u,0x69746365u,0x00006e6fu,0x00060005u,
-    0x000000f6u,0x65766e69u,0x4c657372u,0x74676e65u,0x00000068u,0x00040005u,0x00000101u,0x73697861u,
-    0x00000000u,0x00060005u,0x00000115u,0x6574616du,0x6c616972u,0x68706c41u,0x00000061u,0x00050005u,
-    0x00000119u,0x53626772u,0x75636570u,0x0072616cu,0x00040005u,0x0000011bu,0x61726170u,0x0000006du,
-    0x00040005u,0x0000011du,0x61726170u,0x0000006du,0x00040005u,0x00000124u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000126u,0x61726170u,0x0000006du,0x00040005u,0x0000012eu,0x61726170u,0x0000006du,
-    0x00040005u,0x00000130u,0x61726170u,0x0000006du,0x00050005u,0x00000134u,0x5374696cu,0x75636570u,
-    0x0072616cu,0x00040005u,0x00000143u,0x61726170u,0x0000006du,0x00040005u,0x00000145u,0x61726170u,
-    0x0000006du,0x00060005u,0x0000014bu,0x68706c61u,0x65705361u,0x616c7563u,0x00000072u,0x00040005u,
-    0x00000152u,0x61726170u,0x0000006du,0x00040005u,0x00000154u,0x61726170u,0x0000006du,0x00050005u,
-    0x00000158u,0x6c666572u,0x69746365u,0x00006e6fu,0x00040005u,0x00000165u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000167u,0x61726170u,0x0000006du,0x00040005u,0x00000169u,0x61726170u,0x0000006du,
-    0x00050005u,0x0000016du,0x7074756fu,0x6f437475u,0x00726f6cu,0x00040005u,0x00000178u,0x66666964u,
-    0x00657375u,0x00050005u,0x00000179u,0x63657073u,0x72616c75u,0x00000000u,0x00040005u,0x0000017au,
-    0x6867696cu,0x00000074u,0x00050005u,0x00000182u,0x6d726f6eu,0x6f446c61u,0x00000074u,0x00040005u,
-    0x00000183u,0x73697861u,0x00000000u,0x00060005u,0x000001a1u,0x6c666572u,0x69746365u,0x6f446e6fu,
-    0x00000074u,0x00040005u,0x000001a2u,0x73697861u,0x00000000u,0x00040005u,0x000001bau,0x61726170u,
-    0x0000006du,0x00040005u,0x000001bcu,0x61726170u,0x0000006du,0x00040005u,0x000001beu,0x61726170u,
-    0x0000006du,0x00040005u,0x000001c4u,0x73697861u,0x00000000u,0x00040005u,0x000001ccu,0x756c6176u,
-    0x00000065u,0x00040005u,0x000001d2u,0x6867696cu,0x00000074u,0x00040005u,0x000001e9u,0x6867696cu,
-    0x00000074u,0x00050005u,0x00000205u,0x68747561u,0x6465726fu,0x00000000u,0x00040005u,0x0000020fu,
-    0x61726170u,0x0000006du,0x00040005u,0x00000211u,0x61726170u,0x0000006du,0x00060005u,0x00000224u,
-    0x6c666572u,0x69746365u,0x6f446e6fu,0x00000074u,0x00040005u,0x00000228u,0x73697861u,0x00000000u,
-    0x00060005u,0x0000023eu,0x63657073u,0x72616c75u,0x68706c41u,0x00000061u,0x00040005u,0x00000244u,
-    0x61726170u,0x0000006du,0x00040005u,0x00000246u,0x61726170u,0x0000006du,0x00040005u,0x00000248u,
-    0x61726170u,0x0000006du,0x00040005u,0x0000024cu,0x68706c61u,0x00000061u,0x00040005u,0x0000024eu,
-    0x61726170u,0x0000006du,0x00040005u,0x00000250u,0x61726170u,0x0000006du,0x00040005u,0x00000252u,
-    0x61726170u,0x0000006du,0x00040005u,0x00000254u,0x61726170u,0x0000006du,0x00040005u,0x00000262u,
-    0x67616c66u,0x00000073u,0x00040005u,0x00000267u,0x65646f6du,0x00000000u,0x00050005u,0x0000026cu,
-    0x6574616du,0x6c616972u,0x00000000u,0x00050005u,0x00000271u,0x61726170u,0x6574656du,0x00007372u,
-    0x00050005u,0x00000277u,0x726f6f63u,0x616e6964u,0x00736574u,0x00060005u,0x00000279u,0x74726576u,
-    0x65547865u,0x72757478u,0x00000065u,0x00040005u,0x00000286u,0x75736572u,0x0000746cu,0x00050005u,
-    0x00000288u,0x74726576u,0x6f437865u,0x00726f6cu,0x00050005u,0x00000296u,0x6c666572u,0x69746365u,
-    0x00006e6fu,0x00040005u,0x00000297u,0x61726170u,0x0000006du,0x00040005u,0x00000299u,0x61726170u,
-    0x0000006du,0x00040005u,0x0000029bu,0x61726170u,0x0000006du,0x00040005u,0x0000029eu,0x73697861u,
-    0x00000000u,0x00040005u,0x000002a6u,0x6e676973u,0x00000000u,0x00040005u,0x000002abu,0x7070616du,
-    0x00006465u,0x00030005u,0x000002dau,0x0000007au,0x00040005u,0x000002deu,0x61757173u,0x00646572u,
-    0x00060005u,0x000002efu,0x65687073u,0x6e496572u,0x73726576u,0x00000065u,0x00040005u,0x00000313u,
-    0x61726170u,0x0000006du,0x00040005u,0x00000315u,0x61726170u,0x0000006du,0x00040005u,0x00000317u,
-    0x61726170u,0x0000006du,0x00040005u,0x00000319u,0x61726170u,0x0000006du,0x00040005u,0x0000031bu,
-    0x61726170u,0x0000006du,0x00040005u,0x0000031du,0x61726170u,0x0000006du,0x00040005u,0x00000320u,
-    0x61726170u,0x0000006du,0x00040005u,0x00000322u,0x61726170u,0x0000006du,0x00040005u,0x0000032bu,
-    0x68706c61u,0x00000061u,0x00040005u,0x0000032du,0x61726170u,0x0000006du,0x00040005u,0x0000032fu,
-    0x61726170u,0x0000006du,0x00040005u,0x00000332u,0x61726170u,0x0000006du,0x00040005u,0x00000334u,
-    0x61726170u,0x0000006du,0x00060005u,0x0000033bu,0x65746e69u,0x41726567u,0x6168706cu,0x00000000u,
-    0x00040005u,0x00000369u,0x61726170u,0x0000006du,0x00040005u,0x0000036bu,0x61726170u,0x0000006du,
-    0x00040005u,0x0000036du,0x61726170u,0x0000006du,0x00040005u,0x0000036fu,0x61726170u,0x0000006du,
-    0x00040005u,0x00000371u,0x61726170u,0x0000006du,0x00040005u,0x00000373u,0x61726170u,0x0000006du,
-    0x00040005u,0x00000376u,0x61726170u,0x0000006du,0x00040005u,0x00000377u,0x61726170u,0x0000006du,
-    0x00050005u,0x00000383u,0x65646f6du,0x436f546cu,0x0070696cu,0x00080005u,0x00000384u,0x6974614eu,
-    0x72446576u,0x61507761u,0x656d6172u,0x73726574u,0x00000000u,0x00070006u,0x00000384u,0x00000000u,
-    0x74786574u,0x46657275u,0x74636e75u,0x006e6f69u,0x00060006u,0x00000384u,0x00000001u,0x68706c61u,
-    0x73655461u,0x00000074u,0x00060006u,0x00000384u,0x00000002u,0x53646f6cu,0x656c6163u,0x00000000u,
-    0x00070006u,0x00000384u,0x00000003u,0x696e696du,0x61636966u,0x6e6f6974u,0x00000000u,0x00080006u,
-    0x00000384u,0x00000004u,0x6974616eu,0x6f4d6576u,0x546c6564u,0x696c436fu,0x00000070u,0x00080006u,
-    0x00000384u,0x00000005u,0x6974616eu,0x6c436576u,0x614d7069u,0x6e697070u,0x00000067u,0x00080006u,
-    0x00000384u,0x00000006u,0x6974616eu,0x72546576u,0x66736e61u,0x4d6d726fu,0x0065646fu,0x00080006u,
-    0x00000384u,0x00000007u,0x6974616eu,0x65546576u,0x72757478u,0x63535165u,0x00656c61u,0x00080006u,
-    0x00000384u,0x00000008u,0x6974616eu,0x68536576u,0x6e696461u,0x646e4967u,0x00007865u,0x00040005u,
-    0x00000386u,0x6974616eu,0x00006576u,0x00050005u,0x0000038bu,0x70696c63u,0x7070614du,0x00676e69u,
-    0x00060005u,0x00000390u,0x74786574u,0x51657275u,0x6c616353u,0x00000065u,0x00040005u,0x00000395u,
-    0x64616873u,0x00676e69u,0x00040005u,0x000003a2u,0x73726966u,0x00000074u,0x00070005u,0x000003a4u,
-    0x495f6c67u,0x6174736eu,0x4965636eu,0x7865646eu,0x00000000u,0x00060005u,0x000003d8u,0x61636f6cu,
-    0x736f506cu,0x6f697469u,0x0000006eu,0x00060005u,0x000003d9u,0x74726576u,0x6f507865u,0x69746973u,
-    0x00006e6fu,0x00050005u,0x000003f2u,0x6a6f7270u,0x65746365u,0x00000064u,0x00060005u,0x00000425u,
-    0x505f6c67u,0x65567265u,0x78657472u,0x00000000u,0x00060006u,0x00000425u,0x00000000u,0x505f6c67u,
-    0x7469736fu,0x006e6f69u,0x00070006u,0x00000425u,0x00000001u,0x505f6c67u,0x746e696fu,0x657a6953u,
-    0x00000000u,0x00070006u,0x00000425u,0x00000002u,0x435f6c67u,0x4470696cu,0x61747369u,0x0065636eu,
-    0x00070006u,0x00000425u,0x00000003u,0x435f6c67u,0x446c6c75u,0x61747369u,0x0065636eu,0x00030005u,
-    0x00000427u,0x00000000u,0x00030005u,0x00000433u,0x00717675u,0x00040005u,0x00000435u,0x6f6c6f63u,
-    0x00000072u,0x00060005u,0x0000043bu,0x74726576u,0x6f4e7865u,0x6c616d72u,0x00000000u,0x00040005u,
-    0x0000043cu,0x61726170u,0x0000006du,0x00040005u,0x0000043eu,0x61726170u,0x0000006du,0x00040005u,
-    0x00000441u,0x61726170u,0x0000006du,0x00040005u,0x00000443u,0x61726170u,0x0000006du,0x00040005u,
-    0x00000444u,0x61726170u,0x0000006du,0x00060005u,0x00000449u,0x50646f6cu,0x6d617261u,0x72657465u,
-    0x00000073u,0x00050005u,0x00000453u,0x74726576u,0x6f4c7865u,0x00000064u,0x00070005u,0x0000045bu,
-    0x70796c67u,0x756f4268u,0x4973646eu,0x7865646eu,0x00000000u,0x00070005u,0x00000460u,0x74726576u,
-    0x6c477865u,0x42687079u,0x646e756fu,0x00000073u,0x00040047u,0x00000034u,0x00000006u,0x00000010u,
-    0x00030047u,0x00000035u,0x00000003u,0x00040048u,0x00000035u,0x00000000u,0x00000018u,0x00050048u,
-    0x00000035u,0x00000000u,0x00000023u,0x00000000u,0x00030047u,0x00000037u,0x00000018u,0x00040047u,
-    0x00000037u,0x00000021u,0x00000000u,0x00040047u,0x00000037u,0x00000022u,0x00000001u,0x00030047u,
-    0x00000061u,0x0000002au,0x00030047u,0x00000063u,0x0000002au,0x00030047u,0x0000006du,0x0000002au,
-    0x00030047u,0x00000091u,0x0000002au,0x00030047u,0x00000092u,0x0000002au,0x00030047u,0x00000093u,
-    0x0000002au,0x00030047u,0x000000a7u,0x0000002au,0x00030047u,0x000000bfu,0x0000002au,0x00030047u,
-    0x000000c8u,0x0000002au,0x00030047u,0x000000c9u,0x0000002au,0x00030047u,0x000000d1u,0x0000002au,
-    0x00030047u,0x000000d2u,0x0000002au,0x00030047u,0x000000e8u,0x0000002au,0x00030047u,0x000000e9u,
-    0x0000002au,0x00030047u,0x000000f2u,0x0000002au,0x00030047u,0x000000f3u,0x0000002au,0x00030047u,
-    0x000000feu,0x0000002au,0x00030047u,0x0000010eu,0x0000002au,0x00030047u,0x00000196u,0x0000002au,
-    0x00030047u,0x00000197u,0x0000002au,0x00030047u,0x000001b5u,0x0000002au,0x00030047u,0x000001b6u,
-    0x0000002au,0x00030047u,0x000001e5u,0x0000002au,0x00030047u,0x000001e6u,0x0000002au,0x00030047u,
-    0x000001fdu,0x0000002au,0x00030047u,0x000001feu,0x0000002au,0x00030047u,0x0000020au,0x0000002au,
-    0x00030047u,0x0000020eu,0x0000002au,0x00030047u,0x00000213u,0x0000002au,0x00030047u,0x00000214u,
-    0x0000002au,0x00030047u,0x00000215u,0x0000002au,0x00030047u,0x0000021bu,0x0000002au,0x00030047u,
-    0x0000023au,0x0000002au,0x00030047u,0x0000023bu,0x0000002au,0x00030047u,0x00000257u,0x0000002au,
-    0x00030047u,0x00000258u,0x0000002au,0x00030047u,0x0000025du,0x0000002au,0x00040047u,0x00000279u,
-    0x0000001eu,0x00000001u,0x00030047u,0x0000027fu,0x0000002au,0x00040047u,0x00000288u,0x0000001eu,
-    0x00000002u,0x00030047u,0x000002b3u,0x0000002au,0x00030047u,0x000002b6u,0x0000002au,0x00030047u,
-    0x000002c2u,0x0000002au,0x00030047u,0x000002c5u,0x0000002au,0x00030047u,0x000002c6u,0x0000002au,
-    0x00030047u,0x000002d2u,0x0000002au,0x00030047u,0x000002d5u,0x0000002au,0x00030047u,0x000002d6u,
-    0x0000002au,0x00030047u,0x000002d9u,0x0000002au,0x00030047u,0x000002ddu,0x0000002au,0x00030047u,
-    0x000002e3u,0x0000002au,0x00030047u,0x000002e8u,0x0000002au,0x00030047u,0x000002e9u,0x0000002au,
-    0x00030047u,0x000002edu,0x0000002au,0x00030047u,0x000002eeu,0x0000002au,0x00030047u,0x000002f7u,
-    0x0000002au,0x00030047u,0x000002feu,0x0000002au,0x00030047u,0x000002ffu,0x0000002au,0x00030047u,
-    0x00000300u,0x0000002au,0x00030047u,0x00000304u,0x0000002au,0x00030047u,0x00000305u,0x0000002au,
-    0x00030047u,0x00000306u,0x0000002au,0x00030047u,0x00000338u,0x0000002au,0x00030047u,0x00000339u,
-    0x0000002au,0x00030047u,0x00000355u,0x0000002au,0x00030047u,0x0000035fu,0x0000002au,0x00030047u,
-    0x0000037du,0x0000002au,0x00030047u,0x00000384u,0x00000002u,0x00050048u,0x00000384u,0x00000000u,
-    0x00000023u,0x00000000u,0x00050048u,0x00000384u,0x00000001u,0x00000023u,0x00000004u,0x00050048u,
-    0x00000384u,0x00000002u,0x00000023u,0x00000008u,0x00050048u,0x00000384u,0x00000003u,0x00000023u,
-    0x0000000cu,0x00040048u,0x00000384u,0x00000004u,0x00000005u,0x00050048u,0x00000384u,0x00000004u,
-    0x00000007u,0x00000010u,0x00050048u,0x00000384u,0x00000004u,0x00000023u,0x00000010u,0x00050048u,
-    0x00000384u,0x00000005u,0x00000023u,0x00000050u,0x00050048u,0x00000384u,0x00000006u,0x00000023u,
-    0x00000060u,0x00050048u,0x00000384u,0x00000007u,0x00000023u,0x00000064u,0x00050048u,0x00000384u,
-    0x00000008u,0x00000023u,0x00000068u,0x00040047u,0x000003a4u,0x0000000bu,0x0000002bu,0x00040047u,
-    0x000003d9u,0x0000001eu,0x00000000u,0x00030047u,0x000003e6u,0x0000002au,0x00030047u,0x000003f7u,
-    0x0000002au,0x00030047u,0x000003fdu,0x0000002au,0x00030047u,0x000003feu,0x0000002au,0x00030047u,
-    0x00000404u,0x0000002au,0x00030047u,0x00000405u,0x0000002au,0x00030047u,0x0000040cu,0x0000002au,
-    0x00030047u,0x0000040du,0x0000002au,0x00030047u,0x00000412u,0x0000002au,0x00030047u,0x00000413u,
-    0x0000002au,0x00030047u,0x00000419u,0x0000002au,0x00030047u,0x0000041eu,0x0000002au,0x00030047u,
-    0x0000041fu,0x0000002au,0x00030047u,0x00000425u,0x00000002u,0x00050048u,0x00000425u,0x00000000u,
-    0x0000000bu,0x00000000u,0x00040048u,0x00000425u,0x00000000u,0x00000012u,0x00050048u,0x00000425u,
-    0x00000001u,0x0000000bu,0x00000001u,0x00050048u,0x00000425u,0x00000002u,0x0000000bu,0x00000003u,
-    0x00050048u,0x00000425u,0x00000003u,0x0000000bu,0x00000004u,0x00040047u,0x00000433u,0x0000001eu,
-    0x00000000u,0x00040047u,0x00000435u,0x0000001eu,0x00000001u,0x00040047u,0x0000043bu,0x0000001eu,
-    0x00000005u,0x00030047u,0x00000449u,0x0000000eu,0x00040047u,0x00000449u,0x0000001eu,0x00000002u,
-    0x00040047u,0x00000453u,0x0000001eu,0x00000003u,0x00030047u,0x0000045bu,0x0000000eu,0x00040047u,
-    0x0000045bu,0x0000001eu,0x00000003u,0x00040047u,0x00000460u,0x0000001eu,0x00000004u,0x00020013u,
-    0x00000002u,0x00030021u,0x00000003u,0x00000002u,0x00040015u,0x00000006u,0x00000020u,0x00000000u,
-    0x00040020u,0x00000007u,0x00000007u,0x00000006u,0x00030016u,0x00000008u,0x00000020u,0x00050021u,
-    0x00000009u,0x00000008u,0x00000007u,0x00000007u,0x00040020u,0x0000000eu,0x00000007u,0x00000008u,
-    0x00020014u,0x0000000fu,0x00040020u,0x00000010u,0x00000007u,0x0000000fu,0x00060021u,0x00000011u,
-    0x00000008u,0x00000007u,0x0000000eu,0x00000010u,0x00040017u,0x00000017u,0x00000008u,0x00000003u,
-    0x00040020u,0x00000018u,0x00000007u,0x00000017u,0x00060021u,0x00000019u,0x00000017u,0x00000007u,
-    0x00000018u,0x00000018u,0x00040017u,0x0000001fu,0x00000008u,0x00000004u,0x000b0021u,0x00000020u,
-    0x0000001fu,0x00000007u,0x00000007u,0x00000007u,0x00000018u,0x00000018u,0x00000018u,0x00000018u,
-    0x00000010u,0x00040020u,0x0000002bu,0x00000007u,0x0000001fu,0x00080021u,0x0000002cu,0x00000002u,
-    0x00000007u,0x00000018u,0x00000018u,0x00000018u,0x0000002bu,0x0003001du,0x00000034u,0x0000001fu,
-    0x0003001eu,0x00000035u,0x00000034u,0x00040020u,0x00000036u,0x00000002u,0x00000035u,0x0004003bu,
-    0x00000036u,0x00000037u,0x00000002u,0x00040015u,0x00000038u,0x00000020u,0x00000001u,0x0004002bu,
-    0x00000038u,0x00000039u,0x00000000u,0x0004002bu,0x00000006u,0x0000003cu,0x00000004u,0x00040020u,
-    0x00000041u,0x00000002u,0x00000008u,0x0004002bu,0x00000006u,0x00000048u,0x00000002u,0x0004002bu,
-    0x00000006u,0x00000050u,0x00000000u,0x0004002bu,0x00000008u,0x00000053u,0x00000000u,0x0004002bu,
-    0x00000008u,0x00000056u,0x3dcccccdu,0x0004002bu,0x00000008u,0x0000005au,0x3f800000u,0x0004002bu,
-    0x00000008u,0x00000062u,0x448e38e4u,0x0004002bu,0x00000006u,0x00000067u,0x000003ffu,0x0004002bu,
-    0x00000006u,0x00000070u,0x00000005u,0x0004002bu,0x00000006u,0x00000073u,0x00000101u,0x0004002bu,
-    0x00000006u,0x00000081u,0x00000001u,0x0004002bu,0x00000006u,0x00000098u,0x0000000du,0x0004002bu,
-    0x00000006u,0x000000a0u,0x0000000cu,0x0004002bu,0x00000006u,0x000000b3u,0x00000003u,0x0004002bu,
-    0x00000038u,0x000000d4u,0x00000001u,0x0004002bu,0x00000006u,0x0000011au,0x00000008u,0x0004002bu,
-    0x00000006u,0x00000123u,0x00000009u,0x0004002bu,0x00000006u,0x0000012du,0x0000000au,0x0004002bu,
-    0x00000006u,0x00000136u,0x00000080u,0x0004002bu,0x00000006u,0x00000142u,0x0000000fu,0x0004002bu,
-    0x00000006u,0x0000014du,0x00000040u,0x0006002cu,0x00000017u,0x00000159u,0x00000053u,0x00000053u,
-    0x00000053u,0x0004002bu,0x00000006u,0x000001f3u,0x00000010u,0x0004002bu,0x00000008u,0x00000209u,
-    0x43000000u,0x0004002bu,0x00000008u,0x0000020du,0x437f0000u,0x00030029u,0x0000000fu,0x00000243u,
-    0x0004002bu,0x00000006u,0x0000024du,0x0000000eu,0x00040020u,0x00000274u,0x00000002u,0x0000001fu,
-    0x00040020u,0x00000278u,0x00000001u,0x00000017u,0x0004003bu,0x00000278u,0x00000279u,0x00000001u,
-    0x00040017u,0x0000027au,0x00000008u,0x00000002u,0x00040020u,0x00000280u,0x00000001u,0x00000008u,
-    0x00040020u,0x00000287u,0x00000001u,0x0000001fu,0x0004003bu,0x00000287u,0x00000288u,0x00000001u,
-    0x0004002bu,0x00000008u,0x000002a9u,0xbf800000u,0x0004002bu,0x00000008u,0x000002fau,0x3f000000u,
-    0x0007002cu,0x0000001fu,0x00000308u,0x0000005au,0x0000005au,0x0000005au,0x0000005au,0x0004002bu,
-    0x00000006u,0x0000032cu,0x00000007u,0x0004002bu,0x00000006u,0x00000331u,0x0000000bu,0x00040020u,
-    0x0000033au,0x00000007u,0x00000038u,0x0004002bu,0x00000008u,0x0000033du,0x4f000000u,0x0004002bu,
-    0x00000038u,0x00000342u,0x7fffffffu,0x0004002bu,0x00000008u,0x00000345u,0xcf000000u,0x0004002bu,
-    0x00000038u,0x0000034au,0x80000000u,0x0004002bu,0x00000006u,0x00000352u,0x000000ffu,0x0004002bu,
-    0x00000008u,0x0000035eu,0x3f008081u,0x0004002bu,0x00000006u,0x00000363u,0x000000c0u,0x0003002au,
-    0x0000000fu,0x00000368u,0x00040018u,0x00000381u,0x0000001fu,0x00000004u,0x00040020u,0x00000382u,
-    0x00000007u,0x00000381u,0x000b001eu,0x00000384u,0x00000038u,0x00000038u,0x00000008u,0x00000038u,
-    0x00000381u,0x0000001fu,0x00000038u,0x00000008u,0x00000006u,0x00040020u,0x00000385u,0x00000009u,
-    0x00000384u,0x0004003bu,0x00000385u,0x00000386u,0x00000009u,0x0004002bu,0x00000038u,0x00000387u,
-    0x00000004u,0x00040020u,0x00000388u,0x00000009u,0x00000381u,0x0004002bu,0x00000038u,0x0000038cu,
-    0x00000005u,0x00040020u,0x0000038du,0x00000009u,0x0000001fu,0x0004002bu,0x00000038u,0x00000391u,
-    0x00000007u,0x00040020u,0x00000392u,0x00000009u,0x00000008u,0x0004002bu,0x00000038u,0x00000396u,
-    0x00000008u,0x00040020u,0x00000397u,0x00000009u,0x00000006u,0x0004002bu,0x00000038u,0x0000039au,
-    0x00000006u,0x00040020u,0x0000039bu,0x00000009u,0x00000038u,0x0004002bu,0x00000038u,0x0000039eu,
-    0x00000002u,0x00040020u,0x000003a3u,0x00000001u,0x00000038u,0x0004003bu,0x000003a3u,0x000003a4u,
-    0x00000001u,0x0004003bu,0x00000287u,0x000003d9u,0x00000001u,0x0004002bu,0x00000038u,0x00000407u,
-    0x00000003u,0x0004001cu,0x00000424u,0x00000008u,0x00000081u,0x0006001eu,0x00000425u,0x0000001fu,
-    0x00000008u,0x00000424u,0x00000424u,0x00040020u,0x00000426u,0x00000003u,0x00000425u,0x0004003bu,
-    0x00000426u,0x00000427u,0x00000003u,0x00040017u,0x0000042du,0x0000000fu,0x00000004u,0x00040020u,
-    0x00000430u,0x00000003u,0x0000001fu,0x00040020u,0x00000432u,0x00000003u,0x00000017u,0x0004003bu,
-    0x00000432u,0x00000433u,0x00000003u,0x0004003bu,0x00000430u,0x00000435u,0x00000003u,0x0004003bu,
-    0x00000278u,0x0000043bu,0x00000001u,0x00040020u,0x00000448u,0x00000003u,0x0000027au,0x0004003bu,
-    0x00000448u,0x00000449u,0x00000003u,0x00040020u,0x00000452u,0x00000001u,0x0000027au,0x0004003bu,
-    0x00000452u,0x00000453u,0x00000001u,0x00040020u,0x0000045au,0x00000003u,0x00000006u,0x0004003bu,
-    0x0000045au,0x0000045bu,0x00000003u,0x00040020u,0x0000045fu,0x00000001u,0x00000006u,0x0004003bu,
-    0x0000045fu,0x00000460u,0x00000001u,0x00050036u,0x00000002u,0x00000004u,0x00000000u,0x00000003u,
-    0x000200f8u,0x00000005u,0x0004003bu,0x00000382u,0x00000383u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x0000038bu,0x00000007u,0x0004003bu,0x0000000eu,0x00000390u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000395u,0x00000007u,0x0004003bu,0x00000007u,0x000003a2u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x000003d8u,0x00000007u,0x0004003bu,0x0000002bu,0x000003f2u,0x00000007u,0x0004003bu,0x00000007u,
-    0x0000043cu,0x00000007u,0x0004003bu,0x00000018u,0x0000043eu,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000441u,0x00000007u,0x0004003bu,0x00000018u,0x00000443u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x00000444u,0x00000007u,0x0004003bu,0x0000000eu,0x0000044du,0x00000007u,0x00050041u,0x00000388u,
-    0x00000389u,0x00000386u,0x00000387u,0x0004003du,0x00000381u,0x0000038au,0x00000389u,0x0003003eu,
-    0x00000383u,0x0000038au,0x00050041u,0x0000038du,0x0000038eu,0x00000386u,0x0000038cu,0x0004003du,
-    0x0000001fu,0x0000038fu,0x0000038eu,0x0003003eu,0x0000038bu,0x0000038fu,0x00050041u,0x00000392u,
-    0x00000393u,0x00000386u,0x00000391u,0x0004003du,0x00000008u,0x00000394u,0x00000393u,0x0003003eu,
-    0x00000390u,0x00000394u,0x00050041u,0x00000397u,0x00000398u,0x00000386u,0x00000396u,0x0004003du,
-    0x00000006u,0x00000399u,0x00000398u,0x0003003eu,0x00000395u,0x00000399u,0x00050041u,0x0000039bu,
-    0x0000039cu,0x00000386u,0x0000039au,0x0004003du,0x00000038u,0x0000039du,0x0000039cu,0x000500aau,
-    0x0000000fu,0x0000039fu,0x0000039du,0x0000039eu,0x000300f7u,0x000003a1u,0x00000000u,0x000400fau,
-    0x0000039fu,0x000003a0u,0x000003a1u,0x000200f8u,0x000003a0u,0x0004003du,0x00000038u,0x000003a5u,
-    0x000003a4u,0x0004007cu,0x00000006u,0x000003a6u,0x000003a5u,0x0003003eu,0x000003a2u,0x000003a6u,
-    0x0004003du,0x00000006u,0x000003a7u,0x000003a2u,0x00060041u,0x00000274u,0x000003a8u,0x00000037u,
-    0x00000039u,0x000003a7u,0x0004003du,0x0000001fu,0x000003a9u,0x000003a8u,0x0004003du,0x00000006u,
-    0x000003aau,0x000003a2u,0x00050080u,0x00000006u,0x000003abu,0x000003aau,0x00000081u,0x00060041u,
-    0x00000274u,0x000003acu,0x00000037u,0x00000039u,0x000003abu,0x0004003du,0x0000001fu,0x000003adu,
-    0x000003acu,0x0004003du,0x00000006u,0x000003aeu,0x000003a2u,0x00050080u,0x00000006u,0x000003afu,
-    0x000003aeu,0x00000048u,0x00060041u,0x00000274u,0x000003b0u,0x00000037u,0x00000039u,0x000003afu,
-    0x0004003du,0x0000001fu,0x000003b1u,0x000003b0u,0x0004003du,0x00000006u,0x000003b2u,0x000003a2u,
-    0x00050080u,0x00000006u,0x000003b3u,0x000003b2u,0x000000b3u,0x00060041u,0x00000274u,0x000003b4u,
-    0x00000037u,0x00000039u,0x000003b3u,0x0004003du,0x0000001fu,0x000003b5u,0x000003b4u,0x00050051u,
-    0x00000008u,0x000003b6u,0x000003a9u,0x00000000u,0x00050051u,0x00000008u,0x000003b7u,0x000003a9u,
-    0x00000001u,0x00050051u,0x00000008u,0x000003b8u,0x000003a9u,0x00000002u,0x00050051u,0x00000008u,
-    0x000003b9u,0x000003a9u,0x00000003u,0x00050051u,0x00000008u,0x000003bau,0x000003adu,0x00000000u,
-    0x00050051u,0x00000008u,0x000003bbu,0x000003adu,0x00000001u,0x00050051u,0x00000008u,0x000003bcu,
-    0x000003adu,0x00000002u,0x00050051u,0x00000008u,0x000003bdu,0x000003adu,0x00000003u,0x00050051u,
-    0x00000008u,0x000003beu,0x000003b1u,0x00000000u,0x00050051u,0x00000008u,0x000003bfu,0x000003b1u,
-    0x00000001u,0x00050051u,0x00000008u,0x000003c0u,0x000003b1u,0x00000002u,0x00050051u,0x00000008u,
-    0x000003c1u,0x000003b1u,0x00000003u,0x00050051u,0x00000008u,0x000003c2u,0x000003b5u,0x00000000u,
-    0x00050051u,0x00000008u,0x000003c3u,0x000003b5u,0x00000001u,0x00050051u,0x00000008u,0x000003c4u,
-    0x000003b5u,0x00000002u,0x00050051u,0x00000008u,0x000003c5u,0x000003b5u,0x00000003u,0x00070050u,
-    0x0000001fu,0x000003c6u,0x000003b6u,0x000003b7u,0x000003b8u,0x000003b9u,0x00070050u,0x0000001fu,
-    0x000003c7u,0x000003bau,0x000003bbu,0x000003bcu,0x000003bdu,0x00070050u,0x0000001fu,0x000003c8u,
-    0x000003beu,0x000003bfu,0x000003c0u,0x000003c1u,0x00070050u,0x0000001fu,0x000003c9u,0x000003c2u,
-    0x000003c3u,0x000003c4u,0x000003c5u,0x00070050u,0x00000381u,0x000003cau,0x000003c6u,0x000003c7u,
-    0x000003c8u,0x000003c9u,0x0003003eu,0x00000383u,0x000003cau,0x0004003du,0x00000006u,0x000003cbu,
-    0x000003a2u,0x00050080u,0x00000006u,0x000003ccu,0x000003cbu,0x0000003cu,0x00060041u,0x00000274u,
-    0x000003cdu,0x00000037u,0x00000039u,0x000003ccu,0x0004003du,0x0000001fu,0x000003ceu,0x000003cdu,
-    0x0003003eu,0x0000038bu,0x000003ceu,0x0004003du,0x00000006u,0x000003cfu,0x000003a2u,0x00050080u,
-    0x00000006u,0x000003d0u,0x000003cfu,0x00000070u,0x00070041u,0x00000041u,0x000003d1u,0x00000037u,
-    0x00000039u,0x000003d0u,0x00000050u,0x0004003du,0x00000008u,0x000003d2u,0x000003d1u,0x0003003eu,
-    0x00000390u,0x000003d2u,0x0004003du,0x00000006u,0x000003d3u,0x000003a2u,0x00050080u,0x00000006u,
-    0x000003d4u,0x000003d3u,0x00000070u,0x00070041u,0x00000041u,0x000003d5u,0x00000037u,0x00000039u,
-    0x000003d4u,0x00000081u,0x0004003du,0x00000008u,0x000003d6u,0x000003d5u,0x0004007cu,0x00000006u,
-    0x000003d7u,0x000003d6u,0x0003003eu,0x00000395u,0x000003d7u,0x000200f9u,0x000003a1u,0x000200f8u,
-    0x000003a1u,0x0004003du,0x0000001fu,0x000003dau,0x000003d9u,0x0003003eu,0x000003d8u,0x000003dau,
-    0x0004003du,0x00000006u,0x000003dbu,0x00000395u,0x000500abu,0x0000000fu,0x000003dcu,0x000003dbu,
-    0x00000050u,0x000300f7u,0x000003deu,0x00000000u,0x000400fau,0x000003dcu,0x000003ddu,0x000003deu,
-    0x000200f8u,0x000003ddu,0x0004003du,0x0000001fu,0x000003dfu,0x000003d9u,0x0008004fu,0x00000017u,
-    0x000003e0u,0x000003dfu,0x000003dfu,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000006u,
-    0x000003e1u,0x00000395u,0x00050080u,0x00000006u,0x000003e2u,0x000003e1u,0x00000048u,0x00060041u,
-    0x00000274u,0x000003e3u,0x00000037u,0x00000039u,0x000003e2u,0x0004003du,0x0000001fu,0x000003e4u,
-    0x000003e3u,0x0008004fu,0x00000017u,0x000003e5u,0x000003e4u,0x000003e4u,0x00000000u,0x00000001u,
-    0x00000002u,0x00050081u,0x00000017u,0x000003e6u,0x000003e0u,0x000003e5u,0x00050041u,0x0000000eu,
-    0x000003e7u,0x000003d8u,0x00000050u,0x00050051u,0x00000008u,0x000003e8u,0x000003e6u,0x00000000u,
-    0x0003003eu,0x000003e7u,0x000003e8u,0x00050041u,0x0000000eu,0x000003e9u,0x000003d8u,0x00000081u,
-    0x00050051u,0x00000008u,0x000003eau,0x000003e6u,0x00000001u,0x0003003eu,0x000003e9u,0x000003eau,
-    0x00050041u,0x0000000eu,0x000003ebu,0x000003d8u,0x00000048u,0x00050051u,0x00000008u,0x000003ecu,
-    0x000003e6u,0x00000002u,0x0003003eu,0x000003ebu,0x000003ecu,0x0004003du,0x00000006u,0x000003edu,
-    0x00000395u,0x00050080u,0x00000006u,0x000003eeu,0x000003edu,0x00000048u,0x00070041u,0x00000041u,
-    0x000003efu,0x00000037u,0x00000039u,0x000003eeu,0x000000b3u,0x0004003du,0x00000008u,0x000003f0u,
-    0x000003efu,0x00050041u,0x0000000eu,0x000003f1u,0x000003d8u,0x000000b3u,0x0003003eu,0x000003f1u,
-    0x000003f0u,0x000200f9u,0x000003deu,0x000200f8u,0x000003deu,0x00050041u,0x0000002bu,0x000003f3u,
-    0x00000383u,0x00000039u,0x0004003du,0x0000001fu,0x000003f4u,0x000003f3u,0x00050041u,0x0000000eu,
-    0x000003f5u,0x000003d8u,0x00000050u,0x0004003du,0x00000008u,0x000003f6u,0x000003f5u,0x0005008eu,
-    0x0000001fu,0x000003f7u,0x000003f4u,0x000003f6u,0x0003003eu,0x000003f2u,0x000003f7u,0x0004003du,
-    0x0000001fu,0x000003f8u,0x000003f2u,0x00050041u,0x0000002bu,0x000003f9u,0x00000383u,0x000000d4u,
-    0x0004003du,0x0000001fu,0x000003fau,0x000003f9u,0x00050041u,0x0000000eu,0x000003fbu,0x000003d8u,
-    0x00000081u,0x0004003du,0x00000008u,0x000003fcu,0x000003fbu,0x0005008eu,0x0000001fu,0x000003fdu,
-    0x000003fau,0x000003fcu,0x00050081u,0x0000001fu,0x000003feu,0x000003f8u,0x000003fdu,0x0003003eu,
-    0x000003f2u,0x000003feu,0x0004003du,0x0000001fu,0x000003ffu,0x000003f2u,0x00050041u,0x0000002bu,
-    0x00000400u,0x00000383u,0x0000039eu,0x0004003du,0x0000001fu,0x00000401u,0x00000400u,0x00050041u,
-    0x0000000eu,0x00000402u,0x000003d8u,0x00000048u,0x0004003du,0x00000008u,0x00000403u,0x00000402u,
-    0x0005008eu,0x0000001fu,0x00000404u,0x00000401u,0x00000403u,0x00050081u,0x0000001fu,0x00000405u,
-    0x000003ffu,0x00000404u,0x0003003eu,0x000003f2u,0x00000405u,0x0004003du,0x0000001fu,0x00000406u,
-    0x000003f2u,0x00050041u,0x0000002bu,0x00000408u,0x00000383u,0x00000407u,0x0004003du,0x0000001fu,
-    0x00000409u,0x00000408u,0x00050041u,0x0000000eu,0x0000040au,0x000003d8u,0x000000b3u,0x0004003du,
-    0x00000008u,0x0000040bu,0x0000040au,0x0005008eu,0x0000001fu,0x0000040cu,0x00000409u,0x0000040bu,
-    0x00050081u,0x0000001fu,0x0000040du,0x00000406u,0x0000040cu,0x0003003eu,0x000003f2u,0x0000040du,
-    0x00050041u,0x0000000eu,0x0000040eu,0x000003f2u,0x00000048u,0x0004003du,0x00000008u,0x0000040fu,
-    0x0000040eu,0x00050041u,0x0000000eu,0x00000410u,0x000003f2u,0x000000b3u,0x0004003du,0x00000008u,
-    0x00000411u,0x00000410u,0x00050081u,0x00000008u,0x00000412u,0x0000040fu,0x00000411u,0x00050085u,
-    0x00000008u,0x00000413u,0x00000412u,0x000002fau,0x00050041u,0x0000000eu,0x00000414u,0x000003f2u,
-    0x00000048u,0x0003003eu,0x00000414u,0x00000413u,0x0004003du,0x0000001fu,0x00000415u,0x000003f2u,
-    0x0007004fu,0x0000027au,0x00000416u,0x00000415u,0x00000415u,0x00000000u,0x00000001u,0x0004003du,
-    0x0000001fu,0x00000417u,0x0000038bu,0x0007004fu,0x0000027au,0x00000418u,0x00000417u,0x00000417u,
-    0x00000000u,0x00000001u,0x00050085u,0x0000027au,0x00000419u,0x00000416u,0x00000418u,0x00050041u,
-    0x0000000eu,0x0000041au,0x000003f2u,0x000000b3u,0x0004003du,0x00000008u,0x0000041bu,0x0000041au,
-    0x0004003du,0x0000001fu,0x0000041cu,0x0000038bu,0x0007004fu,0x0000027au,0x0000041du,0x0000041cu,
-    0x0000041cu,0x00000002u,0x00000003u,0x0005008eu,0x0000027au,0x0000041eu,0x0000041du,0x0000041bu,
-    0x00050081u,0x0000027au,0x0000041fu,0x00000419u,0x0000041eu,0x00050041u,0x0000000eu,0x00000420u,
-    0x000003f2u,0x00000050u,0x00050051u,0x00000008u,0x00000421u,0x0000041fu,0x00000000u,0x0003003eu,
-    0x00000420u,0x00000421u,0x00050041u,0x0000000eu,0x00000422u,0x000003f2u,0x00000081u,0x00050051u,
-    0x00000008u,0x00000423u,0x0000041fu,0x00000001u,0x0003003eu,0x00000422u,0x00000423u,0x00050041u,
-    0x0000039bu,0x00000428u,0x00000386u,0x0000039au,0x0004003du,0x00000038u,0x00000429u,0x00000428u,
-    0x000500abu,0x0000000fu,0x0000042au,0x00000429u,0x00000039u,0x0004003du,0x0000001fu,0x0000042bu,
-    0x000003f2u,0x0004003du,0x0000001fu,0x0000042cu,0x000003d9u,0x00070050u,0x0000042du,0x0000042eu,
-    0x0000042au,0x0000042au,0x0000042au,0x0000042au,0x000600a9u,0x0000001fu,0x0000042fu,0x0000042eu,
-    0x0000042bu,0x0000042cu,0x00050041u,0x00000430u,0x00000431u,0x00000427u,0x00000039u,0x0003003eu,
-    0x00000431u,0x0000042fu,0x0004003du,0x00000017u,0x00000434u,0x00000279u,0x0003003eu,0x00000433u,
-    0x00000434u,0x0004003du,0x0000001fu,0x00000436u,0x00000288u,0x0003003eu,0x00000435u,0x00000436u,
-    0x0004003du,0x00000006u,0x00000437u,0x00000395u,0x000500abu,0x0000000fu,0x00000438u,0x00000437u,
-    0x00000050u,0x000300f7u,0x0000043au,0x00000000u,0x000400fau,0x00000438u,0x00000439u,0x0000043au,
-    0x000200f8u,0x00000439u,0x0004003du,0x00000006u,0x0000043du,0x00000395u,0x0003003eu,0x0000043cu,
-    0x0000043du,0x0004003du,0x0000001fu,0x0000043fu,0x000003d9u,0x0008004fu,0x00000017u,0x00000440u,
-    0x0000043fu,0x0000043fu,0x00000000u,0x00000001u,0x00000002u,0x0003003eu,0x0000043eu,0x00000440u,
-    0x0004003du,0x00000017u,0x00000442u,0x0000043bu,0x0003003eu,0x00000441u,0x00000442u,0x00090039u,
-    0x00000002u,0x00000445u,0x00000032u,0x0000043cu,0x0000043eu,0x00000441u,0x00000443u,0x00000444u,
-    0x0004003du,0x00000017u,0x00000446u,0x00000443u,0x0003003eu,0x00000433u,0x00000446u,0x0004003du,
-    0x0000001fu,0x00000447u,0x00000444u,0x0003003eu,0x00000435u,0x00000447u,0x000200f9u,0x0000043au,
-    0x000200f8u,0x0000043au,0x00050041u,0x0000039bu,0x0000044au,0x00000386u,0x0000039au,0x0004003du,
-    0x00000038u,0x0000044bu,0x0000044au,0x000500abu,0x0000000fu,0x0000044cu,0x0000044bu,0x00000039u,
-    0x000300f7u,0x0000044fu,0x00000000u,0x000400fau,0x0000044cu,0x0000044eu,0x00000451u,0x000200f8u,
-    0x0000044eu,0x0004003du,0x00000008u,0x00000450u,0x00000390u,0x0003003eu,0x0000044du,0x00000450u,
-    0x000200f9u,0x0000044fu,0x000200f8u,0x00000451u,0x00050041u,0x00000280u,0x00000454u,0x00000453u,
-    0x00000050u,0x0004003du,0x00000008u,0x00000455u,0x00000454u,0x0003003eu,0x0000044du,0x00000455u,
-    0x000200f9u,0x0000044fu,0x000200f8u,0x0000044fu,0x0004003du,0x00000008u,0x00000456u,0x0000044du,
-    0x00050041u,0x00000280u,0x00000457u,0x00000453u,0x00000081u,0x0004003du,0x00000008u,0x00000458u,
-    0x00000457u,0x00050050u,0x0000027au,0x00000459u,0x00000456u,0x00000458u,0x0003003eu,0x00000449u,
-    0x00000459u,0x00050041u,0x0000039bu,0x0000045cu,0x00000386u,0x0000039au,0x0004003du,0x00000038u,
-    0x0000045du,0x0000045cu,0x000500aau,0x0000000fu,0x0000045eu,0x0000045du,0x0000039eu,0x0004003du,
-    0x00000006u,0x00000461u,0x00000460u,0x000600a9u,0x00000006u,0x00000462u,0x0000045eu,0x00000050u,
-    0x00000461u,0x0003003eu,0x0000045bu,0x00000462u,0x000100fdu,0x00010038u,0x00050036u,0x00000008u,
-    0x0000000cu,0x00000000u,0x00000009u,0x00030037u,0x00000007u,0x0000000au,0x00030037u,0x00000007u,
-    0x0000000bu,0x000200f8u,0x0000000du,0x0004003du,0x00000006u,0x0000003au,0x0000000au,0x0004003du,
-    0x00000006u,0x0000003bu,0x0000000bu,0x00050086u,0x00000006u,0x0000003du,0x0000003bu,0x0000003cu,
-    0x00050080u,0x00000006u,0x0000003eu,0x0000003au,0x0000003du,0x0004003du,0x00000006u,0x0000003fu,
-    0x0000000bu,0x00050089u,0x00000006u,0x00000040u,0x0000003fu,0x0000003cu,0x00070041u,0x00000041u,
-    0x00000042u,0x00000037u,0x00000039u,0x0000003eu,0x00000040u,0x0004003du,0x00000008u,0x00000043u,
-    0x00000042u,0x000200feu,0x00000043u,0x00010038u,0x00050036u,0x00000008u,0x00000015u,0x00000000u,
-    0x00000011u,0x00030037u,0x00000007u,0x00000012u,0x00030037u,0x0000000eu,0x00000013u,0x00030037u,
-    0x00000010u,0x00000014u,0x000200f8u,0x00000016u,0x0004003bu,0x0000000eu,0x00000046u,0x00000007u,
-    0x0004003bu,0x00000007u,0x00000049u,0x00000007u,0x0004003bu,0x00000007u,0x0000004bu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x0000005fu,0x00000007u,0x0004003bu,0x00000007u,0x00000064u,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000069u,0x00000007u,0x0004003bu,0x00000007u,0x0000006eu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000076u,0x00000007u,0x0004003bu,0x00000007u,0x0000007fu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000083u,0x00000007u,0x0004003bu,0x0000000eu,0x0000008cu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x00000096u,0x00000007u,0x0004003bu,0x00000007u,0x0000009au,0x00000007u,
-    0x0004003bu,0x00000007u,0x0000009cu,0x00000007u,0x0004003bu,0x00000007u,0x000000a2u,0x00000007u,
-    0x0004003bu,0x00000007u,0x000000a4u,0x00000007u,0x0004003du,0x00000008u,0x00000047u,0x00000013u,
-    0x0004003du,0x00000006u,0x0000004au,0x00000012u,0x0003003eu,0x00000049u,0x0000004au,0x0003003eu,
-    0x0000004bu,0x00000048u,0x00060039u,0x00000008u,0x0000004cu,0x0000000cu,0x00000049u,0x0000004bu,
-    0x0007000cu,0x00000008u,0x0000004du,0x00000001u,0x00000028u,0x00000047u,0x0000004cu,0x0003003eu,
-    0x00000046u,0x0000004du,0x0004003du,0x00000006u,0x0000004eu,0x00000012u,0x00050080u,0x00000006u,
-    0x0000004fu,0x0000004eu,0x0000003cu,0x00070041u,0x00000041u,0x00000051u,0x00000037u,0x00000039u,
-    0x0000004fu,0x00000050u,0x0004003du,0x00000008u,0x00000052u,0x00000051u,0x000500b7u,0x0000000fu,
-    0x00000054u,0x00000052u,0x00000053u,0x0004003du,0x00000008u,0x00000055u,0x00000046u,0x000500beu,
-    0x0000000fu,0x00000057u,0x00000055u,0x00000056u,0x000500a7u,0x0000000fu,0x00000058u,0x00000054u,
-    0x00000057u,0x0004003du,0x00000008u,0x00000059u,0x00000046u,0x000500bcu,0x0000000fu,0x0000005bu,
-    0x00000059u,0x0000005au,0x000500a7u,0x0000000fu,0x0000005cu,0x00000058u,0x0000005bu,0x000300f7u,
-    0x0000005eu,0x00000000u,0x000400fau,0x0000005cu,0x0000005du,0x0000005eu,0x000200f8u,0x0000005du,
-    0x0004003du,0x00000008u,0x00000060u,0x00000046u,0x00050083u,0x00000008u,0x00000061u,0x00000060u,
-    0x00000056u,0x00050085u,0x00000008u,0x00000063u,0x00000061u,0x00000062u,0x0003003eu,0x0000005fu,
-    0x00000063u,0x0004003du,0x00000008u,0x00000065u,0x0000005fu,0x0004006du,0x00000006u,0x00000066u,
-    0x00000065u,0x0007000cu,0x00000006u,0x00000068u,0x00000001u,0x00000026u,0x00000066u,0x00000067u,
-    0x0003003eu,0x00000064u,0x00000068u,0x0004003du,0x00000008u,0x0000006au,0x0000005fu,0x0004003du,
-    0x00000006u,0x0000006bu,0x00000064u,0x00040070u,0x00000008u,0x0000006cu,0x0000006bu,0x00050083u,
-    0x00000008u,0x0000006du,0x0000006au,0x0000006cu,0x0003003eu,0x00000069u,0x0000006du,0x0004003du,
-    0x00000006u,0x0000006fu,0x00000012u,0x00050080u,0x00000006u,0x00000071u,0x0000006fu,0x00000070u,
-    0x0004003du,0x0000000fu,0x00000072u,0x00000014u,0x000600a9u,0x00000006u,0x00000074u,0x00000072u,
-    0x00000073u,0x00000050u,0x00050080u,0x00000006u,0x00000075u,0x00000071u,0x00000074u,0x0003003eu,
-    0x0000006eu,0x00000075u,0x0004003du,0x00000006u,0x00000077u,0x0000006eu,0x0004003du,0x00000006u,
-    0x00000078u,0x00000064u,0x00050086u,0x00000006u,0x00000079u,0x00000078u,0x0000003cu,0x00050080u,
-    0x00000006u,0x0000007au,0x00000077u,0x00000079u,0x0004003du,0x00000006u,0x0000007bu,0x00000064u,
-    0x00050089u,0x00000006u,0x0000007cu,0x0000007bu,0x0000003cu,0x00070041u,0x00000041u,0x0000007du,
-    0x00000037u,0x00000039u,0x0000007au,0x0000007cu,0x0004003du,0x00000008u,0x0000007eu,0x0000007du,
-    0x0003003eu,0x00000076u,0x0000007eu,0x0004003du,0x00000006u,0x00000080u,0x00000064u,0x00050080u,
-    0x00000006u,0x00000082u,0x00000080u,0x00000081u,0x0003003eu,0x0000007fu,0x00000082u,0x0004003du,
-    0x00000006u,0x00000084u,0x0000006eu,0x0004003du,0x00000006u,0x00000085u,0x0000007fu,0x00050086u,
-    0x00000006u,0x00000086u,0x00000085u,0x0000003cu,0x00050080u,0x00000006u,0x00000087u,0x00000084u,
-    0x00000086u,0x0004003du,0x00000006u,0x00000088u,0x0000007fu,0x00050089u,0x00000006u,0x00000089u,
-    0x00000088u,0x0000003cu,0x00070041u,0x00000041u,0x0000008au,0x00000037u,0x00000039u,0x00000087u,
-    0x00000089u,0x0004003du,0x00000008u,0x0000008bu,0x0000008au,0x0003003eu,0x00000083u,0x0000008bu,
-    0x0004003du,0x00000008u,0x0000008du,0x00000076u,0x0004003du,0x00000008u,0x0000008eu,0x00000069u,
-    0x0004003du,0x00000008u,0x0000008fu,0x00000083u,0x0004003du,0x00000008u,0x00000090u,0x00000076u,
-    0x00050083u,0x00000008u,0x00000091u,0x0000008fu,0x00000090u,0x00050085u,0x00000008u,0x00000092u,
-    0x0000008eu,0x00000091u,0x00050081u,0x00000008u,0x00000093u,0x0000008du,0x00000092u,0x0003003eu,
-    0x0000008cu,0x00000093u,0x0004003du,0x00000008u,0x00000094u,0x0000008cu,0x000200feu,0x00000094u,
-    0x000200f8u,0x0000005eu,0x0004003du,0x0000000fu,0x00000097u,0x00000014u,0x000600a9u,0x00000006u,
-    0x00000099u,0x00000097u,0x00000098u,0x00000081u,0x0004003du,0x00000006u,0x0000009bu,0x00000012u,
-    0x0003003eu,0x0000009au,0x0000009bu,0x0003003eu,0x0000009cu,0x00000099u,0x00060039u,0x00000008u,
-    0x0000009du,0x0000000cu,0x0000009au,0x0000009cu,0x0004003du,0x00000008u,0x0000009eu,0x00000046u,
-    0x0004003du,0x0000000fu,0x0000009fu,0x00000014u,0x000600a9u,0x00000006u,0x000000a1u,0x0000009fu,
-    0x000000a0u,0x00000050u,0x0004003du,0x00000006u,0x000000a3u,0x00000012u,0x0003003eu,0x000000a2u,
-    0x000000a3u,0x0003003eu,0x000000a4u,0x000000a1u,0x00060039u,0x00000008u,0x000000a5u,0x0000000cu,
-    0x000000a2u,0x000000a4u,0x0007000cu,0x00000008u,0x000000a6u,0x00000001u,0x0000001au,0x0000009eu,
-    0x000000a5u,0x00050085u,0x00000008u,0x000000a7u,0x0000009du,0x000000a6u,0x0003003eu,0x00000096u,
-    0x000000a7u,0x0004003du,0x00000008u,0x000000a8u,0x00000096u,0x000200feu,0x000000a8u,0x00010038u,
-    0x00050036u,0x00000017u,0x0000001du,0x00000000u,0x00000019u,0x00030037u,0x00000007u,0x0000001au,
-    0x00030037u,0x00000018u,0x0000001bu,0x00030037u,0x00000018u,0x0000001cu,0x000200f8u,0x0000001eu,
-    0x0004003bu,0x0000000eu,0x000000abu,0x00000007u,0x0004003bu,0x00000007u,0x000000acu,0x00000007u,
-    0x0004003bu,0x00000018u,0x000000b5u,0x00000007u,0x0004003bu,0x0000000eu,0x000000d6u,0x00000007u,
-    0x0004003bu,0x00000007u,0x000000d7u,0x00000007u,0x0004003bu,0x00000018u,0x000000dfu,0x00000007u,
-    0x0004003bu,0x0000000eu,0x000000f6u,0x00000007u,0x0004003bu,0x0000000eu,0x000000f9u,0x00000007u,
-    0x0004003bu,0x00000007u,0x00000101u,0x00000007u,0x0003003eu,0x000000abu,0x00000053u,0x0003003eu,
-    0x000000acu,0x00000050u,0x000200f9u,0x000000adu,0x000200f8u,0x000000adu,0x000400f6u,0x000000afu,
-    0x000000b0u,0x00000000u,0x000200f9u,0x000000b1u,0x000200f8u,0x000000b1u,0x0004003du,0x00000006u,
-    0x000000b2u,0x000000acu,0x000500b0u,0x0000000fu,0x000000b4u,0x000000b2u,0x000000b3u,0x000400fau,
-    0x000000b4u,0x000000aeu,0x000000afu,0x000200f8u,0x000000aeu,0x0004003du,0x00000006u,0x000000b6u,
-    0x000000acu,0x0004003du,0x00000006u,0x000000b7u,0x000000acu,0x00050041u,0x0000000eu,0x000000b8u,
-    0x0000001bu,0x000000b7u,0x0004003du,0x00000008u,0x000000b9u,0x000000b8u,0x0004003du,0x00000006u,
-    0x000000bau,0x0000001au,0x00050080u,0x00000006u,0x000000bbu,0x000000bau,0x000000b3u,0x0004003du,
-    0x00000006u,0x000000bcu,0x000000acu,0x00070041u,0x00000041u,0x000000bdu,0x00000037u,0x00000039u,
-    0x000000bbu,0x000000bcu,0x0004003du,0x00000008u,0x000000beu,0x000000bdu,0x00050083u,0x00000008u,
-    0x000000bfu,0x000000b9u,0x000000beu,0x00050041u,0x0000000eu,0x000000c0u,0x000000b5u,0x000000b6u,
-    0x0003003eu,0x000000c0u,0x000000bfu,0x0004003du,0x00000008u,0x000000c1u,0x000000abu,0x0004003du,
-    0x00000006u,0x000000c2u,0x000000acu,0x00050041u,0x0000000eu,0x000000c3u,0x000000b5u,0x000000c2u,
-    0x0004003du,0x00000008u,0x000000c4u,0x000000c3u,0x0004003du,0x00000006u,0x000000c5u,0x000000acu,
-    0x00050041u,0x0000000eu,0x000000c6u,0x0000001cu,0x000000c5u,0x0004003du,0x00000008u,0x000000c7u,
-    0x000000c6u,0x00050085u,0x00000008u,0x000000c8u,0x000000c4u,0x000000c7u,0x00050081u,0x00000008u,
-    0x000000c9u,0x000000c1u,0x000000c8u,0x0003003eu,0x000000abu,0x000000c9u,0x0004003du,0x00000008u,
-    0x000000cau,0x000000abu,0x0004003du,0x00000006u,0x000000cbu,0x000000acu,0x00050041u,0x0000000eu,
-    0x000000ccu,0x000000b5u,0x000000cbu,0x0004003du,0x00000008u,0x000000cdu,0x000000ccu,0x0004003du,
-    0x00000006u,0x000000ceu,0x000000acu,0x00050041u,0x0000000eu,0x000000cfu,0x0000001cu,0x000000ceu,
-    0x0004003du,0x00000008u,0x000000d0u,0x000000cfu,0x00050085u,0x00000008u,0x000000d1u,0x000000cdu,
-    0x000000d0u,0x00050081u,0x00000008u,0x000000d2u,0x000000cau,0x000000d1u,0x0003003eu,0x000000abu,
-    0x000000d2u,0x000200f9u,0x000000b0u,0x000200f8u,0x000000b0u,0x0004003du,0x00000006u,0x000000d3u,
-    0x000000acu,0x00050080u,0x00000006u,0x000000d5u,0x000000d3u,0x000000d4u,0x0003003eu,0x000000acu,
-    0x000000d5u,0x000200f9u,0x000000adu,0x000200f8u,0x000000afu,0x0003003eu,0x000000d6u,0x00000053u,
-    0x0003003eu,0x000000d7u,0x00000050u,0x000200f9u,0x000000d8u,0x000200f8u,0x000000d8u,0x000400f6u,
-    0x000000dau,0x000000dbu,0x00000000u,0x000200f9u,0x000000dcu,0x000200f8u,0x000000dcu,0x0004003du,
-    0x00000006u,0x000000ddu,0x000000d7u,0x000500b0u,0x0000000fu,0x000000deu,0x000000ddu,0x000000b3u,
-    0x000400fau,0x000000deu,0x000000d9u,0x000000dau,0x000200f8u,0x000000d9u,0x0004003du,0x00000006u,
-    0x000000e0u,0x000000d7u,0x0004003du,0x00000006u,0x000000e1u,0x000000d7u,0x00050041u,0x0000000eu,
-    0x000000e2u,0x000000b5u,0x000000e1u,0x0004003du,0x00000008u,0x000000e3u,0x000000e2u,0x0004003du,
-    0x00000006u,0x000000e4u,0x000000d7u,0x00050041u,0x0000000eu,0x000000e5u,0x0000001cu,0x000000e4u,
-    0x0004003du,0x00000008u,0x000000e6u,0x000000e5u,0x0004003du,0x00000008u,0x000000e7u,0x000000abu,
-    0x00050085u,0x00000008u,0x000000e8u,0x000000e6u,0x000000e7u,0x00050083u,0x00000008u,0x000000e9u,
-    0x000000e3u,0x000000e8u,0x00050041u,0x0000000eu,0x000000eau,0x000000dfu,0x000000e0u,0x0003003eu,
-    0x000000eau,0x000000e9u,0x0004003du,0x00000008u,0x000000ebu,0x000000d6u,0x0004003du,0x00000006u,
-    0x000000ecu,0x000000d7u,0x00050041u,0x0000000eu,0x000000edu,0x000000dfu,0x000000ecu,0x0004003du,
-    0x00000008u,0x000000eeu,0x000000edu,0x0004003du,0x00000006u,0x000000efu,0x000000d7u,0x00050041u,
-    0x0000000eu,0x000000f0u,0x000000dfu,0x000000efu,0x0004003du,0x00000008u,0x000000f1u,0x000000f0u,
-    0x00050085u,0x00000008u,0x000000f2u,0x000000eeu,0x000000f1u,0x00050081u,0x00000008u,0x000000f3u,
-    0x000000ebu,0x000000f2u,0x0003003eu,0x000000d6u,0x000000f3u,0x000200f9u,0x000000dbu,0x000200f8u,
-    0x000000dbu,0x0004003du,0x00000006u,0x000000f4u,0x000000d7u,0x00050080u,0x00000006u,0x000000f5u,
-    0x000000f4u,0x000000d4u,0x0003003eu,0x000000d7u,0x000000f5u,0x000200f9u,0x000000d8u,0x000200f8u,
-    0x000000dau,0x0004003du,0x00000008u,0x000000f7u,0x000000d6u,0x000500bau,0x0000000fu,0x000000f8u,
-    0x000000f7u,0x00000053u,0x000300f7u,0x000000fbu,0x00000000u,0x000400fau,0x000000f8u,0x000000fau,
-    0x000000ffu,0x000200f8u,0x000000fau,0x0004003du,0x00000008u,0x000000fcu,0x000000d6u,0x0006000cu,
-    0x00000008u,0x000000fdu,0x00000001u,0x0000001fu,0x000000fcu,0x00050088u,0x00000008u,0x000000feu,
-    0x0000005au,0x000000fdu,0x0003003eu,0x000000f9u,0x000000feu,0x000200f9u,0x000000fbu,0x000200f8u,
-    0x000000ffu,0x0003003eu,0x000000f9u,0x00000053u,0x000200f9u,0x000000fbu,0x000200f8u,0x000000fbu,
-    0x0004003du,0x00000008u,0x00000100u,0x000000f9u,0x0003003eu,0x000000f6u,0x00000100u,0x0003003eu,
-    0x00000101u,0x00000050u,0x000200f9u,0x00000102u,0x000200f8u,0x00000102u,0x000400f6u,0x00000104u,
-    0x00000105u,0x00000000u,0x000200f9u,0x00000106u,0x000200f8u,0x00000106u,0x0004003du,0x00000006u,
-    0x00000107u,0x00000101u,0x000500b0u,0x0000000fu,0x00000108u,0x00000107u,0x000000b3u,0x000400fau,
-    0x00000108u,0x00000103u,0x00000104u,0x000200f8u,0x00000103u,0x0004003du,0x00000006u,0x00000109u,
-    0x00000101u,0x0004003du,0x00000006u,0x0000010au,0x00000101u,0x00050041u,0x0000000eu,0x0000010bu,
-    0x000000dfu,0x0000010au,0x0004003du,0x00000008u,0x0000010cu,0x0000010bu,0x0004003du,0x00000008u,
-    0x0000010du,0x000000f6u,0x00050085u,0x00000008u,0x0000010eu,0x0000010cu,0x0000010du,0x00050041u,
-    0x0000000eu,0x0000010fu,0x000000dfu,0x00000109u,0x0003003eu,0x0000010fu,0x0000010eu,0x000200f9u,
-    0x00000105u,0x000200f8u,0x00000105u,0x0004003du,0x00000006u,0x00000110u,0x00000101u,0x00050080u,
-    0x00000006u,0x00000111u,0x00000110u,0x000000d4u,0x0003003eu,0x00000101u,0x00000111u,0x000200f9u,
-    0x00000102u,0x000200f8u,0x00000104u,0x0004003du,0x00000017u,0x00000112u,0x000000dfu,0x000200feu,
-    0x00000112u,0x00010038u,0x00050036u,0x0000001fu,0x00000029u,0x00000000u,0x00000020u,0x00030037u,
-    0x00000007u,0x00000021u,0x00030037u,0x00000007u,0x00000022u,0x00030037u,0x00000007u,0x00000023u,
-    0x00030037u,0x00000018u,0x00000024u,0x00030037u,0x00000018u,0x00000025u,0x00030037u,0x00000018u,
-    0x00000026u,0x00030037u,0x00000018u,0x00000027u,0x00030037u,0x00000010u,0x00000028u,0x000200f8u,
-    0x0000002au,0x0004003bu,0x00000010u,0x00000115u,0x00000007u,0x0004003bu,0x00000010u,0x00000119u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000011bu,0x00000007u,0x0004003bu,0x00000007u,0x0000011du,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000124u,0x00000007u,0x0004003bu,0x00000007u,0x00000126u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000012eu,0x00000007u,0x0004003bu,0x00000007u,0x00000130u,
-    0x00000007u,0x0004003bu,0x00000010u,0x00000134u,0x00000007u,0x0004003bu,0x00000007u,0x00000143u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000145u,0x00000007u,0x0004003bu,0x00000010u,0x0000014bu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000152u,0x00000007u,0x0004003bu,0x00000007u,0x00000154u,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000158u,0x00000007u,0x0004003bu,0x00000018u,0x00000160u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000165u,0x00000007u,0x0004003bu,0x00000018u,0x00000167u,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000169u,0x00000007u,0x0004003bu,0x0000002bu,0x0000016du,
-    0x00000007u,0x0004003bu,0x00000018u,0x00000178u,0x00000007u,0x0004003bu,0x00000018u,0x00000179u,
-    0x00000007u,0x0004003bu,0x00000007u,0x0000017au,0x00000007u,0x0004003bu,0x0000000eu,0x00000182u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000183u,0x00000007u,0x0004003bu,0x0000000eu,0x000001a1u,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001a2u,0x00000007u,0x0004003bu,0x00000007u,0x000001bau,
-    0x00000007u,0x0004003bu,0x0000000eu,0x000001bcu,0x00000007u,0x0004003bu,0x00000010u,0x000001beu,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001c4u,0x00000007u,0x0004003bu,0x0000000eu,0x000001ccu,
-    0x00000007u,0x0004003bu,0x00000007u,0x000001d2u,0x00000007u,0x0004003bu,0x00000007u,0x000001e9u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000205u,0x00000007u,0x0004003bu,0x00000007u,0x0000020fu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000211u,0x00000007u,0x0004003bu,0x0000000eu,0x00000224u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000228u,0x00000007u,0x0004003bu,0x0000000eu,0x0000023eu,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000240u,0x00000007u,0x0004003bu,0x00000007u,0x00000244u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x00000246u,0x00000007u,0x0004003bu,0x00000010u,0x00000248u,
-    0x00000007u,0x0004003bu,0x0000000eu,0x0000024cu,0x00000007u,0x0004003bu,0x00000007u,0x0000024eu,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000250u,0x00000007u,0x0004003bu,0x00000007u,0x00000252u,
-    0x00000007u,0x0004003bu,0x00000007u,0x00000254u,0x00000007u,0x0004003du,0x00000006u,0x00000116u,
-    0x00000023u,0x000500c7u,0x00000006u,0x00000117u,0x00000116u,0x0000003cu,0x000500abu,0x0000000fu,
-    0x00000118u,0x00000117u,0x00000050u,0x0003003eu,0x00000115u,0x00000118u,0x0004003du,0x00000006u,
-    0x0000011cu,0x00000022u,0x0003003eu,0x0000011bu,0x0000011cu,0x0003003eu,0x0000011du,0x0000011au,
-    0x00060039u,0x00000008u,0x0000011eu,0x0000000cu,0x0000011bu,0x0000011du,0x000500b7u,0x0000000fu,
-    0x0000011fu,0x0000011eu,0x00000053u,0x000400a8u,0x0000000fu,0x00000120u,0x0000011fu,0x000300f7u,
-    0x00000122u,0x00000000u,0x000400fau,0x00000120u,0x00000121u,0x00000122u,0x000200f8u,0x00000121u,
-    0x0004003du,0x00000006u,0x00000125u,0x00000022u,0x0003003eu,0x00000124u,0x00000125u,0x0003003eu,
-    0x00000126u,0x00000123u,0x00060039u,0x00000008u,0x00000127u,0x0000000cu,0x00000124u,0x00000126u,
-    0x000500b7u,0x0000000fu,0x00000128u,0x00000127u,0x00000053u,0x000200f9u,0x00000122u,0x000200f8u,
-    0x00000122u,0x000700f5u,0x0000000fu,0x00000129u,0x0000011fu,0x0000002au,0x00000128u,0x00000121u,
-    0x000400a8u,0x0000000fu,0x0000012au,0x00000129u,0x000300f7u,0x0000012cu,0x00000000u,0x000400fau,
-    0x0000012au,0x0000012bu,0x0000012cu,0x000200f8u,0x0000012bu,0x0004003du,0x00000006u,0x0000012fu,
-    0x00000022u,0x0003003eu,0x0000012eu,0x0000012fu,0x0003003eu,0x00000130u,0x0000012du,0x00060039u,
-    0x00000008u,0x00000131u,0x0000000cu,0x0000012eu,0x00000130u,0x000500b7u,0x0000000fu,0x00000132u,
-    0x00000131u,0x00000053u,0x000200f9u,0x0000012cu,0x000200f8u,0x0000012cu,0x000700f5u,0x0000000fu,
-    0x00000133u,0x00000129u,0x00000122u,0x00000132u,0x0000012bu,0x0003003eu,0x00000119u,0x00000133u,
-    0x0004003du,0x00000006u,0x00000135u,0x00000023u,0x000500c7u,0x00000006u,0x00000137u,0x00000135u,
-    0x00000136u,0x000500abu,0x0000000fu,0x00000138u,0x00000137u,0x00000050u,0x000300f7u,0x0000013au,
-    0x00000000u,0x000400fau,0x00000138u,0x00000139u,0x0000013au,0x000200f8u,0x00000139u,0x0004003du,
-    0x0000000fu,0x0000013bu,0x00000119u,0x000400a8u,0x0000000fu,0x0000013cu,0x0000013bu,0x000300f7u,
-    0x0000013eu,0x00000000u,0x000400fau,0x0000013cu,0x0000013du,0x0000013eu,0x000200f8u,0x0000013du,
-    0x0004003du,0x0000000fu,0x0000013fu,0x00000115u,0x000300f7u,0x00000141u,0x00000000u,0x000400fau,
-    0x0000013fu,0x00000140u,0x00000141u,0x000200f8u,0x00000140u,0x0004003du,0x00000006u,0x00000144u,
-    0x00000022u,0x0003003eu,0x00000143u,0x00000144u,0x0003003eu,0x00000145u,0x00000142u,0x00060039u,
-    0x00000008u,0x00000146u,0x0000000cu,0x00000143u,0x00000145u,0x000500b7u,0x0000000fu,0x00000147u,
-    0x00000146u,0x00000053u,0x000200f9u,0x00000141u,0x000200f8u,0x00000141u,0x000700f5u,0x0000000fu,
-    0x00000148u,0x0000013fu,0x0000013du,0x00000147u,0x00000140u,0x000200f9u,0x0000013eu,0x000200f8u,
-    0x0000013eu,0x000700f5u,0x0000000fu,0x00000149u,0x0000013bu,0x00000139u,0x00000148u,0x00000141u,
-    0x000200f9u,0x0000013au,0x000200f8u,0x0000013au,0x000700f5u,0x0000000fu,0x0000014au,0x00000138u,
-    0x0000012cu,0x00000149u,0x0000013eu,0x0003003eu,0x00000134u,0x0000014au,0x0004003du,0x00000006u,
-    0x0000014cu,0x00000023u,0x000500c7u,0x00000006u,0x0000014eu,0x0000014cu,0x0000014du,0x000500abu,
-    0x0000000fu,0x0000014fu,0x0000014eu,0x00000050u,0x000300f7u,0x00000151u,0x00000000u,0x000400fau,
-    0x0000014fu,0x00000150u,0x00000151u,0x000200f8u,0x00000150u,0x0004003du,0x00000006u,0x00000153u,
-    0x00000022u,0x0003003eu,0x00000152u,0x00000153u,0x0003003eu,0x00000154u,0x00000142u,0x00060039u,
-    0x00000008u,0x00000155u,0x0000000cu,0x00000152u,0x00000154u,0x000500b7u,0x0000000fu,0x00000156u,
-    0x00000155u,0x00000053u,0x000200f9u,0x00000151u,0x000200f8u,0x00000151u,0x000700f5u,0x0000000fu,
-    0x00000157u,0x0000014fu,0x0000013au,0x00000156u,0x00000150u,0x0003003eu,0x0000014bu,0x00000157u,
-    0x0003003eu,0x00000158u,0x00000159u,0x0004003du,0x0000000fu,0x0000015au,0x00000134u,0x0004003du,
-    0x0000000fu,0x0000015bu,0x0000014bu,0x000500a6u,0x0000000fu,0x0000015cu,0x0000015au,0x0000015bu,
-    0x000300f7u,0x0000015eu,0x00000000u,0x000400fau,0x0000015cu,0x0000015du,0x0000015eu,0x000200f8u,
-    0x0000015du,0x0004003du,0x0000000fu,0x0000015fu,0x00000028u,0x000300f7u,0x00000162u,0x00000000u,
-    0x000400fau,0x0000015fu,0x00000161u,0x00000164u,0x000200f8u,0x00000161u,0x0004003du,0x00000017u,
-    0x00000163u,0x00000027u,0x0003003eu,0x00000160u,0x00000163u,0x000200f9u,0x00000162u,0x000200f8u,
-    0x00000164u,0x0004003du,0x00000006u,0x00000166u,0x00000021u,0x0003003eu,0x00000165u,0x00000166u,
-    0x0004003du,0x00000017u,0x00000168u,0x00000024u,0x0003003eu,0x00000167u,0x00000168u,0x0004003du,
-    0x00000017u,0x0000016au,0x00000025u,0x0003003eu,0x00000169u,0x0000016au,0x00070039u,0x00000017u,
-    0x0000016bu,0x0000001du,0x00000165u,0x00000167u,0x00000169u,0x0003003eu,0x00000160u,0x0000016bu,
-    0x000200f9u,0x00000162u,0x000200f8u,0x00000162u,0x0004003du,0x00000017u,0x0000016cu,0x00000160u,
-    0x0003003eu,0x00000158u,0x0000016cu,0x000200f9u,0x0000015eu,0x000200f8u,0x0000015eu,0x0004003du,
-    0x00000017u,0x0000016eu,0x00000026u,0x00050051u,0x00000008u,0x0000016fu,0x0000016eu,0x00000000u,
-    0x00050051u,0x00000008u,0x00000170u,0x0000016eu,0x00000001u,0x00050051u,0x00000008u,0x00000171u,
-    0x0000016eu,0x00000002u,0x00070050u,0x0000001fu,0x00000172u,0x0000016fu,0x00000170u,0x00000171u,
-    0x0000005au,0x0003003eu,0x0000016du,0x00000172u,0x0004003du,0x00000006u,0x00000173u,0x00000023u,
-    0x000500c7u,0x00000006u,0x00000174u,0x00000173u,0x00000136u,0x000500abu,0x0000000fu,0x00000175u,
-    0x00000174u,0x00000050u,0x000300f7u,0x00000177u,0x00000000u,0x000400fau,0x00000175u,0x00000176u,
-    0x00000177u,0x000200f8u,0x00000176u,0x0003003eu,0x00000178u,0x00000159u,0x0003003eu,0x00000179u,
-    0x00000159u,0x0003003eu,0x0000017au,0x00000050u,0x000200f9u,0x0000017bu,0x000200f8u,0x0000017bu,
-    0x000400f6u,0x0000017du,0x0000017eu,0x00000000u,0x000200f9u,0x0000017fu,0x000200f8u,0x0000017fu,
-    0x0004003du,0x00000006u,0x00000180u,0x0000017au,0x000500b0u,0x0000000fu,0x00000181u,0x00000180u,
-    0x000000b3u,0x000400fau,0x00000181u,0x0000017cu,0x0000017du,0x000200f8u,0x0000017cu,0x0003003eu,
-    0x00000182u,0x00000053u,0x0003003eu,0x00000183u,0x00000050u,0x000200f9u,0x00000184u,0x000200f8u,
-    0x00000184u,0x000400f6u,0x00000186u,0x00000187u,0x00000000u,0x000200f9u,0x00000188u,0x000200f8u,
-    0x00000188u,0x0004003du,0x00000006u,0x00000189u,0x00000183u,0x000500b0u,0x0000000fu,0x0000018au,
-    0x00000189u,0x000000b3u,0x000400fau,0x0000018au,0x00000185u,0x00000186u,0x000200f8u,0x00000185u,
-    0x0004003du,0x00000008u,0x0000018bu,0x00000182u,0x0004003du,0x00000006u,0x0000018cu,0x00000021u,
-    0x00050080u,0x00000006u,0x0000018du,0x0000018cu,0x0000003cu,0x0004003du,0x00000006u,0x0000018eu,
-    0x00000183u,0x00050080u,0x00000006u,0x0000018fu,0x0000018du,0x0000018eu,0x0004003du,0x00000006u,
-    0x00000190u,0x0000017au,0x00070041u,0x00000041u,0x00000191u,0x00000037u,0x00000039u,0x0000018fu,
-    0x00000190u,0x0004003du,0x00000008u,0x00000192u,0x00000191u,0x0004003du,0x00000006u,0x00000193u,
-    0x00000183u,0x00050041u,0x0000000eu,0x00000194u,0x00000025u,0x00000193u,0x0004003du,0x00000008u,
-    0x00000195u,0x00000194u,0x00050085u,0x00000008u,0x00000196u,0x00000192u,0x00000195u,0x00050081u,
-    0x00000008u,0x00000197u,0x0000018bu,0x00000196u,0x0003003eu,0x00000182u,0x00000197u,0x000200f9u,
-    0x00000187u,0x000200f8u,0x00000187u,0x0004003du,0x00000006u,0x00000198u,0x00000183u,0x00050080u,
-    0x00000006u,0x00000199u,0x00000198u,0x000000d4u,0x0003003eu,0x00000183u,0x00000199u,0x000200f9u,
-    0x00000184u,0x000200f8u,0x00000186u,0x0004003du,0x00000006u,0x0000019au,0x0000017au,0x0004003du,
-    0x00000008u,0x0000019bu,0x00000182u,0x0007000cu,0x00000008u,0x0000019cu,0x00000001u,0x00000028u,
-    0x0000019bu,0x00000053u,0x00050041u,0x0000000eu,0x0000019du,0x00000178u,0x0000019au,0x0003003eu,
-    0x0000019du,0x0000019cu,0x0004003du,0x0000000fu,0x0000019eu,0x00000134u,0x000300f7u,0x000001a0u,
-    0x00000000u,0x000400fau,0x0000019eu,0x0000019fu,0x000001a0u,0x000200f8u,0x0000019fu,0x0003003eu,
-    0x000001a1u,0x00000053u,0x0003003eu,0x000001a2u,0x00000050u,0x000200f9u,0x000001a3u,0x000200f8u,
-    0x000001a3u,0x000400f6u,0x000001a5u,0x000001a6u,0x00000000u,0x000200f9u,0x000001a7u,0x000200f8u,
-    0x000001a7u,0x0004003du,0x00000006u,0x000001a8u,0x000001a2u,0x000500b0u,0x0000000fu,0x000001a9u,
-    0x000001a8u,0x000000b3u,0x000400fau,0x000001a9u,0x000001a4u,0x000001a5u,0x000200f8u,0x000001a4u,
-    0x0004003du,0x00000008u,0x000001aau,0x000001a1u,0x0004003du,0x00000006u,0x000001abu,0x00000021u,
-    0x00050080u,0x00000006u,0x000001acu,0x000001abu,0x0000003cu,0x0004003du,0x00000006u,0x000001adu,
-    0x000001a2u,0x00050080u,0x00000006u,0x000001aeu,0x000001acu,0x000001adu,0x0004003du,0x00000006u,
-    0x000001afu,0x0000017au,0x00070041u,0x00000041u,0x000001b0u,0x00000037u,0x00000039u,0x000001aeu,
-    0x000001afu,0x0004003du,0x00000008u,0x000001b1u,0x000001b0u,0x0004003du,0x00000006u,0x000001b2u,
-    0x000001a2u,0x00050041u,0x0000000eu,0x000001b3u,0x00000158u,0x000001b2u,0x0004003du,0x00000008u,
-    0x000001b4u,0x000001b3u,0x00050085u,0x00000008u,0x000001b5u,0x000001b1u,0x000001b4u,0x00050081u,
-    0x00000008u,0x000001b6u,0x000001aau,0x000001b5u,0x0003003eu,0x000001a1u,0x000001b6u,0x000200f9u,
-    0x000001a6u,0x000200f8u,0x000001a6u,0x0004003du,0x00000006u,0x000001b7u,0x000001a2u,0x00050080u,
-    0x00000006u,0x000001b8u,0x000001b7u,0x000000d4u,0x0003003eu,0x000001a2u,0x000001b8u,0x000200f9u,
-    0x000001a3u,0x000200f8u,0x000001a5u,0x0004003du,0x00000006u,0x000001b9u,0x0000017au,0x0004003du,
-    0x00000006u,0x000001bbu,0x00000022u,0x0003003eu,0x000001bau,0x000001bbu,0x0004003du,0x00000008u,
-    0x000001bdu,0x000001a1u,0x0003003eu,0x000001bcu,0x000001bdu,0x0004003du,0x0000000fu,0x000001bfu,
-    0x00000115u,0x0003003eu,0x000001beu,0x000001bfu,0x00070039u,0x00000008u,0x000001c0u,0x00000015u,
-    0x000001bau,0x000001bcu,0x000001beu,0x00050041u,0x0000000eu,0x000001c1u,0x00000179u,0x000001b9u,
-    0x0003003eu,0x000001c1u,0x000001c0u,0x000200f9u,0x000001a0u,0x000200f8u,0x000001a0u,0x000200f9u,
-    0x0000017eu,0x000200f8u,0x0000017eu,0x0004003du,0x00000006u,0x000001c2u,0x0000017au,0x00050080u,
-    0x00000006u,0x000001c3u,0x000001c2u,0x000000d4u,0x0003003eu,0x0000017au,0x000001c3u,0x000200f9u,
-    0x0000017bu,0x000200f8u,0x0000017du,0x0003003eu,0x000001c4u,0x00000050u,0x000200f9u,0x000001c5u,
-    0x000200f8u,0x000001c5u,0x000400f6u,0x000001c7u,0x000001c8u,0x00000000u,0x000200f9u,0x000001c9u,
-    0x000200f8u,0x000001c9u,0x0004003du,0x00000006u,0x000001cau,0x000001c4u,0x000500b0u,0x0000000fu,
-    0x000001cbu,0x000001cau,0x0000003cu,0x000400fau,0x000001cbu,0x000001c6u,0x000001c7u,0x000200f8u,
-    0x000001c6u,0x0004003du,0x00000006u,0x000001cdu,0x00000021u,0x00050080u,0x00000006u,0x000001ceu,
-    0x000001cdu,0x000000a0u,0x0004003du,0x00000006u,0x000001cfu,0x000001c4u,0x00070041u,0x00000041u,
-    0x000001d0u,0x00000037u,0x00000039u,0x000001ceu,0x000001cfu,0x0004003du,0x00000008u,0x000001d1u,
-    0x000001d0u,0x0003003eu,0x000001ccu,0x000001d1u,0x0003003eu,0x000001d2u,0x00000050u,0x000200f9u,
-    0x000001d3u,0x000200f8u,0x000001d3u,0x000400f6u,0x000001d5u,0x000001d6u,0x00000000u,0x000200f9u,
-    0x000001d7u,0x000200f8u,0x000001d7u,0x0004003du,0x00000006u,0x000001d8u,0x000001d2u,0x000500b0u,
-    0x0000000fu,0x000001d9u,0x000001d8u,0x000000b3u,0x000400fau,0x000001d9u,0x000001d4u,0x000001d5u,
-    0x000200f8u,0x000001d4u,0x0004003du,0x00000008u,0x000001dau,0x000001ccu,0x0004003du,0x00000006u,
-    0x000001dbu,0x00000021u,0x00050080u,0x00000006u,0x000001dcu,0x000001dbu,0x00000098u,0x0004003du,
-    0x00000006u,0x000001ddu,0x000001d2u,0x00050080u,0x00000006u,0x000001deu,0x000001dcu,0x000001ddu,
-    0x0004003du,0x00000006u,0x000001dfu,0x000001c4u,0x00070041u,0x00000041u,0x000001e0u,0x00000037u,
-    0x00000039u,0x000001deu,0x000001dfu,0x0004003du,0x00000008u,0x000001e1u,0x000001e0u,0x0004003du,
-    0x00000006u,0x000001e2u,0x000001d2u,0x00050041u,0x0000000eu,0x000001e3u,0x00000178u,0x000001e2u,
-    0x0004003du,0x00000008u,0x000001e4u,0x000001e3u,0x00050085u,0x00000008u,0x000001e5u,0x000001e1u,
-    0x000001e4u,0x00050081u,0x00000008u,0x000001e6u,0x000001dau,0x000001e5u,0x0003003eu,0x000001ccu,
-    0x000001e6u,0x000200f9u,0x000001d6u,0x000200f8u,0x000001d6u,0x0004003du,0x00000006u,0x000001e7u,
-    0x000001d2u,0x00050080u,0x00000006u,0x000001e8u,0x000001e7u,0x000000d4u,0x0003003eu,0x000001d2u,
-    0x000001e8u,0x000200f9u,0x000001d3u,0x000200f8u,0x000001d5u,0x0003003eu,0x000001e9u,0x00000050u,
-    0x000200f9u,0x000001eau,0x000200f8u,0x000001eau,0x000400f6u,0x000001ecu,0x000001edu,0x00000000u,
-    0x000200f9u,0x000001eeu,0x000200f8u,0x000001eeu,0x0004003du,0x00000006u,0x000001efu,0x000001e9u,
-    0x000500b0u,0x0000000fu,0x000001f0u,0x000001efu,0x000000b3u,0x000400fau,0x000001f0u,0x000001ebu,
-    0x000001ecu,0x000200f8u,0x000001ebu,0x0004003du,0x00000008u,0x000001f1u,0x000001ccu,0x0004003du,
-    0x00000006u,0x000001f2u,0x00000021u,0x00050080u,0x00000006u,0x000001f4u,0x000001f2u,0x000001f3u,
-    0x0004003du,0x00000006u,0x000001f5u,0x000001e9u,0x00050080u,0x00000006u,0x000001f6u,0x000001f4u,
-    0x000001f5u,0x0004003du,0x00000006u,0x000001f7u,0x000001c4u,0x00070041u,0x00000041u,0x000001f8u,
-    0x00000037u,0x00000039u,0x000001f6u,0x000001f7u,0x0004003du,0x00000008u,0x000001f9u,0x000001f8u,
-    0x0004003du,0x00000006u,0x000001fau,0x000001e9u,0x00050041u,0x0000000eu,0x000001fbu,0x00000179u,
-    0x000001fau,0x0004003du,0x00000008u,0x000001fcu,0x000001fbu,0x00050085u,0x00000008u,0x000001fdu,
-    0x000001f9u,0x000001fcu,0x00050081u,0x00000008u,0x000001feu,0x000001f1u,0x000001fdu,0x0003003eu,
-    0x000001ccu,0x000001feu,0x000200f9u,0x000001edu,0x000200f8u,0x000001edu,0x0004003du,0x00000006u,
-    0x000001ffu,0x000001e9u,0x00050080u,0x00000006u,0x00000200u,0x000001ffu,0x000000d4u,0x0003003eu,
-    0x000001e9u,0x00000200u,0x000200f9u,0x000001eau,0x000200f8u,0x000001ecu,0x0004003du,0x00000006u,
-    0x00000201u,0x000001c4u,0x000500b0u,0x0000000fu,0x00000202u,0x00000201u,0x000000b3u,0x000300f7u,
-    0x00000204u,0x00000000u,0x000400fau,0x00000202u,0x00000203u,0x00000204u,0x000200f8u,0x00000203u,
-    0x0004003du,0x00000006u,0x00000206u,0x000001c4u,0x00050041u,0x0000000eu,0x00000207u,0x00000026u,
-    0x00000206u,0x0004003du,0x00000008u,0x00000208u,0x00000207u,0x00050085u,0x00000008u,0x0000020au,
-    0x00000208u,0x00000209u,0x0003003eu,0x00000205u,0x0000020au,0x0004003du,0x00000008u,0x0000020bu,
-    0x000001ccu,0x0004003du,0x00000008u,0x0000020cu,0x00000205u,0x00050083u,0x00000008u,0x0000020eu,
-    0x0000020cu,0x0000020du,0x0004003du,0x00000006u,0x00000210u,0x00000022u,0x0003003eu,0x0000020fu,
-    0x00000210u,0x0003003eu,0x00000211u,0x000000b3u,0x00060039u,0x00000008u,0x00000212u,0x0000000cu,
-    0x0000020fu,0x00000211u,0x00050085u,0x00000008u,0x00000213u,0x0000020eu,0x00000212u,0x00050081u,
-    0x00000008u,0x00000214u,0x0000005au,0x00000213u,0x00050085u,0x00000008u,0x00000215u,0x0000020bu,
-    0x00000214u,0x0003003eu,0x000001ccu,0x00000215u,0x000200f9u,0x00000204u,0x000200f8u,0x00000204u,
-    0x0004003du,0x00000006u,0x00000216u,0x000001c4u,0x0004003du,0x00000008u,0x00000217u,0x000001ccu,
-    0x0008000cu,0x00000008u,0x00000218u,0x00000001u,0x0000002bu,0x00000217u,0x00000053u,0x0000020du,
-    0x0004006eu,0x00000038u,0x00000219u,0x00000218u,0x0004006fu,0x00000008u,0x0000021au,0x00000219u,
-    0x00050088u,0x00000008u,0x0000021bu,0x0000021au,0x00000209u,0x00050041u,0x0000000eu,0x0000021cu,
-    0x0000016du,0x00000216u,0x0003003eu,0x0000021cu,0x0000021bu,0x000200f9u,0x000001c8u,0x000200f8u,
-    0x000001c8u,0x0004003du,0x00000006u,0x0000021du,0x000001c4u,0x00050080u,0x00000006u,0x0000021eu,
-    0x0000021du,0x000000d4u,0x0003003eu,0x000001c4u,0x0000021eu,0x000200f9u,0x000001c5u,0x000200f8u,
-    0x000001c7u,0x000200f9u,0x00000177u,0x000200f8u,0x00000177u,0x0004003du,0x00000006u,0x0000021fu,
-    0x00000023u,0x000500c7u,0x00000006u,0x00000220u,0x0000021fu,0x0000014du,0x000500abu,0x0000000fu,
-    0x00000221u,0x00000220u,0x00000050u,0x000300f7u,0x00000223u,0x00000000u,0x000400fau,0x00000221u,
-    0x00000222u,0x00000223u,0x000200f8u,0x00000222u,0x0003003eu,0x00000224u,0x00000053u,0x0004003du,
-    0x0000000fu,0x00000225u,0x0000014bu,0x000300f7u,0x00000227u,0x00000000u,0x000400fau,0x00000225u,
-    0x00000226u,0x00000227u,0x000200f8u,0x00000226u,0x0003003eu,0x00000228u,0x00000050u,0x000200f9u,
-    0x00000229u,0x000200f8u,0x00000229u,0x000400f6u,0x0000022bu,0x0000022cu,0x00000000u,0x000200f9u,
-    0x0000022du,0x000200f8u,0x0000022du,0x0004003du,0x00000006u,0x0000022eu,0x00000228u,0x000500b0u,
-    0x0000000fu,0x0000022fu,0x0000022eu,0x000000b3u,0x000400fau,0x0000022fu,0x0000022au,0x0000022bu,
-    0x000200f8u,0x0000022au,0x0004003du,0x00000008u,0x00000230u,0x00000224u,0x0004003du,0x00000006u,
-    0x00000231u,0x00000021u,0x00050080u,0x00000006u,0x00000232u,0x00000231u,0x0000003cu,0x0004003du,
-    0x00000006u,0x00000233u,0x00000228u,0x00050080u,0x00000006u,0x00000234u,0x00000232u,0x00000233u,
-    0x00070041u,0x00000041u,0x00000235u,0x00000037u,0x00000039u,0x00000234u,0x00000050u,0x0004003du,
-    0x00000008u,0x00000236u,0x00000235u,0x0004003du,0x00000006u,0x00000237u,0x00000228u,0x00050041u,
-    0x0000000eu,0x00000238u,0x00000158u,0x00000237u,0x0004003du,0x00000008u,0x00000239u,0x00000238u,
-    0x00050085u,0x00000008u,0x0000023au,0x00000236u,0x00000239u,0x00050081u,0x00000008u,0x0000023bu,
-    0x00000230u,0x0000023au,0x0003003eu,0x00000224u,0x0000023bu,0x000200f9u,0x0000022cu,0x000200f8u,
-    0x0000022cu,0x0004003du,0x00000006u,0x0000023cu,0x00000228u,0x00050080u,0x00000006u,0x0000023du,
-    0x0000023cu,0x000000d4u,0x0003003eu,0x00000228u,0x0000023du,0x000200f9u,0x00000229u,0x000200f8u,
-    0x0000022bu,0x000200f9u,0x00000227u,0x000200f8u,0x00000227u,0x0004003du,0x0000000fu,0x0000023fu,
-    0x0000014bu,0x000300f7u,0x00000242u,0x00000000u,0x000400fau,0x0000023fu,0x00000241u,0x0000024au,
-    0x000200f8u,0x00000241u,0x0004003du,0x00000006u,0x00000245u,0x00000022u,0x0003003eu,0x00000244u,
-    0x00000245u,0x0004003du,0x00000008u,0x00000247u,0x00000224u,0x0003003eu,0x00000246u,0x00000247u,
-    0x0003003eu,0x00000248u,0x00000243u,0x00070039u,0x00000008u,0x00000249u,0x00000015u,0x00000244u,
-    0x00000246u,0x00000248u,0x0003003eu,0x00000240u,0x00000249u,0x000200f9u,0x00000242u,0x000200f8u,
-    0x0000024au,0x0003003eu,0x00000240u,0x00000053u,0x000200f9u,0x00000242u,0x000200f8u,0x00000242u,
-    0x0004003du,0x00000008u,0x0000024bu,0x00000240u,0x0003003eu,0x0000023eu,0x0000024bu,0x0004003du,
-    0x00000006u,0x0000024fu,0x00000022u,0x0003003eu,0x0000024eu,0x0000024fu,0x0003003eu,0x00000250u,
-    0x0000024du,0x00060039u,0x00000008u,0x00000251u,0x0000000cu,0x0000024eu,0x00000250u,0x0004003du,
-    0x00000006u,0x00000253u,0x00000022u,0x0003003eu,0x00000252u,0x00000253u,0x0003003eu,0x00000254u,
-    0x00000142u,0x00060039u,0x00000008u,0x00000255u,0x0000000cu,0x00000252u,0x00000254u,0x0004003du,
-    0x00000008u,0x00000256u,0x0000023eu,0x00050085u,0x00000008u,0x00000257u,0x00000255u,0x00000256u,
-    0x00050081u,0x00000008u,0x00000258u,0x00000251u,0x00000257u,0x0003003eu,0x0000024cu,0x00000258u,
-    0x0004003du,0x00000008u,0x00000259u,0x0000024cu,0x0008000cu,0x00000008u,0x0000025au,0x00000001u,
-    0x0000002bu,0x00000259u,0x00000053u,0x0000020du,0x0004006eu,0x00000038u,0x0000025bu,0x0000025au,
-    0x0004006fu,0x00000008u,0x0000025cu,0x0000025bu,0x00050088u,0x00000008u,0x0000025du,0x0000025cu,
-    0x00000209u,0x00050041u,0x0000000eu,0x0000025eu,0x0000016du,0x000000b3u,0x0003003eu,0x0000025eu,
-    0x0000025du,0x000200f9u,0x00000223u,0x000200f8u,0x00000223u,0x0004003du,0x0000001fu,0x0000025fu,
-    0x0000016du,0x000200feu,0x0000025fu,0x00010038u,0x00050036u,0x00000002u,0x00000032u,0x00000000u,
-    0x0000002cu,0x00030037u,0x00000007u,0x0000002du,0x00030037u,0x00000018u,0x0000002eu,0x00030037u,
-    0x00000018u,0x0000002fu,0x00030037u,0x00000018u,0x00000030u,0x00030037u,0x0000002bu,0x00000031u,
-    0x000200f8u,0x00000033u,0x0004003bu,0x00000007u,0x00000262u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000267u,0x00000007u,0x0004003bu,0x00000007u,0x0000026cu,0x00000007u,0x0004003bu,0x0000002bu,
-    0x00000271u,0x00000007u,0x0004003bu,0x00000018u,0x00000277u,0x00000007u,0x0004003bu,0x0000002bu,
-    0x00000286u,0x00000007u,0x0004003bu,0x00000018u,0x00000296u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000297u,0x00000007u,0x0004003bu,0x00000018u,0x00000299u,0x00000007u,0x0004003bu,0x00000018u,
-    0x0000029bu,0x00000007u,0x0004003bu,0x00000007u,0x0000029eu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002a6u,0x00000007u,0x0004003bu,0x00000018u,0x000002abu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002dau,0x00000007u,0x0004003bu,0x0000000eu,0x000002deu,0x00000007u,0x0004003bu,0x0000000eu,
-    0x000002efu,0x00000007u,0x0004003bu,0x0000000eu,0x000002f2u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000313u,0x00000007u,0x0004003bu,0x00000007u,0x00000315u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000317u,0x00000007u,0x0004003bu,0x00000018u,0x00000319u,0x00000007u,0x0004003bu,0x00000018u,
-    0x0000031bu,0x00000007u,0x0004003bu,0x00000018u,0x0000031du,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000320u,0x00000007u,0x0004003bu,0x00000010u,0x00000322u,0x00000007u,0x0004003bu,0x0000000eu,
-    0x0000032bu,0x00000007u,0x0004003bu,0x00000007u,0x0000032du,0x00000007u,0x0004003bu,0x00000007u,
-    0x0000032fu,0x00000007u,0x0004003bu,0x00000007u,0x00000332u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000334u,0x00000007u,0x0004003bu,0x0000033au,0x0000033bu,0x00000007u,0x0004003bu,0x0000033au,
-    0x0000033fu,0x00000007u,0x0004003bu,0x0000033au,0x00000347u,0x00000007u,0x0004003bu,0x00000007u,
-    0x00000369u,0x00000007u,0x0004003bu,0x00000007u,0x0000036bu,0x00000007u,0x0004003bu,0x00000007u,
-    0x0000036du,0x00000007u,0x0004003bu,0x00000018u,0x0000036fu,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000371u,0x00000007u,0x0004003bu,0x00000018u,0x00000373u,0x00000007u,0x0004003bu,0x00000018u,
-    0x00000376u,0x00000007u,0x0004003bu,0x00000010u,0x00000377u,0x00000007u,0x0004003du,0x00000006u,
-    0x00000263u,0x0000002du,0x00070041u,0x00000041u,0x00000264u,0x00000037u,0x00000039u,0x00000263u,
-    0x00000050u,0x0004003du,0x00000008u,0x00000265u,0x00000264u,0x0004007cu,0x00000006u,0x00000266u,
-    0x00000265u,0x0003003eu,0x00000262u,0x00000266u,0x0004003du,0x00000006u,0x00000268u,0x0000002du,
-    0x00070041u,0x00000041u,0x00000269u,0x00000037u,0x00000039u,0x00000268u,0x00000081u,0x0004003du,
-    0x00000008u,0x0000026au,0x00000269u,0x0004007cu,0x00000006u,0x0000026bu,0x0000026au,0x0003003eu,
-    0x00000267u,0x0000026bu,0x0004003du,0x00000006u,0x0000026du,0x0000002du,0x00070041u,0x00000041u,
-    0x0000026eu,0x00000037u,0x00000039u,0x0000026du,0x00000048u,0x0004003du,0x00000008u,0x0000026fu,
-    0x0000026eu,0x0004007cu,0x00000006u,0x00000270u,0x0000026fu,0x0003003eu,0x0000026cu,0x00000270u,
-    0x0004003du,0x00000006u,0x00000272u,0x0000002du,0x00050080u,0x00000006u,0x00000273u,0x00000272u,
-    0x00000081u,0x00060041u,0x00000274u,0x00000275u,0x00000037u,0x00000039u,0x00000273u,0x0004003du,
-    0x0000001fu,0x00000276u,0x00000275u,0x0003003eu,0x00000271u,0x00000276u,0x0004003du,0x00000017u,
-    0x0000027bu,0x00000279u,0x0007004fu,0x0000027au,0x0000027cu,0x0000027bu,0x0000027bu,0x00000000u,
-    0x00000001u,0x0004003du,0x0000001fu,0x0000027du,0x00000271u,0x0007004fu,0x0000027au,0x0000027eu,
-    0x0000027du,0x0000027du,0x00000001u,0x00000002u,0x00050081u,0x0000027au,0x0000027fu,0x0000027cu,
-    0x0000027eu,0x00050041u,0x00000280u,0x00000281u,0x00000279u,0x00000048u,0x0004003du,0x00000008u,
-    0x00000282u,0x00000281u,0x00050051u,0x00000008u,0x00000283u,0x0000027fu,0x00000000u,0x00050051u,
-    0x00000008u,0x00000284u,0x0000027fu,0x00000001u,0x00060050u,0x00000017u,0x00000285u,0x00000283u,
-    0x00000284u,0x00000282u,0x0003003eu,0x00000277u,0x00000285u,0x0004003du,0x0000001fu,0x00000289u,
-    0x00000288u,0x0008004fu,0x00000017u,0x0000028au,0x00000289u,0x00000289u,0x00000000u,0x00000001u,
-    0x00000002u,0x00050041u,0x0000000eu,0x0000028bu,0x00000271u,0x00000050u,0x0004003du,0x00000008u,
-    0x0000028cu,0x0000028bu,0x00050051u,0x00000008u,0x0000028du,0x0000028au,0x00000000u,0x00050051u,
-    0x00000008u,0x0000028eu,0x0000028au,0x00000001u,0x00050051u,0x00000008u,0x0000028fu,0x0000028au,
-    0x00000002u,0x00070050u,0x0000001fu,0x00000290u,0x0000028du,0x0000028eu,0x0000028fu,0x0000028cu,
-    0x0003003eu,0x00000286u,0x00000290u,0x0004003du,0x00000006u,0x00000291u,0x00000267u,0x000500c7u,
-    0x00000006u,0x00000292u,0x00000291u,0x00000081u,0x000500abu,0x0000000fu,0x00000293u,0x00000292u,
-    0x00000050u,0x000300f7u,0x00000295u,0x00000000u,0x000400fau,0x00000293u,0x00000294u,0x00000361u,
-    0x000200f8u,0x00000294u,0x0004003du,0x00000006u,0x00000298u,0x0000002du,0x0003003eu,0x00000297u,
-    0x00000298u,0x0004003du,0x00000017u,0x0000029au,0x0000002eu,0x0003003eu,0x00000299u,0x0000029au,
-    0x0004003du,0x00000017u,0x0000029cu,0x0000002fu,0x0003003eu,0x0000029bu,0x0000029cu,0x00070039u,
-    0x00000017u,0x0000029du,0x0000001du,0x00000297u,0x00000299u,0x0000029bu,0x0003003eu,0x00000296u,
-    0x0000029du,0x0003003eu,0x0000029eu,0x00000050u,0x000200f9u,0x0000029fu,0x000200f8u,0x0000029fu,
-    0x000400f6u,0x000002a1u,0x000002a2u,0x00000000u,0x000200f9u,0x000002a3u,0x000200f8u,0x000002a3u,
-    0x0004003du,0x00000006u,0x000002a4u,0x0000029eu,0x000500b0u,0x0000000fu,0x000002a5u,0x000002a4u,
-    0x000000b3u,0x000400fau,0x000002a5u,0x000002a0u,0x000002a1u,0x000200f8u,0x000002a0u,0x0004003du,
-    0x00000006u,0x000002a7u,0x0000029eu,0x000500aau,0x0000000fu,0x000002a8u,0x000002a7u,0x00000081u,
-    0x000600a9u,0x00000008u,0x000002aau,0x000002a8u,0x0000005au,0x000002a9u,0x0003003eu,0x000002a6u,
-    0x000002aau,0x0004003du,0x00000006u,0x000002acu,0x0000029eu,0x0004003du,0x00000006u,0x000002adu,
-    0x0000002du,0x00050080u,0x00000006u,0x000002aeu,0x000002adu,0x0000011au,0x0004003du,0x00000006u,
-    0x000002afu,0x0000029eu,0x00070041u,0x00000041u,0x000002b0u,0x00000037u,0x00000039u,0x000002aeu,
-    0x000002afu,0x0004003du,0x00000008u,0x000002b1u,0x000002b0u,0x0004003du,0x00000008u,0x000002b2u,
-    0x000002a6u,0x00050085u,0x00000008u,0x000002b3u,0x000002b1u,0x000002b2u,0x00050041u,0x0000000eu,
-    0x000002b4u,0x00000296u,0x00000050u,0x0004003du,0x00000008u,0x000002b5u,0x000002b4u,0x00050085u,
-    0x00000008u,0x000002b6u,0x000002b3u,0x000002b5u,0x00050041u,0x0000000eu,0x000002b7u,0x000002abu,
-    0x000002acu,0x0003003eu,0x000002b7u,0x000002b6u,0x0004003du,0x00000006u,0x000002b8u,0x0000029eu,
-    0x0004003du,0x00000006u,0x000002b9u,0x0000029eu,0x00050041u,0x0000000eu,0x000002bau,0x000002abu,
-    0x000002b9u,0x0004003du,0x00000008u,0x000002bbu,0x000002bau,0x0004003du,0x00000006u,0x000002bcu,
-    0x0000002du,0x00050080u,0x00000006u,0x000002bdu,0x000002bcu,0x00000123u,0x0004003du,0x00000006u,
-    0x000002beu,0x0000029eu,0x00070041u,0x00000041u,0x000002bfu,0x00000037u,0x00000039u,0x000002bdu,
-    0x000002beu,0x0004003du,0x00000008u,0x000002c0u,0x000002bfu,0x0004003du,0x00000008u,0x000002c1u,
-    0x000002a6u,0x00050085u,0x00000008u,0x000002c2u,0x000002c0u,0x000002c1u,0x00050041u,0x0000000eu,
-    0x000002c3u,0x00000296u,0x00000081u,0x0004003du,0x00000008u,0x000002c4u,0x000002c3u,0x00050085u,
-    0x00000008u,0x000002c5u,0x000002c2u,0x000002c4u,0x00050081u,0x00000008u,0x000002c6u,0x000002bbu,
-    0x000002c5u,0x00050041u,0x0000000eu,0x000002c7u,0x000002abu,0x000002b8u,0x0003003eu,0x000002c7u,
-    0x000002c6u,0x0004003du,0x00000006u,0x000002c8u,0x0000029eu,0x0004003du,0x00000006u,0x000002c9u,
-    0x0000029eu,0x00050041u,0x0000000eu,0x000002cau,0x000002abu,0x000002c9u,0x0004003du,0x00000008u,
-    0x000002cbu,0x000002cau,0x0004003du,0x00000006u,0x000002ccu,0x0000002du,0x00050080u,0x00000006u,
-    0x000002cdu,0x000002ccu,0x0000012du,0x0004003du,0x00000006u,0x000002ceu,0x0000029eu,0x00070041u,
-    0x00000041u,0x000002cfu,0x00000037u,0x00000039u,0x000002cdu,0x000002ceu,0x0004003du,0x00000008u,
-    0x000002d0u,0x000002cfu,0x0004003du,0x00000008u,0x000002d1u,0x000002a6u,0x00050085u,0x00000008u,
-    0x000002d2u,0x000002d0u,0x000002d1u,0x00050041u,0x0000000eu,0x000002d3u,0x00000296u,0x00000048u,
-    0x0004003du,0x00000008u,0x000002d4u,0x000002d3u,0x00050085u,0x00000008u,0x000002d5u,0x000002d2u,
-    0x000002d4u,0x00050081u,0x00000008u,0x000002d6u,0x000002cbu,0x000002d5u,0x00050041u,0x0000000eu,
-    0x000002d7u,0x000002abu,0x000002c8u,0x0003003eu,0x000002d7u,0x000002d6u,0x000200f9u,0x000002a2u,
-    0x000200f8u,0x000002a2u,0x0004003du,0x00000006u,0x000002d8u,0x0000029eu,0x00050080u,0x00000006u,
-    0x000002d9u,0x000002d8u,0x000000d4u,0x0003003eu,0x0000029eu,0x000002d9u,0x000200f9u,0x0000029fu,
-    0x000200f8u,0x000002a1u,0x00050041u,0x0000000eu,0x000002dbu,0x000002abu,0x00000048u,0x0004003du,
-    0x00000008u,0x000002dcu,0x000002dbu,0x00050081u,0x00000008u,0x000002ddu,0x000002dcu,0x0000005au,
-    0x0003003eu,0x000002dau,0x000002ddu,0x00050041u,0x0000000eu,0x000002dfu,0x000002abu,0x00000050u,
-    0x0004003du,0x00000008u,0x000002e0u,0x000002dfu,0x00050041u,0x0000000eu,0x000002e1u,0x000002abu,
-    0x00000050u,0x0004003du,0x00000008u,0x000002e2u,0x000002e1u,0x00050085u,0x00000008u,0x000002e3u,
-    0x000002e0u,0x000002e2u,0x00050041u,0x0000000eu,0x000002e4u,0x000002abu,0x00000081u,0x0004003du,
-    0x00000008u,0x000002e5u,0x000002e4u,0x00050041u,0x0000000eu,0x000002e6u,0x000002abu,0x00000081u,
-    0x0004003du,0x00000008u,0x000002e7u,0x000002e6u,0x00050085u,0x00000008u,0x000002e8u,0x000002e5u,
-    0x000002e7u,0x00050081u,0x00000008u,0x000002e9u,0x000002e3u,0x000002e8u,0x0003003eu,0x000002deu,
-    0x000002e9u,0x0004003du,0x00000008u,0x000002eau,0x000002deu,0x0004003du,0x00000008u,0x000002ebu,
-    0x000002dau,0x0004003du,0x00000008u,0x000002ecu,0x000002dau,0x00050085u,0x00000008u,0x000002edu,
-    0x000002ebu,0x000002ecu,0x00050081u,0x00000008u,0x000002eeu,0x000002eau,0x000002edu,0x0003003eu,
-    0x000002deu,0x000002eeu,0x0004003du,0x00000008u,0x000002f0u,0x000002deu,0x000500bau,0x0000000fu,
-    0x000002f1u,0x000002f0u,0x00000053u,0x000300f7u,0x000002f4u,0x00000000u,0x000400fau,0x000002f1u,
-    0x000002f3u,0x000002f8u,0x000200f8u,0x000002f3u,0x0004003du,0x00000008u,0x000002f5u,0x000002deu,
-    0x0006000cu,0x00000008u,0x000002f6u,0x00000001u,0x0000001fu,0x000002f5u,0x00050088u,0x00000008u,
-    0x000002f7u,0x0000005au,0x000002f6u,0x0003003eu,0x000002f2u,0x000002f7u,0x000200f9u,0x000002f4u,
-    0x000200f8u,0x000002f8u,0x0003003eu,0x000002f2u,0x00000053u,0x000200f9u,0x000002f4u,0x000200f8u,
-    0x000002f4u,0x0004003du,0x00000008u,0x000002f9u,0x000002f2u,0x0003003eu,0x000002efu,0x000002f9u,
-    0x00050041u,0x0000000eu,0x000002fbu,0x000002abu,0x00000050u,0x0004003du,0x00000008u,0x000002fcu,
-    0x000002fbu,0x0004003du,0x00000008u,0x000002fdu,0x000002efu,0x00050085u,0x00000008u,0x000002feu,
-    0x000002fcu,0x000002fdu,0x00050085u,0x00000008u,0x000002ffu,0x000002feu,0x000002fau,0x00050081u,
-    0x00000008u,0x00000300u,0x000002fau,0x000002ffu,0x00050041u,0x0000000eu,0x00000301u,0x000002abu,
-    0x00000081u,0x0004003du,0x00000008u,0x00000302u,0x00000301u,0x0004003du,0x00000008u,0x00000303u,
-    0x000002efu,0x00050085u,0x00000008u,0x00000304u,0x00000302u,0x00000303u,0x00050085u,0x00000008u,
-    0x00000305u,0x00000304u,0x000002fau,0x00050081u,0x00000008u,0x00000306u,0x000002fau,0x00000305u,
-    0x00060050u,0x00000017u,0x00000307u,0x00000300u,0x00000306u,0x0000005au,0x0003003eu,0x00000277u,
-    0x00000307u,0x0003003eu,0x00000286u,0x00000308u,0x0004003du,0x00000006u,0x00000309u,0x00000262u,
-    0x000500c7u,0x00000006u,0x0000030au,0x00000309u,0x0000003cu,0x000500abu,0x0000000fu,0x0000030bu,
-    0x0000030au,0x00000050u,0x000300f7u,0x0000030du,0x00000000u,0x000400fau,0x0000030bu,0x0000030cu,
-    0x0000030du,0x000200f8u,0x0000030cu,0x0004003du,0x00000006u,0x0000030eu,0x00000262u,0x000500c7u,
-    0x00000006u,0x0000030fu,0x0000030eu,0x00000136u,0x000500abu,0x0000000fu,0x00000310u,0x0000030fu,
-    0x00000050u,0x000300f7u,0x00000312u,0x00000000u,0x000400fau,0x00000310u,0x00000311u,0x00000324u,
-    0x000200f8u,0x00000311u,0x0004003du,0x00000006u,0x00000314u,0x0000002du,0x0003003eu,0x00000313u,
-    0x00000314u,0x0004003du,0x00000006u,0x00000316u,0x0000026cu,0x0003003eu,0x00000315u,0x00000316u,
-    0x0004003du,0x00000006u,0x00000318u,0x00000262u,0x0003003eu,0x00000317u,0x00000318u,0x0004003du,
-    0x00000017u,0x0000031au,0x0000002eu,0x0003003eu,0x00000319u,0x0000031au,0x0004003du,0x00000017u,
-    0x0000031cu,0x0000002fu,0x0003003eu,0x0000031bu,0x0000031cu,0x0004003du,0x0000001fu,0x0000031eu,
-    0x00000288u,0x0008004fu,0x00000017u,0x0000031fu,0x0000031eu,0x0000031eu,0x00000000u,0x00000001u,
-    0x00000002u,0x0003003eu,0x0000031du,0x0000031fu,0x0004003du,0x00000017u,0x00000321u,0x00000296u,
-    0x0003003eu,0x00000320u,0x00000321u,0x0003003eu,0x00000322u,0x00000243u,0x000c0039u,0x0000001fu,
-    0x00000323u,0x00000029u,0x00000313u,0x00000315u,0x00000317u,0x00000319u,0x0000031bu,0x0000031du,
-    0x00000320u,0x00000322u,0x0003003eu,0x00000286u,0x00000323u,0x000200f9u,0x00000312u,0x000200f8u,
-    0x00000324u,0x0004003du,0x0000001fu,0x00000325u,0x00000288u,0x0008004fu,0x00000017u,0x00000326u,
-    0x00000325u,0x00000325u,0x00000000u,0x00000001u,0x00000002u,0x00050051u,0x00000008u,0x00000327u,
-    0x00000326u,0x00000000u,0x00050051u,0x00000008u,0x00000328u,0x00000326u,0x00000001u,0x00050051u,
-    0x00000008u,0x00000329u,0x00000326u,0x00000002u,0x00070050u,0x0000001fu,0x0000032au,0x00000327u,
-    0x00000328u,0x00000329u,0x0000005au,0x0003003eu,0x00000286u,0x0000032au,0x000200f9u,0x00000312u,
-    0x000200f8u,0x00000312u,0x000200f9u,0x0000030du,0x000200f8u,0x0000030du,0x0004003du,0x00000006u,
-    0x0000032eu,0x0000026cu,0x0003003eu,0x0000032du,0x0000032eu,0x0003003eu,0x0000032fu,0x0000032cu,
-    0x00060039u,0x00000008u,0x00000330u,0x0000000cu,0x0000032du,0x0000032fu,0x0004003du,0x00000006u,
-    0x00000333u,0x0000026cu,0x0003003eu,0x00000332u,0x00000333u,0x0003003eu,0x00000334u,0x00000331u,
-    0x00060039u,0x00000008u,0x00000335u,0x0000000cu,0x00000332u,0x00000334u,0x00050041u,0x0000000eu,
-    0x00000336u,0x000002abu,0x00000048u,0x0004003du,0x00000008u,0x00000337u,0x00000336u,0x00050085u,
-    0x00000008u,0x00000338u,0x00000335u,0x00000337u,0x00050081u,0x00000008u,0x00000339u,0x00000330u,
-    0x00000338u,0x0003003eu,0x0000032bu,0x00000339u,0x0004003du,0x00000008u,0x0000033cu,0x0000032bu,
-    0x000500beu,0x0000000fu,0x0000033eu,0x0000033cu,0x0000033du,0x000300f7u,0x00000341u,0x00000000u,
-    0x000400fau,0x0000033eu,0x00000340u,0x00000343u,0x000200f8u,0x00000340u,0x0003003eu,0x0000033fu,
-    0x00000342u,0x000200f9u,0x00000341u,0x000200f8u,0x00000343u,0x0004003du,0x00000008u,0x00000344u,
-    0x0000032bu,0x000500b8u,0x0000000fu,0x00000346u,0x00000344u,0x00000345u,0x000300f7u,0x00000349u,
-    0x00000000u,0x000400fau,0x00000346u,0x00000348u,0x0000034bu,0x000200f8u,0x00000348u,0x0003003eu,
-    0x00000347u,0x0000034au,0x000200f9u,0x00000349u,0x000200f8u,0x0000034bu,0x0004003du,0x00000008u,
-    0x0000034cu,0x0000032bu,0x0004006eu,0x00000038u,0x0000034du,0x0000034cu,0x0003003eu,0x00000347u,
-    0x0000034du,0x000200f9u,0x00000349u,0x000200f8u,0x00000349u,0x0004003du,0x00000038u,0x0000034eu,
-    0x00000347u,0x0003003eu,0x0000033fu,0x0000034eu,0x000200f9u,0x00000341u,0x000200f8u,0x00000341u,
-    0x0004003du,0x00000038u,0x0000034fu,0x0000033fu,0x0003003eu,0x0000033bu,0x0000034fu,0x0004003du,
-    0x00000038u,0x00000350u,0x0000033bu,0x0004007cu,0x00000006u,0x00000351u,0x00000350u,0x000500c7u,
-    0x00000006u,0x00000353u,0x00000351u,0x00000352u,0x00040070u,0x00000008u,0x00000354u,0x00000353u,
-    0x00050088u,0x00000008u,0x00000355u,0x00000354u,0x00000209u,0x00050041u,0x0000000eu,0x00000356u,
-    0x00000286u,0x000000b3u,0x0003003eu,0x00000356u,0x00000355u,0x0004003du,0x00000006u,0x00000357u,
-    0x00000267u,0x000500c7u,0x00000006u,0x00000358u,0x00000357u,0x00000048u,0x000500abu,0x0000000fu,
-    0x00000359u,0x00000358u,0x00000050u,0x000300f7u,0x0000035bu,0x00000000u,0x000400fau,0x00000359u,
-    0x0000035au,0x0000035bu,0x000200f8u,0x0000035au,0x00050041u,0x0000000eu,0x0000035cu,0x00000286u,
-    0x000000b3u,0x0004003du,0x00000008u,0x0000035du,0x0000035cu,0x00050085u,0x00000008u,0x0000035fu,
-    0x0000035du,0x0000035eu,0x00050041u,0x0000000eu,0x00000360u,0x00000286u,0x000000b3u,0x0003003eu,
-    0x00000360u,0x0000035fu,0x000200f9u,0x0000035bu,0x000200f8u,0x0000035bu,0x000200f9u,0x00000295u,
-    0x000200f8u,0x00000361u,0x0004003du,0x00000006u,0x00000362u,0x00000262u,0x000500c7u,0x00000006u,
-    0x00000364u,0x00000362u,0x00000363u,0x000500abu,0x0000000fu,0x00000365u,0x00000364u,0x00000050u,
-    0x000300f7u,0x00000367u,0x00000000u,0x000400fau,0x00000365u,0x00000366u,0x00000367u,0x000200f8u,
-    0x00000366u,0x0004003du,0x00000006u,0x0000036au,0x0000002du,0x0003003eu,0x00000369u,0x0000036au,
-    0x0004003du,0x00000006u,0x0000036cu,0x0000026cu,0x0003003eu,0x0000036bu,0x0000036cu,0x0004003du,
-    0x00000006u,0x0000036eu,0x00000262u,0x0003003eu,0x0000036du,0x0000036eu,0x0004003du,0x00000017u,
-    0x00000370u,0x0000002eu,0x0003003eu,0x0000036fu,0x00000370u,0x0004003du,0x00000017u,0x00000372u,
-    0x0000002fu,0x0003003eu,0x00000371u,0x00000372u,0x0004003du,0x0000001fu,0x00000374u,0x00000288u,
-    0x0008004fu,0x00000017u,0x00000375u,0x00000374u,0x00000374u,0x00000000u,0x00000001u,0x00000002u,
-    0x0003003eu,0x00000373u,0x00000375u,0x0003003eu,0x00000376u,0x00000159u,0x0003003eu,0x00000377u,
-    0x00000368u,0x000c0039u,0x0000001fu,0x00000378u,0x00000029u,0x00000369u,0x0000036bu,0x0000036du,
-    0x0000036fu,0x00000371u,0x00000373u,0x00000376u,0x00000377u,0x0003003eu,0x00000286u,0x00000378u,
-    0x00050041u,0x0000000eu,0x00000379u,0x00000286u,0x000000b3u,0x0004003du,0x00000008u,0x0000037au,
-    0x00000379u,0x00050041u,0x0000000eu,0x0000037bu,0x00000271u,0x00000050u,0x0004003du,0x00000008u,
-    0x0000037cu,0x0000037bu,0x00050085u,0x00000008u,0x0000037du,0x0000037au,0x0000037cu,0x00050041u,
-    0x0000000eu,0x0000037eu,0x00000286u,0x000000b3u,0x0003003eu,0x0000037eu,0x0000037du,0x000200f9u,
-    0x00000367u,0x000200f8u,0x00000367u,0x000200f9u,0x00000295u,0x000200f8u,0x00000295u,0x0004003du,
-    0x00000017u,0x0000037fu,0x00000277u,0x0003003eu,0x00000030u,0x0000037fu,0x0004003du,0x0000001fu,
-    0x00000380u,0x00000286u,0x0003003eu,0x00000031u,0x00000380u,0x000100fdu,0x00010038u,
-};
-constexpr std::uint32_t vulkanFragmentSPIRV[]={
-    0x07230203u,0x00010000u,0x0008000bu,0x000002d9u,0x00000000u,0x00020011u,0x00000001u,0x00020011u,
-    0x00000032u,0x0006000bu,0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,
-    0x00000000u,0x00000001u,0x000b000fu,0x00000004u,0x00000004u,0x6e69616du,0x00000000u,0x000000f4u,
-    0x000000fcu,0x00000106u,0x00000116u,0x00000145u,0x000001e0u,0x00030010u,0x00000004u,0x00000007u,
-    0x00030003u,0x00000002u,0x000001c2u,0x00040005u,0x00000004u,0x6e69616du,0x00000000u,0x00060005u,
-    0x0000000cu,0x746c6966u,0x78467265u,0x76286161u,0x003b3266u,0x00030005u,0x0000000bu,0x00007675u,
-    0x00040005u,0x0000000eu,0x65786970u,0x0000006cu,0x00050005u,0x00000013u,0x65546975u,0x72757478u,
-    0x00000065u,0x00040005u,0x0000001eu,0x746e6563u,0x00007265u,0x00040005u,0x00000024u,0x6464696du,
-    0x0000656cu,0x00030005u,0x0000002du,0x0000776eu,0x00030005u,0x00000038u,0x0000656eu,0x00030005u,
-    0x00000042u,0x00007773u,0x00030005u,0x0000004cu,0x00006573u,0x00030005u,0x00000056u,0x00776f6cu,
-    0x00040005u,0x00000060u,0x68676968u,0x00000000u,0x00050005u,0x00000078u,0x65726964u,0x6f697463u,
-    0x0000006eu,0x00050005u,0x00000088u,0x75646572u,0x6f697463u,0x0000006eu,0x00040005u,0x000000aau,
-    0x7272616eu,0x0000776fu,0x00040005u,0x000000bfu,0x65646977u,0x00000000u,0x00050005u,0x000000d4u,
-    0x646e6163u,0x74616469u,0x00000065u,0x00080005u,0x000000ecu,0x6574616du,0x6c616972u,0x74786554u,
-    0x46657275u,0x74636e75u,0x006e6f69u,0x00040005u,0x000000f1u,0x65657267u,0x0000006eu,0x00060005u,
-    0x000000f4u,0x465f6c67u,0x43676172u,0x64726f6fu,0x00000000u,0x00060005u,0x000000fcu,0x67617266u,
-    0x746e656du,0x6f6c6f43u,0x00000072u,0x00030005u,0x00000104u,0x00007675u,0x00030005u,0x00000106u,
-    0x00717675u,0x00030005u,0x0000010fu,0x00646f6cu,0x00060005u,0x00000116u,0x50646f6cu,0x6d617261u,
-    0x72657465u,0x00000073u,0x00040005u,0x0000011du,0x65786574u,0x0000006cu,0x00080005u,0x0000011eu,
-    0x6574616du,0x6c616972u,0x696e694du,0x61636966u,0x6e6f6974u,0x00000000u,0x00060005u,0x00000124u,
-    0x67616d69u,0x78655465u,0x65727574u,0x00000000u,0x00070005u,0x00000132u,0x6e67616du,0x65696669u,
-    0x78655464u,0x65727574u,0x00000000u,0x00040005u,0x00000140u,0x72756f73u,0x00006563u,0x00040005u,
-    0x00000145u,0x6f6c6f63u,0x00000072u,0x00050005u,0x0000014du,0x74736564u,0x74616e69u,0x006e6f69u,
-    0x00040005u,0x00000157u,0x75736572u,0x0000746cu,0x00060005u,0x0000015eu,0x77617244u,0x61726150u,
-    0x6574656du,0x00007372u,0x00070006u,0x0000015eu,0x00000000u,0x74786574u,0x46657275u,0x74636e75u,
-    0x006e6f69u,0x00060006u,0x0000015eu,0x00000001u,0x68706c61u,0x73655461u,0x00000074u,0x00060006u,
-    0x0000015eu,0x00000002u,0x53646f6cu,0x656c6163u,0x00000000u,0x00070006u,0x0000015eu,0x00000003u,
-    0x696e696du,0x61636966u,0x6e6f6974u,0x00000000u,0x00040005u,0x00000160u,0x77617264u,0x00000000u,
-    0x00040005u,0x00000183u,0x74706564u,0x00000068u,0x00050005u,0x0000018cu,0x72756f73u,0x65446563u,
-    0x00687470u,0x00060005u,0x00000196u,0x70796c47u,0x6d615368u,0x6e696c70u,0x00000067u,0x00050006u,
-    0x00000196u,0x00000000u,0x6e756f62u,0x00007364u,0x00060005u,0x00000198u,0x70796c67u,0x6d615368u,
-    0x6e696c70u,0x00000067u,0x00030005u,0x000001bdu,0x00000071u,0x00030005u,0x000001cdu,0x00646f6cu,
-    0x00030005u,0x000001d8u,0x00007675u,0x00070005u,0x000001e0u,0x70796c67u,0x756f4268u,0x4973646eu,
-    0x7865646eu,0x00000000u,0x00050005u,0x000001e5u,0x74636572u,0x6c676e61u,0x00000065u,0x00080005u,
-    0x000001efu,0x6574616du,0x6c616972u,0x6d616c43u,0x706f5470u,0x7466654cu,0x00000000u,0x00040005u,
-    0x000001f3u,0x65747865u,0x0000746eu,0x00040005u,0x00000208u,0x65786970u,0x0000006cu,0x00040005u,
-    0x0000020du,0x61726170u,0x0000006du,0x00050005u,0x00000215u,0x72726f63u,0x65746365u,0x00000064u,
-    0x00050005u,0x0000023cu,0x706d6173u,0x6f43656cu,0x00726f6cu,0x00070005u,0x00000260u,0x6574616du,
-    0x6c616972u,0x74786554u,0x6e697275u,0x00000067u,0x00040005u,0x00000264u,0x75736572u,0x0000746cu,
-    0x00070005u,0x000002a1u,0x6574616du,0x6c616972u,0x68706c41u,0x73655461u,0x00000074u,0x00090005u,
-    0x000002bau,0x776f6873u,0x65736163u,0x69766e45u,0x6d6e6f72u,0x42746e65u,0x646e656cu,0x00000000u,
-    0x00040005u,0x000002beu,0x72756f73u,0x00006563u,0x00050005u,0x000002c8u,0x72756f73u,0x6c416563u,
-    0x00616870u,0x00040047u,0x00000013u,0x00000021u,0x00000002u,0x00040047u,0x00000013u,0x00000022u,
-    0x00000000u,0x00040047u,0x000000ecu,0x00000001u,0x00000000u,0x00040047u,0x000000f4u,0x0000000bu,
-    0x0000000fu,0x00040047u,0x000000fcu,0x0000001eu,0x00000000u,0x00040047u,0x00000106u,0x0000001eu,
-    0x00000000u,0x00030047u,0x00000116u,0x0000000eu,0x00040047u,0x00000116u,0x0000001eu,0x00000002u,
-    0x00040047u,0x0000011eu,0x00000001u,0x00000002u,0x00040047u,0x00000124u,0x00000021u,0x00000000u,
-    0x00040047u,0x00000124u,0x00000022u,0x00000000u,0x00040047u,0x00000132u,0x00000021u,0x00000001u,
-    0x00040047u,0x00000132u,0x00000022u,0x00000000u,0x00040047u,0x00000145u,0x0000001eu,0x00000001u,
-    0x00030047u,0x0000015eu,0x00000002u,0x00050048u,0x0000015eu,0x00000000u,0x00000023u,0x00000000u,
-    0x00050048u,0x0000015eu,0x00000001u,0x00000023u,0x00000004u,0x00050048u,0x0000015eu,0x00000002u,
-    0x00000023u,0x00000008u,0x00050048u,0x0000015eu,0x00000003u,0x00000023u,0x0000000cu,0x00040047u,
-    0x00000195u,0x00000006u,0x00000010u,0x00030047u,0x00000196u,0x00000003u,0x00040048u,0x00000196u,
-    0x00000000u,0x00000018u,0x00050048u,0x00000196u,0x00000000u,0x00000023u,0x00000000u,0x00030047u,
-    0x00000198u,0x00000018u,0x00040047u,0x00000198u,0x00000021u,0x00000000u,0x00040047u,0x00000198u,
-    0x00000022u,0x00000001u,0x00030047u,0x000001e0u,0x0000000eu,0x00040047u,0x000001e0u,0x0000001eu,
-    0x00000003u,0x00040047u,0x000001efu,0x00000001u,0x00000004u,0x00040047u,0x00000260u,0x00000001u,
-    0x00000003u,0x00040047u,0x000002a1u,0x00000001u,0x00000001u,0x00040047u,0x000002bau,0x00000001u,
-    0x00000005u,0x00020013u,0x00000002u,0x00030021u,0x00000003u,0x00000002u,0x00030016u,0x00000006u,
-    0x00000020u,0x00040017u,0x00000007u,0x00000006u,0x00000002u,0x00040020u,0x00000008u,0x00000007u,
-    0x00000007u,0x00040017u,0x00000009u,0x00000006u,0x00000004u,0x00040021u,0x0000000au,0x00000009u,
-    0x00000008u,0x0004002bu,0x00000006u,0x0000000fu,0x3f800000u,0x00090019u,0x00000010u,0x00000006u,
-    0x00000001u,0x00000000u,0x00000000u,0x00000000u,0x00000001u,0x00000000u,0x0003001bu,0x00000011u,
-    0x00000010u,0x00040020u,0x00000012u,0x00000000u,0x00000011u,0x0004003bu,0x00000012u,0x00000013u,
-    0x00000000u,0x00040015u,0x00000015u,0x00000020u,0x00000001u,0x0004002bu,0x00000015u,0x00000016u,
-    0x00000000u,0x00040017u,0x00000018u,0x00000015u,0x00000002u,0x00040020u,0x0000001du,0x00000007u,
-    0x00000009u,0x0004002bu,0x00000006u,0x00000021u,0x00000000u,0x00040020u,0x00000023u,0x00000007u,
-    0x00000006u,0x00040017u,0x00000025u,0x00000006u,0x00000003u,0x0004002bu,0x00000006u,0x00000028u,
-    0x3e991687u,0x0004002bu,0x00000006u,0x00000029u,0x3f1645a2u,0x0004002bu,0x00000006u,0x0000002au,
-    0x3de978d5u,0x0006002cu,0x00000025u,0x0000002bu,0x00000028u,0x00000029u,0x0000002au,0x0004002bu,
-    0x00000006u,0x00000030u,0xbf800000u,0x0005002cu,0x00000007u,0x00000031u,0x00000030u,0x00000030u,
-    0x0005002cu,0x00000007u,0x0000003bu,0x0000000fu,0x00000030u,0x0005002cu,0x00000007u,0x00000045u,
-    0x00000030u,0x0000000fu,0x0005002cu,0x00000007u,0x0000004fu,0x0000000fu,0x0000000fu,0x0004002bu,
-    0x00000006u,0x0000006du,0x3d000000u,0x0004002bu,0x00000006u,0x0000006fu,0x3e000000u,0x00020014u,
-    0x00000072u,0x0004002bu,0x00000006u,0x00000091u,0x3c000000u,0x00040015u,0x00000094u,0x00000020u,
-    0x00000000u,0x0004002bu,0x00000094u,0x00000095u,0x00000000u,0x0004002bu,0x00000094u,0x00000099u,
-    0x00000001u,0x0004002bu,0x00000006u,0x000000a2u,0xc1000000u,0x0005002cu,0x00000007u,0x000000a3u,
-    0x000000a2u,0x000000a2u,0x0004002bu,0x00000006u,0x000000a4u,0x41000000u,0x0005002cu,0x00000007u,
-    0x000000a5u,0x000000a4u,0x000000a4u,0x00040020u,0x000000a9u,0x00000007u,0x00000025u,0x0004002bu,
-    0x00000006u,0x000000abu,0x3f000000u,0x0004002bu,0x00000006u,0x000000afu,0x40c00000u,0x0004002bu,
-    0x00000006u,0x000000c2u,0x3e800000u,0x00040017u,0x000000e0u,0x00000072u,0x00000003u,0x0004002bu,
-    0x00000094u,0x000000e3u,0x00000003u,0x00040032u,0x00000015u,0x000000ecu,0x00000000u,0x0004002bu,
-    0x00000015u,0x000000edu,0x00000009u,0x00060034u,0x00000072u,0x000000eeu,0x000000aau,0x000000ecu,
-    0x000000edu,0x00040020u,0x000000f3u,0x00000001u,0x00000009u,0x0004003bu,0x000000f3u,0x000000f4u,
-    0x00000001u,0x00040020u,0x000000fbu,0x00000003u,0x00000009u,0x0004003bu,0x000000fbu,0x000000fcu,
-    0x00000003u,0x0004002bu,0x00000015u,0x00000100u,0x0000000au,0x00060034u,0x00000072u,0x00000101u,
-    0x000000aau,0x000000ecu,0x00000100u,0x00040020u,0x00000105u,0x00000001u,0x00000025u,0x0004003bu,
-    0x00000105u,0x00000106u,0x00000001u,0x0004002bu,0x00000094u,0x00000109u,0x00000002u,0x00040020u,
-    0x0000010au,0x00000001u,0x00000006u,0x00040020u,0x00000115u,0x00000001u,0x00000007u,0x0004003bu,
-    0x00000115u,0x00000116u,0x00000001u,0x00040032u,0x00000015u,0x0000011eu,0x00000000u,0x0004002bu,
-    0x00000015u,0x0000011fu,0xfffffffeu,0x00060034u,0x00000072u,0x00000120u,0x000000aau,0x0000011eu,
-    0x0000011fu,0x0004003bu,0x00000012u,0x00000124u,0x00000000u,0x0004003bu,0x00000012u,0x00000132u,
-    0x00000000u,0x0004002bu,0x00000015u,0x00000139u,0x00000002u,0x00060034u,0x00000072u,0x0000013au,
-    0x000000b1u,0x0000011eu,0x00000139u,0x0004002bu,0x00000006u,0x00000143u,0x437f0000u,0x0004003bu,
-    0x000000f3u,0x00000145u,0x00000001u,0x0004002bu,0x00000006u,0x00000159u,0x43000000u,0x0006001eu,
-    0x0000015eu,0x00000015u,0x00000015u,0x00000006u,0x00000015u,0x00040020u,0x0000015fu,0x00000009u,
-    0x0000015eu,0x0004003bu,0x0000015fu,0x00000160u,0x00000009u,0x00040020u,0x00000161u,0x00000009u,
-    0x00000006u,0x0004002bu,0x00000006u,0x00000175u,0x3fff0000u,0x0004002bu,0x00000015u,0x0000017cu,
-    0x00000005u,0x00060034u,0x00000072u,0x0000017du,0x000000aau,0x000000ecu,0x0000017cu,0x0004002bu,
-    0x00000015u,0x0000017eu,0x00000006u,0x00060034u,0x00000072u,0x0000017fu,0x000000aau,0x000000ecu,
-    0x0000017eu,0x00060034u,0x00000072u,0x00000180u,0x000000a6u,0x0000017du,0x0000017fu,0x00040020u,
-    0x0000018bu,0x00000007u,0x00000094u,0x0003001du,0x00000195u,0x00000009u,0x0003001eu,0x00000196u,
-    0x00000195u,0x00040020u,0x00000197u,0x00000002u,0x00000196u,0x0004003bu,0x00000197u,0x00000198u,
-    0x00000002u,0x0004002bu,0x00000015u,0x00000199u,0x00000003u,0x00040020u,0x0000019au,0x00000009u,
-    0x00000015u,0x0004002bu,0x00000094u,0x0000019fu,0x00000008u,0x0004002bu,0x00000094u,0x000001a1u,
-    0x000000ffu,0x00040020u,0x000001a4u,0x00000002u,0x00000009u,0x0004002bu,0x00000015u,0x000001a8u,
-    0x00000007u,0x00060034u,0x00000072u,0x000001a9u,0x000000aau,0x000000ecu,0x000001a8u,0x0004002bu,
-    0x00000015u,0x000001aau,0x00000008u,0x00060034u,0x00000072u,0x000001abu,0x000000aau,0x000000ecu,
-    0x000001aau,0x00060034u,0x00000072u,0x000001acu,0x000000a6u,0x000001a9u,0x000001abu,0x00040020u,
-    0x000001dfu,0x00000001u,0x00000094u,0x0004003bu,0x000001dfu,0x000001e0u,0x00000001u,0x00040032u,
-    0x00000015u,0x000001efu,0x00000000u,0x00060034u,0x00000072u,0x000001f0u,0x000000abu,0x000001efu,
-    0x00000016u,0x0005002cu,0x00000007u,0x000001f9u,0x000000abu,0x000000abu,0x0004002bu,0x00000006u,
-    0x000001fcu,0x3fc00000u,0x0005002cu,0x00000007u,0x000001fdu,0x000001fcu,0x000001fcu,0x0004002bu,
-    0x00000015u,0x00000201u,0x00000004u,0x00060034u,0x00000072u,0x00000202u,0x000000aau,0x000000ecu,
-    0x00000201u,0x0004002bu,0x00000015u,0x00000203u,0x0000000bu,0x00060034u,0x00000072u,0x00000204u,
-    0x000000aau,0x000000ecu,0x00000203u,0x00060034u,0x00000072u,0x00000205u,0x000000a6u,0x00000202u,
-    0x00000204u,0x00060034u,0x00000072u,0x00000209u,0x000000aau,0x000000ecu,0x00000201u,0x0004002bu,
-    0x00000015u,0x0000021fu,0x00000001u,0x0004002bu,0x00000006u,0x00000223u,0x42c80000u,0x0004002bu,
-    0x00000015u,0x00000238u,0xffffffffu,0x00060034u,0x00000072u,0x00000239u,0x000000aau,0x0000011eu,
-    0x00000238u,0x00060034u,0x00000072u,0x00000241u,0x000000aau,0x0000011eu,0x0000011fu,0x00060034u,
-    0x00000072u,0x00000257u,0x000000b1u,0x0000011eu,0x00000139u,0x00040032u,0x00000015u,0x00000260u,
-    0x00000001u,0x00060034u,0x00000072u,0x00000261u,0x000000aau,0x00000260u,0x00000016u,0x0004002bu,
-    0x00000006u,0x00000267u,0x3f008081u,0x00060034u,0x00000072u,0x00000270u,0x000000aau,0x000000ecu,
-    0x00000016u,0x00060034u,0x00000072u,0x00000277u,0x000000aau,0x000000ecu,0x0000021fu,0x00060034u,
-    0x00000072u,0x0000027cu,0x000000aau,0x000000ecu,0x00000139u,0x00040032u,0x00000015u,0x000002a1u,
-    0x00000000u,0x00060034u,0x00000072u,0x000002a2u,0x000000aau,0x000002a1u,0x0000021fu,0x00060034u,
-    0x00000072u,0x000002acu,0x000000aau,0x000002a1u,0x00000139u,0x0004002bu,0x00000006u,0x000002b4u,
-    0x42400000u,0x00040032u,0x00000015u,0x000002bau,0x00000000u,0x00060034u,0x00000072u,0x000002bbu,
-    0x000000abu,0x000002bau,0x00000016u,0x0006002cu,0x00000025u,0x000002c2u,0x00000021u,0x00000021u,
-    0x00000021u,0x0006002cu,0x00000025u,0x000002c3u,0x00000143u,0x00000143u,0x00000143u,0x00050036u,
-    0x00000002u,0x00000004u,0x00000000u,0x00000003u,0x000200f8u,0x00000005u,0x0004003bu,0x00000023u,
-    0x000000f1u,0x00000007u,0x0004003bu,0x00000008u,0x00000104u,0x00000007u,0x0004003bu,0x00000023u,
-    0x0000010fu,0x00000007u,0x0004003bu,0x0000001du,0x0000011du,0x00000007u,0x0004003bu,0x0000001du,
-    0x00000121u,0x00000007u,0x0004003bu,0x0000001du,0x0000012fu,0x00000007u,0x0004003bu,0x000000a9u,
-    0x00000140u,0x00000007u,0x0004003bu,0x000000a9u,0x0000014du,0x00000007u,0x0004003bu,0x000000a9u,
-    0x00000157u,0x00000007u,0x0004003bu,0x00000023u,0x00000183u,0x00000007u,0x0004003bu,0x0000018bu,
-    0x0000018cu,0x00000007u,0x0004003bu,0x00000023u,0x000001bdu,0x00000007u,0x0004003bu,0x00000023u,
-    0x000001c1u,0x00000007u,0x0004003bu,0x00000023u,0x000001cdu,0x00000007u,0x0004003bu,0x00000008u,
-    0x000001d8u,0x00000007u,0x0004003bu,0x0000001du,0x000001e5u,0x00000007u,0x0004003bu,0x00000008u,
-    0x000001f3u,0x00000007u,0x0004003bu,0x0000001du,0x00000208u,0x00000007u,0x0004003bu,0x0000001du,
-    0x0000020au,0x00000007u,0x0004003bu,0x00000008u,0x0000020du,0x00000007u,0x0004003bu,0x000000a9u,
-    0x00000215u,0x00000007u,0x0004003bu,0x0000001du,0x0000023cu,0x00000007u,0x0004003bu,0x0000001du,
-    0x0000024eu,0x00000007u,0x0004003bu,0x0000001du,0x00000264u,0x00000007u,0x0004003bu,0x000000a9u,
-    0x000002beu,0x00000007u,0x0004003bu,0x00000023u,0x000002c8u,0x00000007u,0x000300f7u,0x000000f0u,
-    0x00000000u,0x000400fau,0x000000eeu,0x000000efu,0x000000f0u,0x000200f8u,0x000000efu,0x0004003du,
-    0x00000011u,0x000000f2u,0x00000013u,0x0004003du,0x00000009u,0x000000f5u,0x000000f4u,0x0007004fu,
-    0x00000007u,0x000000f6u,0x000000f5u,0x000000f5u,0x00000000u,0x00000001u,0x0004006eu,0x00000018u,
-    0x000000f7u,0x000000f6u,0x00040064u,0x00000010u,0x000000f8u,0x000000f2u,0x0007005fu,0x00000009u,
-    0x000000f9u,0x000000f8u,0x000000f7u,0x00000002u,0x00000016u,0x00050051u,0x00000006u,0x000000fau,
-    0x000000f9u,0x00000001u,0x0003003eu,0x000000f1u,0x000000fau,0x0004003du,0x00000006u,0x000000fdu,
-    0x000000f1u,0x00070050u,0x00000009u,0x000000feu,0x000000fdu,0x000000fdu,0x000000fdu,0x0000000fu,
-    0x0003003eu,0x000000fcu,0x000000feu,0x000100fdu,0x000200f8u,0x000000f0u,0x000300f7u,0x00000103u,
-    0x00000000u,0x000400fau,0x00000101u,0x00000102u,0x00000103u,0x000200f8u,0x00000102u,0x0004003du,
-    0x00000025u,0x00000107u,0x00000106u,0x0007004fu,0x00000007u,0x00000108u,0x00000107u,0x00000107u,
-    0x00000000u,0x00000001u,0x00050041u,0x0000010au,0x0000010bu,0x00000106u,0x00000109u,0x0004003du,
-    0x00000006u,0x0000010cu,0x0000010bu,0x00050050u,0x00000007u,0x0000010du,0x0000010cu,0x0000010cu,
-    0x00050088u,0x00000007u,0x0000010eu,0x00000108u,0x0000010du,0x0003003eu,0x00000104u,0x0000010eu,
-    0x00050041u,0x0000010au,0x00000110u,0x00000106u,0x00000109u,0x0004003du,0x00000006u,0x00000111u,
-    0x00000110u,0x0006000cu,0x00000006u,0x00000112u,0x00000001u,0x00000004u,0x00000111u,0x0006000cu,
-    0x00000006u,0x00000113u,0x00000001u,0x0000001eu,0x00000112u,0x0004007fu,0x00000006u,0x00000114u,
-    0x00000113u,0x00050041u,0x0000010au,0x00000117u,0x00000116u,0x00000095u,0x0004003du,0x00000006u,
-    0x00000118u,0x00000117u,0x00050085u,0x00000006u,0x00000119u,0x00000114u,0x00000118u,0x00050041u,
-    0x0000010au,0x0000011au,0x00000116u,0x00000099u,0x0004003du,0x00000006u,0x0000011bu,0x0000011au,
-    0x00050081u,0x00000006u,0x0000011cu,0x00000119u,0x0000011bu,0x0003003eu,0x0000010fu,0x0000011cu,
-    0x000300f7u,0x00000123u,0x00000000u,0x000400fau,0x00000120u,0x00000122u,0x0000012cu,0x000200f8u,
-    0x00000122u,0x0004003du,0x00000011u,0x00000125u,0x00000124u,0x0004003du,0x00000007u,0x00000126u,
-    0x00000104u,0x0004003du,0x00000007u,0x00000127u,0x00000104u,0x000400cfu,0x00000007u,0x00000128u,
-    0x00000127u,0x0004003du,0x00000007u,0x00000129u,0x00000104u,0x000400d0u,0x00000007u,0x0000012au,
-    0x00000129u,0x00080058u,0x00000009u,0x0000012bu,0x00000125u,0x00000126u,0x00000004u,0x00000128u,
-    0x0000012au,0x0003003eu,0x00000121u,0x0000012bu,0x000200f9u,0x00000123u,0x000200f8u,0x0000012cu,
-    0x0004003du,0x00000006u,0x0000012du,0x0000010fu,0x000500bcu,0x00000072u,0x0000012eu,0x0000012du,
-    0x00000021u,0x000300f7u,0x00000131u,0x00000000u,0x000400fau,0x0000012eu,0x00000130u,0x00000136u,
-    0x000200f8u,0x00000130u,0x0004003du,0x00000011u,0x00000133u,0x00000132u,0x0004003du,0x00000007u,
-    0x00000134u,0x00000104u,0x00070058u,0x00000009u,0x00000135u,0x00000133u,0x00000134u,0x00000002u,
-    0x00000021u,0x0003003eu,0x0000012fu,0x00000135u,0x000200f9u,0x00000131u,0x000200f8u,0x00000136u,
-    0x0004003du,0x00000011u,0x00000137u,0x00000124u,0x0004003du,0x00000007u,0x00000138u,0x00000104u,
-    0x0004003du,0x00000006u,0x0000013bu,0x0000010fu,0x000600a9u,0x00000006u,0x0000013cu,0x0000013au,
-    0x00000021u,0x0000013bu,0x00070058u,0x00000009u,0x0000013du,0x00000137u,0x00000138u,0x00000002u,
-    0x0000013cu,0x0003003eu,0x0000012fu,0x0000013du,0x000200f9u,0x00000131u,0x000200f8u,0x00000131u,
-    0x0004003du,0x00000009u,0x0000013eu,0x0000012fu,0x0003003eu,0x00000121u,0x0000013eu,0x000200f9u,
-    0x00000123u,0x000200f8u,0x00000123u,0x0004003du,0x00000009u,0x0000013fu,0x00000121u,0x0003003eu,
-    0x0000011du,0x0000013fu,0x0004003du,0x00000009u,0x00000141u,0x0000011du,0x0008004fu,0x00000025u,
-    0x00000142u,0x00000141u,0x00000141u,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000025u,
-    0x00000144u,0x00000142u,0x00000143u,0x0004003du,0x00000009u,0x00000146u,0x00000145u,0x0008004fu,
-    0x00000025u,0x00000147u,0x00000146u,0x00000146u,0x00000000u,0x00000001u,0x00000002u,0x00050085u,
-    0x00000025u,0x00000148u,0x00000144u,0x00000147u,0x00060050u,0x00000025u,0x00000149u,0x00000021u,
-    0x00000021u,0x00000021u,0x00060050u,0x00000025u,0x0000014au,0x00000143u,0x00000143u,0x00000143u,
-    0x0008000cu,0x00000025u,0x0000014bu,0x00000001u,0x0000002bu,0x00000148u,0x00000149u,0x0000014au,
-    0x0006000cu,0x00000025u,0x0000014cu,0x00000001u,0x00000008u,0x0000014bu,0x0003003eu,0x00000140u,
-    0x0000014cu,0x0004003du,0x00000011u,0x0000014eu,0x00000013u,0x0004003du,0x00000009u,0x0000014fu,
-    0x000000f4u,0x0007004fu,0x00000007u,0x00000150u,0x0000014fu,0x0000014fu,0x00000000u,0x00000001u,
-    0x0004006eu,0x00000018u,0x00000151u,0x00000150u,0x00040064u,0x00000010u,0x00000152u,0x0000014eu,
-    0x0007005fu,0x00000009u,0x00000153u,0x00000152u,0x00000151u,0x00000002u,0x00000016u,0x0008004fu,
-    0x00000025u,0x00000154u,0x00000153u,0x00000153u,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,
-    0x00000025u,0x00000155u,0x00000154u,0x00000143u,0x0006000cu,0x00000025u,0x00000156u,0x00000001u,
-    0x00000001u,0x00000155u,0x0003003eu,0x0000014du,0x00000156u,0x0004003du,0x00000025u,0x00000158u,
-    0x0000014du,0x0005008eu,0x00000025u,0x0000015au,0x00000158u,0x00000159u,0x0004003du,0x00000025u,
-    0x0000015bu,0x0000014du,0x0004003du,0x00000025u,0x0000015cu,0x00000140u,0x00050083u,0x00000025u,
-    0x0000015du,0x0000015bu,0x0000015cu,0x00050041u,0x00000161u,0x00000162u,0x00000160u,0x00000139u,
-    0x0004003du,0x00000006u,0x00000163u,0x00000162u,0x00050085u,0x00000006u,0x00000164u,0x00000163u,
-    0x00000159u,0x0005008eu,0x00000025u,0x00000165u,0x0000015du,0x00000164u,0x00050081u,0x00000025u,
-    0x00000166u,0x0000015au,0x00000165u,0x00060050u,0x00000025u,0x00000167u,0x00000159u,0x00000159u,
-    0x00000159u,0x00050088u,0x00000025u,0x00000168u,0x00000166u,0x00000167u,0x0006000cu,0x00000025u,
-    0x00000169u,0x00000001u,0x00000008u,0x00000168u,0x0003003eu,0x00000157u,0x00000169u,0x0004003du,
-    0x00000025u,0x0000016au,0x00000157u,0x00060050u,0x00000025u,0x0000016bu,0x00000021u,0x00000021u,
-    0x00000021u,0x00060050u,0x00000025u,0x0000016cu,0x00000143u,0x00000143u,0x00000143u,0x0008000cu,
-    0x00000025u,0x0000016du,0x00000001u,0x0000002bu,0x0000016au,0x0000016bu,0x0000016cu,0x00060050u,
-    0x00000025u,0x0000016eu,0x00000143u,0x00000143u,0x00000143u,0x00050088u,0x00000025u,0x0000016fu,
-    0x0000016du,0x0000016eu,0x00050041u,0x00000023u,0x00000170u,0x0000011du,0x000000e3u,0x0004003du,
-    0x00000006u,0x00000171u,0x00000170u,0x00050041u,0x0000010au,0x00000172u,0x00000145u,0x000000e3u,
-    0x0004003du,0x00000006u,0x00000173u,0x00000172u,0x00050085u,0x00000006u,0x00000174u,0x00000171u,
-    0x00000173u,0x00050085u,0x00000006u,0x00000176u,0x00000174u,0x00000175u,0x00050051u,0x00000006u,
-    0x00000177u,0x0000016fu,0x00000000u,0x00050051u,0x00000006u,0x00000178u,0x0000016fu,0x00000001u,
-    0x00050051u,0x00000006u,0x00000179u,0x0000016fu,0x00000002u,0x00070050u,0x00000009u,0x0000017au,
-    0x00000177u,0x00000178u,0x00000179u,0x00000176u,0x0003003eu,0x000000fcu,0x0000017au,0x000100fdu,
-    0x000200f8u,0x00000103u,0x000300f7u,0x00000182u,0x00000000u,0x000400fau,0x00000180u,0x00000181u,
-    0x00000182u,0x000200f8u,0x00000181u,0x0004003du,0x00000011u,0x00000184u,0x00000124u,0x0004003du,
-    0x00000009u,0x00000185u,0x000000f4u,0x0007004fu,0x00000007u,0x00000186u,0x00000185u,0x00000185u,
-    0x00000000u,0x00000001u,0x0004006eu,0x00000018u,0x00000187u,0x00000186u,0x00040064u,0x00000010u,
-    0x00000188u,0x00000184u,0x0007005fu,0x00000009u,0x00000189u,0x00000188u,0x00000187u,0x00000002u,
-    0x00000016u,0x00050051u,0x00000006u,0x0000018au,0x00000189u,0x00000000u,0x0003003eu,0x00000183u,
-    0x0000018au,0x0004003du,0x00000006u,0x0000018du,0x00000183u,0x00050083u,0x00000006u,0x0000018eu,
-    0x0000000fu,0x0000018du,0x0008000cu,0x00000006u,0x0000018fu,0x00000001u,0x0000002bu,0x0000018eu,
-    0x00000021u,0x0000000fu,0x00050041u,0x00000161u,0x00000190u,0x00000160u,0x00000139u,0x0004003du,
-    0x00000006u,0x00000191u,0x00000190u,0x00050085u,0x00000006u,0x00000192u,0x0000018fu,0x00000191u,
-    0x0006000cu,0x00000006u,0x00000193u,0x00000001u,0x00000001u,0x00000192u,0x0004006du,0x00000094u,
-    0x00000194u,0x00000193u,0x0003003eu,0x0000018cu,0x00000194u,0x00050041u,0x0000019au,0x0000019bu,
-    0x00000160u,0x00000199u,0x0004003du,0x00000015u,0x0000019cu,0x0000019bu,0x0004007cu,0x00000094u,
-    0x0000019du,0x0000019cu,0x0004003du,0x00000094u,0x0000019eu,0x0000018cu,0x000500c2u,0x00000094u,
-    0x000001a0u,0x0000019eu,0x0000019fu,0x0007000cu,0x00000094u,0x000001a2u,0x00000001u,0x00000026u,
-    0x000001a0u,0x000001a1u,0x00050080u,0x00000094u,0x000001a3u,0x0000019du,0x000001a2u,0x00060041u,
-    0x000001a4u,0x000001a5u,0x00000198u,0x00000016u,0x000001a3u,0x0004003du,0x00000009u,0x000001a6u,
-    0x000001a5u,0x0003003eu,0x000000fcu,0x000001a6u,0x000100fdu,0x000200f8u,0x00000182u,0x000300f7u,
-    0x000001aeu,0x00000000u,0x000400fau,0x000001acu,0x000001adu,0x000001aeu,0x000200f8u,0x000001adu,
-    0x0004003du,0x00000011u,0x000001afu,0x00000013u,0x0004003du,0x00000025u,0x000001b0u,0x00000106u,
-    0x0007004fu,0x00000007u,0x000001b1u,0x000001b0u,0x000001b0u,0x00000000u,0x00000001u,0x00050041u,
-    0x0000010au,0x000001b2u,0x00000106u,0x00000109u,0x0004003du,0x00000006u,0x000001b3u,0x000001b2u,
-    0x00050050u,0x00000007u,0x000001b4u,0x000001b3u,0x000001b3u,0x00050088u,0x00000007u,0x000001b5u,
-    0x000001b1u,0x000001b4u,0x00070058u,0x00000009u,0x000001b6u,0x000001afu,0x000001b5u,0x00000002u,
-    0x00000021u,0x0008004fu,0x00000025u,0x000001b7u,0x000001b6u,0x000001b6u,0x00000000u,0x00000001u,
-    0x00000002u,0x00050051u,0x00000006u,0x000001b8u,0x000001b7u,0x00000000u,0x00050051u,0x00000006u,
-    0x000001b9u,0x000001b7u,0x00000001u,0x00050051u,0x00000006u,0x000001bau,0x000001b7u,0x00000002u,
-    0x00070050u,0x00000009u,0x000001bbu,0x000001b8u,0x000001b9u,0x000001bau,0x0000000fu,0x0003003eu,
-    0x000000fcu,0x000001bbu,0x000100fdu,0x000200f8u,0x000001aeu,0x00050041u,0x0000010au,0x000001beu,
-    0x00000116u,0x00000095u,0x0004003du,0x00000006u,0x000001bfu,0x000001beu,0x000500b4u,0x00000072u,
-    0x000001c0u,0x000001bfu,0x00000021u,0x000300f7u,0x000001c3u,0x00000000u,0x000400fau,0x000001c0u,
-    0x000001c2u,0x000001c6u,0x000200f8u,0x000001c2u,0x00050041u,0x0000010au,0x000001c4u,0x00000106u,
-    0x00000109u,0x0004003du,0x00000006u,0x000001c5u,0x000001c4u,0x0003003eu,0x000001c1u,0x000001c5u,
-    0x000200f9u,0x000001c3u,0x000200f8u,0x000001c6u,0x00050041u,0x0000010au,0x000001c7u,0x000000f4u,
-    0x000000e3u,0x0004003du,0x00000006u,0x000001c8u,0x000001c7u,0x00050041u,0x0000010au,0x000001c9u,
-    0x00000116u,0x00000095u,0x0004003du,0x00000006u,0x000001cau,0x000001c9u,0x00050085u,0x00000006u,
-    0x000001cbu,0x000001c8u,0x000001cau,0x0003003eu,0x000001c1u,0x000001cbu,0x000200f9u,0x000001c3u,
-    0x000200f8u,0x000001c3u,0x0004003du,0x00000006u,0x000001ccu,0x000001c1u,0x0003003eu,0x000001bdu,
-    0x000001ccu,0x0004003du,0x00000006u,0x000001ceu,0x000001bdu,0x0006000cu,0x00000006u,0x000001cfu,
-    0x00000001u,0x00000004u,0x000001ceu,0x0006000cu,0x00000006u,0x000001d0u,0x00000001u,0x0000001eu,
-    0x000001cfu,0x0004007fu,0x00000006u,0x000001d1u,0x000001d0u,0x00050041u,0x00000161u,0x000001d2u,
-    0x00000160u,0x00000139u,0x0004003du,0x00000006u,0x000001d3u,0x000001d2u,0x00050085u,0x00000006u,
-    0x000001d4u,0x000001d1u,0x000001d3u,0x00050041u,0x0000010au,0x000001d5u,0x00000116u,0x00000099u,
-    0x0004003du,0x00000006u,0x000001d6u,0x000001d5u,0x00050081u,0x00000006u,0x000001d7u,0x000001d4u,
-    0x000001d6u,0x0003003eu,0x000001cdu,0x000001d7u,0x0004003du,0x00000025u,0x000001d9u,0x00000106u,
-    0x0007004fu,0x00000007u,0x000001dau,0x000001d9u,0x000001d9u,0x00000000u,0x00000001u,0x00050041u,
-    0x0000010au,0x000001dbu,0x00000106u,0x00000109u,0x0004003du,0x00000006u,0x000001dcu,0x000001dbu,
-    0x00050050u,0x00000007u,0x000001ddu,0x000001dcu,0x000001dcu,0x00050088u,0x00000007u,0x000001deu,
-    0x000001dau,0x000001ddu,0x0003003eu,0x000001d8u,0x000001deu,0x0004003du,0x00000094u,0x000001e1u,
-    0x000001e0u,0x000500abu,0x00000072u,0x000001e2u,0x000001e1u,0x00000095u,0x000300f7u,0x000001e4u,
-    0x00000000u,0x000400fau,0x000001e2u,0x000001e3u,0x000001e4u,0x000200f8u,0x000001e3u,0x0004003du,
-    0x00000094u,0x000001e6u,0x000001e0u,0x00060041u,0x000001a4u,0x000001e7u,0x00000198u,0x00000016u,
-    0x000001e6u,0x0004003du,0x00000009u,0x000001e8u,0x000001e7u,0x0003003eu,0x000001e5u,0x000001e8u,
-    0x0004003du,0x00000007u,0x000001e9u,0x000001d8u,0x0004003du,0x00000009u,0x000001eau,0x000001e5u,
-    0x0007004fu,0x00000007u,0x000001ebu,0x000001eau,0x000001eau,0x00000000u,0x00000001u,0x0004003du,
-    0x00000009u,0x000001ecu,0x000001e5u,0x0007004fu,0x00000007u,0x000001edu,0x000001ecu,0x000001ecu,
-    0x00000002u,0x00000003u,0x0008000cu,0x00000007u,0x000001eeu,0x00000001u,0x0000002bu,0x000001e9u,
-    0x000001ebu,0x000001edu,0x0003003eu,0x000001d8u,0x000001eeu,0x000200f9u,0x000001e4u,0x000200f8u,
-    0x000001e4u,0x000300f7u,0x000001f2u,0x00000000u,0x000400fau,0x000001f0u,0x000001f1u,0x000001f2u,
-    0x000200f8u,0x000001f1u,0x0004003du,0x00000011u,0x000001f4u,0x00000124u,0x00040064u,0x00000010u,
-    0x000001f5u,0x000001f4u,0x00050067u,0x00000018u,0x000001f6u,0x000001f5u,0x00000016u,0x0004006fu,
-    0x00000007u,0x000001f7u,0x000001f6u,0x0003003eu,0x000001f3u,0x000001f7u,0x0004003du,0x00000007u,
-    0x000001f8u,0x000001d8u,0x0004003du,0x00000007u,0x000001fau,0x000001f3u,0x00050088u,0x00000007u,
-    0x000001fbu,0x000001f9u,0x000001fau,0x0004003du,0x00000007u,0x000001feu,0x000001f3u,0x00050088u,
-    0x00000007u,0x000001ffu,0x000001fdu,0x000001feu,0x0008000cu,0x00000007u,0x00000200u,0x00000001u,
-    0x0000002bu,0x000001f8u,0x000001fbu,0x000001ffu,0x0003003eu,0x000001d8u,0x00000200u,0x000200f9u,
-    0x000001f2u,0x000200f8u,0x000001f2u,0x000300f7u,0x00000207u,0x00000000u,0x000400fau,0x00000205u,
-    0x00000206u,0x00000207u,0x000200f8u,0x00000206u,0x000300f7u,0x0000020cu,0x00000000u,0x000400fau,
-    0x00000209u,0x0000020bu,0x00000210u,0x000200f8u,0x0000020bu,0x0004003du,0x00000007u,0x0000020eu,
-    0x000001d8u,0x0003003eu,0x0000020du,0x0000020eu,0x00050039u,0x00000009u,0x0000020fu,0x0000000cu,
-    0x0000020du,0x0003003eu,0x0000020au,0x0000020fu,0x000200f9u,0x0000020cu,0x000200f8u,0x00000210u,
-    0x0004003du,0x00000011u,0x00000211u,0x00000013u,0x0004003du,0x00000007u,0x00000212u,0x000001d8u,
-    0x00070058u,0x00000009u,0x00000213u,0x00000211u,0x00000212u,0x00000002u,0x00000021u,0x0003003eu,
-    0x0000020au,0x00000213u,0x000200f9u,0x0000020cu,0x000200f8u,0x0000020cu,0x0004003du,0x00000009u,
-    0x00000214u,0x0000020au,0x0003003eu,0x00000208u,0x00000214u,0x0004003du,0x00000009u,0x00000216u,
-    0x00000208u,0x0008004fu,0x00000025u,0x00000217u,0x00000216u,0x00000216u,0x00000000u,0x00000001u,
-    0x00000002u,0x00060050u,0x00000025u,0x00000218u,0x000000abu,0x000000abu,0x000000abu,0x00050083u,
-    0x00000025u,0x00000219u,0x00000217u,0x00000218u,0x00050041u,0x00000161u,0x0000021au,0x00000160u,
-    0x00000139u,0x0004003du,0x00000006u,0x0000021bu,0x0000021au,0x0005008eu,0x00000025u,0x0000021cu,
-    0x00000219u,0x0000021bu,0x00060050u,0x00000025u,0x0000021du,0x000000abu,0x000000abu,0x000000abu,
-    0x00050081u,0x00000025u,0x0000021eu,0x0000021cu,0x0000021du,0x00050041u,0x0000019au,0x00000220u,
-    0x00000160u,0x0000021fu,0x0004003du,0x00000015u,0x00000221u,0x00000220u,0x0004006fu,0x00000006u,
-    0x00000222u,0x00000221u,0x00050088u,0x00000006u,0x00000224u,0x00000222u,0x00000223u,0x00060050u,
-    0x00000025u,0x00000225u,0x00000224u,0x00000224u,0x00000224u,0x00050081u,0x00000025u,0x00000226u,
-    0x0000021eu,0x00000225u,0x00060050u,0x00000025u,0x00000227u,0x00000021u,0x00000021u,0x00000021u,
-    0x00060050u,0x00000025u,0x00000228u,0x0000000fu,0x0000000fu,0x0000000fu,0x0008000cu,0x00000025u,
-    0x00000229u,0x00000001u,0x0000002bu,0x00000226u,0x00000227u,0x00000228u,0x0003003eu,0x00000215u,
-    0x00000229u,0x0004003du,0x00000025u,0x0000022au,0x00000215u,0x00050041u,0x0000019au,0x0000022bu,
-    0x00000160u,0x00000199u,0x0004003du,0x00000015u,0x0000022cu,0x0000022bu,0x0004006fu,0x00000006u,
-    0x0000022du,0x0000022cu,0x00050088u,0x00000006u,0x0000022eu,0x00000223u,0x0000022du,0x00060050u,
-    0x00000025u,0x0000022fu,0x0000022eu,0x0000022eu,0x0000022eu,0x0007000cu,0x00000025u,0x00000230u,
-    0x00000001u,0x0000001au,0x0000022au,0x0000022fu,0x00050041u,0x00000023u,0x00000231u,0x00000208u,
-    0x000000e3u,0x0004003du,0x00000006u,0x00000232u,0x00000231u,0x00050051u,0x00000006u,0x00000233u,
-    0x00000230u,0x00000000u,0x00050051u,0x00000006u,0x00000234u,0x00000230u,0x00000001u,0x00050051u,
-    0x00000006u,0x00000235u,0x00000230u,0x00000002u,0x00070050u,0x00000009u,0x00000236u,0x00000233u,
-    0x00000234u,0x00000235u,0x00000232u,0x0003003eu,0x000000fcu,0x00000236u,0x000100fdu,0x000200f8u,
-    0x00000207u,0x000300f7u,0x0000023bu,0x00000000u,0x000400fau,0x00000239u,0x0000023au,0x00000240u,
-    0x000200f8u,0x0000023au,0x0004003du,0x00000011u,0x0000023du,0x00000013u,0x0004003du,0x00000007u,
-    0x0000023eu,0x000001d8u,0x00070058u,0x00000009u,0x0000023fu,0x0000023du,0x0000023eu,0x00000002u,
-    0x00000021u,0x0003003eu,0x0000023cu,0x0000023fu,0x000200f9u,0x0000023bu,0x000200f8u,0x00000240u,
-    0x000300f7u,0x00000243u,0x00000000u,0x000400fau,0x00000241u,0x00000242u,0x0000024bu,0x000200f8u,
-    0x00000242u,0x0004003du,0x00000011u,0x00000244u,0x00000124u,0x0004003du,0x00000007u,0x00000245u,
-    0x000001d8u,0x0004003du,0x00000007u,0x00000246u,0x000001d8u,0x000400cfu,0x00000007u,0x00000247u,
-    0x00000246u,0x0004003du,0x00000007u,0x00000248u,0x000001d8u,0x000400d0u,0x00000007u,0x00000249u,
-    0x00000248u,0x00080058u,0x00000009u,0x0000024au,0x00000244u,0x00000245u,0x00000004u,0x00000247u,
-    0x00000249u,0x0003003eu,0x0000023cu,0x0000024au,0x000200f9u,0x00000243u,0x000200f8u,0x0000024bu,
-    0x0004003du,0x00000006u,0x0000024cu,0x000001cdu,0x000500bcu,0x00000072u,0x0000024du,0x0000024cu,
-    0x00000021u,0x000300f7u,0x00000250u,0x00000000u,0x000400fau,0x0000024du,0x0000024fu,0x00000254u,
-    0x000200f8u,0x0000024fu,0x0004003du,0x00000011u,0x00000251u,0x00000132u,0x0004003du,0x00000007u,
-    0x00000252u,0x000001d8u,0x00070058u,0x00000009u,0x00000253u,0x00000251u,0x00000252u,0x00000002u,
-    0x00000021u,0x0003003eu,0x0000024eu,0x00000253u,0x000200f9u,0x00000250u,0x000200f8u,0x00000254u,
-    0x0004003du,0x00000011u,0x00000255u,0x00000124u,0x0004003du,0x00000007u,0x00000256u,0x000001d8u,
-    0x0004003du,0x00000006u,0x00000258u,0x000001cdu,0x000600a9u,0x00000006u,0x00000259u,0x00000257u,
-    0x00000021u,0x00000258u,0x00070058u,0x00000009u,0x0000025au,0x00000255u,0x00000256u,0x00000002u,
-    0x00000259u,0x0003003eu,0x0000024eu,0x0000025au,0x000200f9u,0x00000250u,0x000200f8u,0x00000250u,
-    0x0004003du,0x00000009u,0x0000025bu,0x0000024eu,0x0003003eu,0x0000023cu,0x0000025bu,0x000200f9u,
-    0x00000243u,0x000200f8u,0x00000243u,0x000200f9u,0x0000023bu,0x000200f8u,0x0000023bu,0x00050041u,
-    0x00000023u,0x0000025cu,0x0000023cu,0x000000e3u,0x0004003du,0x00000006u,0x0000025du,0x0000025cu,
-    0x00050085u,0x00000006u,0x0000025eu,0x0000025du,0x00000175u,0x00050041u,0x00000023u,0x0000025fu,
-    0x0000023cu,0x000000e3u,0x0003003eu,0x0000025fu,0x0000025eu,0x000300f7u,0x00000263u,0x00000000u,
-    0x000400fau,0x00000261u,0x00000262u,0x0000026fu,0x000200f8u,0x00000262u,0x0004003du,0x00000009u,
-    0x00000265u,0x00000145u,0x0008004fu,0x00000025u,0x00000266u,0x00000265u,0x00000265u,0x00000000u,
-    0x00000001u,0x00000002u,0x0005008eu,0x00000025u,0x00000268u,0x00000266u,0x00000267u,0x00050041u,
-    0x0000010au,0x00000269u,0x00000145u,0x000000e3u,0x0004003du,0x00000006u,0x0000026au,0x00000269u,
-    0x00050051u,0x00000006u,0x0000026bu,0x00000268u,0x00000000u,0x00050051u,0x00000006u,0x0000026cu,
-    0x00000268u,0x00000001u,0x00050051u,0x00000006u,0x0000026du,0x00000268u,0x00000002u,0x00070050u,
-    0x00000009u,0x0000026eu,0x0000026bu,0x0000026cu,0x0000026du,0x0000026au,0x0003003eu,0x00000264u,
-    0x0000026eu,0x000200f9u,0x00000263u,0x000200f8u,0x0000026fu,0x000300f7u,0x00000272u,0x00000000u,
-    0x000400fau,0x00000270u,0x00000271u,0x00000276u,0x000200f8u,0x00000271u,0x0004003du,0x00000009u,
-    0x00000273u,0x0000023cu,0x0004003du,0x00000009u,0x00000274u,0x00000145u,0x00050085u,0x00000009u,
-    0x00000275u,0x00000273u,0x00000274u,0x0003003eu,0x00000264u,0x00000275u,0x000200f9u,0x00000272u,
-    0x000200f8u,0x00000276u,0x000300f7u,0x00000279u,0x00000000u,0x000400fau,0x00000277u,0x00000278u,
-    0x0000027bu,0x000200f8u,0x00000278u,0x0004003du,0x00000009u,0x0000027au,0x0000023cu,0x0003003eu,
-    0x00000264u,0x0000027au,0x000200f9u,0x00000279u,0x000200f8u,0x0000027bu,0x000300f7u,0x0000027eu,
-    0x00000000u,0x000400fau,0x0000027cu,0x0000027du,0x00000291u,0x000200f8u,0x0000027du,0x0004003du,
-    0x00000009u,0x0000027fu,0x0000023cu,0x0008004fu,0x00000025u,0x00000280u,0x0000027fu,0x0000027fu,
-    0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000009u,0x00000281u,0x00000145u,0x0008004fu,
-    0x00000025u,0x00000282u,0x00000281u,0x00000281u,0x00000000u,0x00000001u,0x00000002u,0x00050085u,
-    0x00000025u,0x00000283u,0x00000280u,0x00000282u,0x00050041u,0x0000010au,0x00000284u,0x00000145u,
-    0x000000e3u,0x0004003du,0x00000006u,0x00000285u,0x00000284u,0x00060050u,0x00000025u,0x00000286u,
-    0x00000285u,0x00000285u,0x00000285u,0x00050081u,0x00000025u,0x00000287u,0x00000283u,0x00000286u,
-    0x00050041u,0x00000023u,0x00000288u,0x0000023cu,0x000000e3u,0x0004003du,0x00000006u,0x00000289u,
-    0x00000288u,0x00050041u,0x0000010au,0x0000028au,0x00000145u,0x000000e3u,0x0004003du,0x00000006u,
-    0x0000028bu,0x0000028au,0x00050081u,0x00000006u,0x0000028cu,0x00000289u,0x0000028bu,0x00050051u,
-    0x00000006u,0x0000028du,0x00000287u,0x00000000u,0x00050051u,0x00000006u,0x0000028eu,0x00000287u,
-    0x00000001u,0x00050051u,0x00000006u,0x0000028fu,0x00000287u,0x00000002u,0x00070050u,0x00000009u,
-    0x00000290u,0x0000028du,0x0000028eu,0x0000028fu,0x0000028cu,0x0003003eu,0x00000264u,0x00000290u,
-    0x000200f9u,0x0000027eu,0x000200f8u,0x00000291u,0x0004003du,0x00000009u,0x00000292u,0x0000023cu,
-    0x0008004fu,0x00000025u,0x00000293u,0x00000292u,0x00000292u,0x00000000u,0x00000001u,0x00000002u,
-    0x0004003du,0x00000009u,0x00000294u,0x00000145u,0x0008004fu,0x00000025u,0x00000295u,0x00000294u,
-    0x00000294u,0x00000000u,0x00000001u,0x00000002u,0x00050085u,0x00000025u,0x00000296u,0x00000293u,
-    0x00000295u,0x00050041u,0x0000010au,0x00000297u,0x00000145u,0x000000e3u,0x0004003du,0x00000006u,
-    0x00000298u,0x00000297u,0x00060050u,0x00000025u,0x00000299u,0x00000298u,0x00000298u,0x00000298u,
-    0x00050081u,0x00000025u,0x0000029au,0x00000296u,0x00000299u,0x00050041u,0x00000023u,0x0000029bu,
-    0x0000023cu,0x000000e3u,0x0004003du,0x00000006u,0x0000029cu,0x0000029bu,0x00050051u,0x00000006u,
-    0x0000029du,0x0000029au,0x00000000u,0x00050051u,0x00000006u,0x0000029eu,0x0000029au,0x00000001u,
-    0x00050051u,0x00000006u,0x0000029fu,0x0000029au,0x00000002u,0x00070050u,0x00000009u,0x000002a0u,
-    0x0000029du,0x0000029eu,0x0000029fu,0x0000029cu,0x0003003eu,0x00000264u,0x000002a0u,0x000200f9u,
-    0x0000027eu,0x000200f8u,0x0000027eu,0x000200f9u,0x00000279u,0x000200f8u,0x00000279u,0x000200f9u,
-    0x00000272u,0x000200f8u,0x00000272u,0x000200f9u,0x00000263u,0x000200f8u,0x00000263u,0x000300f7u,
-    0x000002a4u,0x00000000u,0x000400fau,0x000002a2u,0x000002a3u,0x000002a4u,0x000200f8u,0x000002a3u,
-    0x00050041u,0x00000023u,0x000002a5u,0x00000264u,0x000000e3u,0x0004003du,0x00000006u,0x000002a6u,
-    0x000002a5u,0x000500b4u,0x00000072u,0x000002a7u,0x000002a6u,0x00000021u,0x000200f9u,0x000002a4u,
-    0x000200f8u,0x000002a4u,0x000700f5u,0x00000072u,0x000002a8u,0x000002a2u,0x00000263u,0x000002a7u,
-    0x000002a3u,0x000300f7u,0x000002aau,0x00000000u,0x000400fau,0x000002a8u,0x000002a9u,0x000002aau,
-    0x000200f8u,0x000002a9u,0x000100fcu,0x000200f8u,0x000002aau,0x000300f7u,0x000002aeu,0x00000000u,
-    0x000400fau,0x000002acu,0x000002adu,0x000002aeu,0x000200f8u,0x000002adu,0x00050041u,0x00000023u,
-    0x000002afu,0x00000264u,0x000000e3u,0x0004003du,0x00000006u,0x000002b0u,0x000002afu,0x00050085u,
-    0x00000006u,0x000002b1u,0x000002b0u,0x00000159u,0x0008000cu,0x00000006u,0x000002b2u,0x00000001u,
-    0x0000002bu,0x000002b1u,0x00000021u,0x00000143u,0x0006000cu,0x00000006u,0x000002b3u,0x00000001u,
-    0x00000008u,0x000002b2u,0x000500bcu,0x00000072u,0x000002b5u,0x000002b3u,0x000002b4u,0x000200f9u,
-    0x000002aeu,0x000200f8u,0x000002aeu,0x000700f5u,0x00000072u,0x000002b6u,0x000002acu,0x000002aau,
-    0x000002b5u,0x000002adu,0x000300f7u,0x000002b8u,0x00000000u,0x000400fau,0x000002b6u,0x000002b7u,
-    0x000002b8u,0x000200f8u,0x000002b7u,0x000100fcu,0x000200f8u,0x000002b8u,0x000300f7u,0x000002bdu,
-    0x00000000u,0x000400fau,0x000002bbu,0x000002bcu,0x000002bdu,0x000200f8u,0x000002bcu,0x0004003du,
-    0x00000009u,0x000002bfu,0x00000264u,0x0008004fu,0x00000025u,0x000002c0u,0x000002bfu,0x000002bfu,
-    0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000025u,0x000002c1u,0x000002c0u,0x00000143u,
-    0x0008000cu,0x00000025u,0x000002c4u,0x00000001u,0x0000002bu,0x000002c1u,0x000002c2u,0x000002c3u,
-    0x0006000cu,0x00000025u,0x000002c5u,0x00000001u,0x00000008u,0x000002c4u,0x00060050u,0x00000025u,
-    0x000002c6u,0x00000143u,0x00000143u,0x00000143u,0x00050088u,0x00000025u,0x000002c7u,0x000002c5u,
-    0x000002c6u,0x0003003eu,0x000002beu,0x000002c7u,0x00050041u,0x00000023u,0x000002c9u,0x00000264u,
-    0x000000e3u,0x0004003du,0x00000006u,0x000002cau,0x000002c9u,0x00050085u,0x00000006u,0x000002cbu,
-    0x000002cau,0x00000159u,0x0008000cu,0x00000006u,0x000002ccu,0x00000001u,0x0000002bu,0x000002cbu,
-    0x00000021u,0x00000143u,0x0006000cu,0x00000006u,0x000002cdu,0x00000001u,0x00000008u,0x000002ccu,
-    0x00050088u,0x00000006u,0x000002ceu,0x000002cdu,0x00000159u,0x0003003eu,0x000002c8u,0x000002ceu,
-    0x0004003du,0x00000025u,0x000002cfu,0x000002beu,0x0004003du,0x00000006u,0x000002d0u,0x000002c8u,
-    0x0005008eu,0x00000025u,0x000002d1u,0x000002cfu,0x000002d0u,0x00050041u,0x00000023u,0x000002d2u,
-    0x00000264u,0x00000095u,0x00050051u,0x00000006u,0x000002d3u,0x000002d1u,0x00000000u,0x0003003eu,
-    0x000002d2u,0x000002d3u,0x00050041u,0x00000023u,0x000002d4u,0x00000264u,0x00000099u,0x00050051u,
-    0x00000006u,0x000002d5u,0x000002d1u,0x00000001u,0x0003003eu,0x000002d4u,0x000002d5u,0x00050041u,
-    0x00000023u,0x000002d6u,0x00000264u,0x00000109u,0x00050051u,0x00000006u,0x000002d7u,0x000002d1u,
-    0x00000002u,0x0003003eu,0x000002d6u,0x000002d7u,0x000200f9u,0x000002bdu,0x000200f8u,0x000002bdu,
-    0x0004003du,0x00000009u,0x000002d8u,0x00000264u,0x0003003eu,0x000000fcu,0x000002d8u,0x000100fdu,
-    0x00010038u,0x00050036u,0x00000009u,0x0000000cu,0x00000000u,0x0000000au,0x00030037u,0x00000008u,
-    0x0000000bu,0x000200f8u,0x0000000du,0x0004003bu,0x00000008u,0x0000000eu,0x00000007u,0x0004003bu,
-    0x0000001du,0x0000001eu,0x00000007u,0x0004003bu,0x00000023u,0x00000024u,0x00000007u,0x0004003bu,
-    0x00000023u,0x0000002du,0x00000007u,0x0004003bu,0x00000023u,0x00000038u,0x00000007u,0x0004003bu,
-    0x00000023u,0x00000042u,0x00000007u,0x0004003bu,0x00000023u,0x0000004cu,0x00000007u,0x0004003bu,
-    0x00000023u,0x00000056u,0x00000007u,0x0004003bu,0x00000023u,0x00000060u,0x00000007u,0x0004003bu,
-    0x00000008u,0x00000078u,0x00000007u,0x0004003bu,0x00000023u,0x00000088u,0x00000007u,0x0004003bu,
-    0x000000a9u,0x000000aau,0x00000007u,0x0004003bu,0x000000a9u,0x000000bfu,0x00000007u,0x0004003bu,
-    0x00000023u,0x000000d4u,0x00000007u,0x0004003du,0x00000011u,0x00000014u,0x00000013u,0x00040064u,
-    0x00000010u,0x00000017u,0x00000014u,0x00050067u,0x00000018u,0x00000019u,0x00000017u,0x00000016u,
-    0x0004006fu,0x00000007u,0x0000001au,0x00000019u,0x00050050u,0x00000007u,0x0000001bu,0x0000000fu,
-    0x0000000fu,0x00050088u,0x00000007u,0x0000001cu,0x0000001bu,0x0000001au,0x0003003eu,0x0000000eu,
-    0x0000001cu,0x0004003du,0x00000011u,0x0000001fu,0x00000013u,0x0004003du,0x00000007u,0x00000020u,
-    0x0000000bu,0x00070058u,0x00000009u,0x00000022u,0x0000001fu,0x00000020u,0x00000002u,0x00000021u,
-    0x0003003eu,0x0000001eu,0x00000022u,0x0004003du,0x00000009u,0x00000026u,0x0000001eu,0x0008004fu,
-    0x00000025u,0x00000027u,0x00000026u,0x00000026u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,
-    0x00000006u,0x0000002cu,0x00000027u,0x0000002bu,0x0003003eu,0x00000024u,0x0000002cu,0x0004003du,
-    0x00000011u,0x0000002eu,0x00000013u,0x0004003du,0x00000007u,0x0000002fu,0x0000000bu,0x0004003du,
-    0x00000007u,0x00000032u,0x0000000eu,0x00050085u,0x00000007u,0x00000033u,0x00000031u,0x00000032u,
-    0x00050081u,0x00000007u,0x00000034u,0x0000002fu,0x00000033u,0x00070058u,0x00000009u,0x00000035u,
-    0x0000002eu,0x00000034u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x00000036u,0x00000035u,
-    0x00000035u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000037u,0x00000036u,
-    0x0000002bu,0x0003003eu,0x0000002du,0x00000037u,0x0004003du,0x00000011u,0x00000039u,0x00000013u,
-    0x0004003du,0x00000007u,0x0000003au,0x0000000bu,0x0004003du,0x00000007u,0x0000003cu,0x0000000eu,
-    0x00050085u,0x00000007u,0x0000003du,0x0000003bu,0x0000003cu,0x00050081u,0x00000007u,0x0000003eu,
-    0x0000003au,0x0000003du,0x00070058u,0x00000009u,0x0000003fu,0x00000039u,0x0000003eu,0x00000002u,
-    0x00000021u,0x0008004fu,0x00000025u,0x00000040u,0x0000003fu,0x0000003fu,0x00000000u,0x00000001u,
-    0x00000002u,0x00050094u,0x00000006u,0x00000041u,0x00000040u,0x0000002bu,0x0003003eu,0x00000038u,
-    0x00000041u,0x0004003du,0x00000011u,0x00000043u,0x00000013u,0x0004003du,0x00000007u,0x00000044u,
-    0x0000000bu,0x0004003du,0x00000007u,0x00000046u,0x0000000eu,0x00050085u,0x00000007u,0x00000047u,
-    0x00000045u,0x00000046u,0x00050081u,0x00000007u,0x00000048u,0x00000044u,0x00000047u,0x00070058u,
-    0x00000009u,0x00000049u,0x00000043u,0x00000048u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,
-    0x0000004au,0x00000049u,0x00000049u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,
-    0x0000004bu,0x0000004au,0x0000002bu,0x0003003eu,0x00000042u,0x0000004bu,0x0004003du,0x00000011u,
-    0x0000004du,0x00000013u,0x0004003du,0x00000007u,0x0000004eu,0x0000000bu,0x0004003du,0x00000007u,
-    0x00000050u,0x0000000eu,0x00050085u,0x00000007u,0x00000051u,0x0000004fu,0x00000050u,0x00050081u,
-    0x00000007u,0x00000052u,0x0000004eu,0x00000051u,0x00070058u,0x00000009u,0x00000053u,0x0000004du,
-    0x00000052u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x00000054u,0x00000053u,0x00000053u,
-    0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000055u,0x00000054u,0x0000002bu,
-    0x0003003eu,0x0000004cu,0x00000055u,0x0004003du,0x00000006u,0x00000057u,0x00000024u,0x0004003du,
-    0x00000006u,0x00000058u,0x0000002du,0x0004003du,0x00000006u,0x00000059u,0x00000038u,0x0007000cu,
-    0x00000006u,0x0000005au,0x00000001u,0x00000025u,0x00000058u,0x00000059u,0x0004003du,0x00000006u,
-    0x0000005bu,0x00000042u,0x0004003du,0x00000006u,0x0000005cu,0x0000004cu,0x0007000cu,0x00000006u,
-    0x0000005du,0x00000001u,0x00000025u,0x0000005bu,0x0000005cu,0x0007000cu,0x00000006u,0x0000005eu,
-    0x00000001u,0x00000025u,0x0000005au,0x0000005du,0x0007000cu,0x00000006u,0x0000005fu,0x00000001u,
-    0x00000025u,0x00000057u,0x0000005eu,0x0003003eu,0x00000056u,0x0000005fu,0x0004003du,0x00000006u,
-    0x00000061u,0x00000024u,0x0004003du,0x00000006u,0x00000062u,0x0000002du,0x0004003du,0x00000006u,
-    0x00000063u,0x00000038u,0x0007000cu,0x00000006u,0x00000064u,0x00000001u,0x00000028u,0x00000062u,
-    0x00000063u,0x0004003du,0x00000006u,0x00000065u,0x00000042u,0x0004003du,0x00000006u,0x00000066u,
-    0x0000004cu,0x0007000cu,0x00000006u,0x00000067u,0x00000001u,0x00000028u,0x00000065u,0x00000066u,
-    0x0007000cu,0x00000006u,0x00000068u,0x00000001u,0x00000028u,0x00000064u,0x00000067u,0x0007000cu,
-    0x00000006u,0x00000069u,0x00000001u,0x00000028u,0x00000061u,0x00000068u,0x0003003eu,0x00000060u,
-    0x00000069u,0x0004003du,0x00000006u,0x0000006au,0x00000060u,0x0004003du,0x00000006u,0x0000006bu,
-    0x00000056u,0x00050083u,0x00000006u,0x0000006cu,0x0000006au,0x0000006bu,0x0004003du,0x00000006u,
-    0x0000006eu,0x00000060u,0x00050085u,0x00000006u,0x00000070u,0x0000006eu,0x0000006fu,0x0007000cu,
-    0x00000006u,0x00000071u,0x00000001u,0x00000028u,0x0000006du,0x00000070u,0x000500b8u,0x00000072u,
-    0x00000073u,0x0000006cu,0x00000071u,0x000300f7u,0x00000075u,0x00000000u,0x000400fau,0x00000073u,
-    0x00000074u,0x00000075u,0x000200f8u,0x00000074u,0x0004003du,0x00000009u,0x00000076u,0x0000001eu,
-    0x000200feu,0x00000076u,0x000200f8u,0x00000075u,0x0004003du,0x00000006u,0x00000079u,0x00000042u,
-    0x0004003du,0x00000006u,0x0000007au,0x0000004cu,0x00050081u,0x00000006u,0x0000007bu,0x00000079u,
-    0x0000007au,0x0004003du,0x00000006u,0x0000007cu,0x0000002du,0x00050083u,0x00000006u,0x0000007du,
-    0x0000007bu,0x0000007cu,0x0004003du,0x00000006u,0x0000007eu,0x00000038u,0x00050083u,0x00000006u,
-    0x0000007fu,0x0000007du,0x0000007eu,0x0004003du,0x00000006u,0x00000080u,0x0000002du,0x0004003du,
-    0x00000006u,0x00000081u,0x00000042u,0x00050081u,0x00000006u,0x00000082u,0x00000080u,0x00000081u,
-    0x0004003du,0x00000006u,0x00000083u,0x00000038u,0x00050083u,0x00000006u,0x00000084u,0x00000082u,
-    0x00000083u,0x0004003du,0x00000006u,0x00000085u,0x0000004cu,0x00050083u,0x00000006u,0x00000086u,
-    0x00000084u,0x00000085u,0x00050050u,0x00000007u,0x00000087u,0x0000007fu,0x00000086u,0x0003003eu,
-    0x00000078u,0x00000087u,0x0004003du,0x00000006u,0x00000089u,0x0000002du,0x0004003du,0x00000006u,
-    0x0000008au,0x00000038u,0x00050081u,0x00000006u,0x0000008bu,0x00000089u,0x0000008au,0x0004003du,
-    0x00000006u,0x0000008cu,0x00000042u,0x00050081u,0x00000006u,0x0000008du,0x0000008bu,0x0000008cu,
-    0x0004003du,0x00000006u,0x0000008eu,0x0000004cu,0x00050081u,0x00000006u,0x0000008fu,0x0000008du,
-    0x0000008eu,0x00050085u,0x00000006u,0x00000090u,0x0000008fu,0x0000006du,0x0007000cu,0x00000006u,
-    0x00000092u,0x00000001u,0x00000028u,0x00000090u,0x00000091u,0x0003003eu,0x00000088u,0x00000092u,
-    0x0004003du,0x00000007u,0x00000093u,0x00000078u,0x00050041u,0x00000023u,0x00000096u,0x00000078u,
-    0x00000095u,0x0004003du,0x00000006u,0x00000097u,0x00000096u,0x0006000cu,0x00000006u,0x00000098u,
-    0x00000001u,0x00000004u,0x00000097u,0x00050041u,0x00000023u,0x0000009au,0x00000078u,0x00000099u,
-    0x0004003du,0x00000006u,0x0000009bu,0x0000009au,0x0006000cu,0x00000006u,0x0000009cu,0x00000001u,
-    0x00000004u,0x0000009bu,0x0007000cu,0x00000006u,0x0000009du,0x00000001u,0x00000025u,0x00000098u,
-    0x0000009cu,0x0004003du,0x00000006u,0x0000009eu,0x00000088u,0x00050081u,0x00000006u,0x0000009fu,
-    0x0000009du,0x0000009eu,0x00050050u,0x00000007u,0x000000a0u,0x0000009fu,0x0000009fu,0x00050088u,
-    0x00000007u,0x000000a1u,0x00000093u,0x000000a0u,0x0008000cu,0x00000007u,0x000000a6u,0x00000001u,
-    0x0000002bu,0x000000a1u,0x000000a3u,0x000000a5u,0x0004003du,0x00000007u,0x000000a7u,0x0000000eu,
-    0x00050085u,0x00000007u,0x000000a8u,0x000000a6u,0x000000a7u,0x0003003eu,0x00000078u,0x000000a8u,
-    0x0004003du,0x00000011u,0x000000acu,0x00000013u,0x0004003du,0x00000007u,0x000000adu,0x0000000bu,
-    0x0004003du,0x00000007u,0x000000aeu,0x00000078u,0x00050050u,0x00000007u,0x000000b0u,0x000000afu,
-    0x000000afu,0x00050088u,0x00000007u,0x000000b1u,0x000000aeu,0x000000b0u,0x00050083u,0x00000007u,
-    0x000000b2u,0x000000adu,0x000000b1u,0x00070058u,0x00000009u,0x000000b3u,0x000000acu,0x000000b2u,
-    0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000000b4u,0x000000b3u,0x000000b3u,0x00000000u,
-    0x00000001u,0x00000002u,0x0004003du,0x00000011u,0x000000b5u,0x00000013u,0x0004003du,0x00000007u,
-    0x000000b6u,0x0000000bu,0x0004003du,0x00000007u,0x000000b7u,0x00000078u,0x00050050u,0x00000007u,
-    0x000000b8u,0x000000afu,0x000000afu,0x00050088u,0x00000007u,0x000000b9u,0x000000b7u,0x000000b8u,
-    0x00050081u,0x00000007u,0x000000bau,0x000000b6u,0x000000b9u,0x00070058u,0x00000009u,0x000000bbu,
-    0x000000b5u,0x000000bau,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000000bcu,0x000000bbu,
-    0x000000bbu,0x00000000u,0x00000001u,0x00000002u,0x00050081u,0x00000025u,0x000000bdu,0x000000b4u,
-    0x000000bcu,0x0005008eu,0x00000025u,0x000000beu,0x000000bdu,0x000000abu,0x0003003eu,0x000000aau,
-    0x000000beu,0x0004003du,0x00000025u,0x000000c0u,0x000000aau,0x0005008eu,0x00000025u,0x000000c1u,
-    0x000000c0u,0x000000abu,0x0004003du,0x00000011u,0x000000c3u,0x00000013u,0x0004003du,0x00000007u,
-    0x000000c4u,0x0000000bu,0x0004003du,0x00000007u,0x000000c5u,0x00000078u,0x0005008eu,0x00000007u,
-    0x000000c6u,0x000000c5u,0x000000abu,0x00050083u,0x00000007u,0x000000c7u,0x000000c4u,0x000000c6u,
-    0x00070058u,0x00000009u,0x000000c8u,0x000000c3u,0x000000c7u,0x00000002u,0x00000021u,0x0008004fu,
-    0x00000025u,0x000000c9u,0x000000c8u,0x000000c8u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,
-    0x00000011u,0x000000cau,0x00000013u,0x0004003du,0x00000007u,0x000000cbu,0x0000000bu,0x0004003du,
-    0x00000007u,0x000000ccu,0x00000078u,0x0005008eu,0x00000007u,0x000000cdu,0x000000ccu,0x000000abu,
-    0x00050081u,0x00000007u,0x000000ceu,0x000000cbu,0x000000cdu,0x00070058u,0x00000009u,0x000000cfu,
-    0x000000cau,0x000000ceu,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000000d0u,0x000000cfu,
-    0x000000cfu,0x00000000u,0x00000001u,0x00000002u,0x00050081u,0x00000025u,0x000000d1u,0x000000c9u,
-    0x000000d0u,0x0005008eu,0x00000025u,0x000000d2u,0x000000d1u,0x000000c2u,0x00050081u,0x00000025u,
-    0x000000d3u,0x000000c1u,0x000000d2u,0x0003003eu,0x000000bfu,0x000000d3u,0x0004003du,0x00000025u,
-    0x000000d5u,0x000000bfu,0x00050094u,0x00000006u,0x000000d6u,0x000000d5u,0x0000002bu,0x0003003eu,
-    0x000000d4u,0x000000d6u,0x0004003du,0x00000006u,0x000000d7u,0x000000d4u,0x0004003du,0x00000006u,
-    0x000000d8u,0x00000056u,0x000500b8u,0x00000072u,0x000000d9u,0x000000d7u,0x000000d8u,0x0004003du,
-    0x00000006u,0x000000dau,0x000000d4u,0x0004003du,0x00000006u,0x000000dbu,0x00000060u,0x000500bau,
-    0x00000072u,0x000000dcu,0x000000dau,0x000000dbu,0x000500a6u,0x00000072u,0x000000ddu,0x000000d9u,
-    0x000000dcu,0x0004003du,0x00000025u,0x000000deu,0x000000aau,0x0004003du,0x00000025u,0x000000dfu,
-    0x000000bfu,0x00060050u,0x000000e0u,0x000000e1u,0x000000ddu,0x000000ddu,0x000000ddu,0x000600a9u,
-    0x00000025u,0x000000e2u,0x000000e1u,0x000000deu,0x000000dfu,0x00050041u,0x00000023u,0x000000e4u,
-    0x0000001eu,0x000000e3u,0x0004003du,0x00000006u,0x000000e5u,0x000000e4u,0x00050051u,0x00000006u,
-    0x000000e6u,0x000000e2u,0x00000000u,0x00050051u,0x00000006u,0x000000e7u,0x000000e2u,0x00000001u,
-    0x00050051u,0x00000006u,0x000000e8u,0x000000e2u,0x00000002u,0x00070050u,0x00000009u,0x000000e9u,
-    0x000000e6u,0x000000e7u,0x000000e8u,0x000000e5u,0x000200feu,0x000000e9u,0x00010038u,
-};
-constexpr std::uint32_t vulkanScreenLinearFragmentSPIRV[]={
-    0x07230203u,0x00010000u,0x0008000bu,0x000002d9u,0x00000000u,0x00020011u,0x00000001u,0x00020011u,
-    0x00000032u,0x0006000bu,0x00000001u,0x4c534c47u,0x6474732eu,0x3035342eu,0x00000000u,0x0003000eu,
-    0x00000000u,0x00000001u,0x000b000fu,0x00000004u,0x00000004u,0x6e69616du,0x00000000u,0x000000f4u,
-    0x000000fcu,0x00000106u,0x00000116u,0x00000145u,0x000001e0u,0x00030010u,0x00000004u,0x00000007u,
-    0x00030003u,0x00000002u,0x000001c2u,0x00040005u,0x00000004u,0x6e69616du,0x00000000u,0x00060005u,
-    0x0000000cu,0x746c6966u,0x78467265u,0x76286161u,0x003b3266u,0x00030005u,0x0000000bu,0x00007675u,
-    0x00040005u,0x0000000eu,0x65786970u,0x0000006cu,0x00050005u,0x00000013u,0x65546975u,0x72757478u,
-    0x00000065u,0x00040005u,0x0000001eu,0x746e6563u,0x00007265u,0x00040005u,0x00000024u,0x6464696du,
-    0x0000656cu,0x00030005u,0x0000002du,0x0000776eu,0x00030005u,0x00000038u,0x0000656eu,0x00030005u,
-    0x00000042u,0x00007773u,0x00030005u,0x0000004cu,0x00006573u,0x00030005u,0x00000056u,0x00776f6cu,
-    0x00040005u,0x00000060u,0x68676968u,0x00000000u,0x00050005u,0x00000078u,0x65726964u,0x6f697463u,
-    0x0000006eu,0x00050005u,0x00000088u,0x75646572u,0x6f697463u,0x0000006eu,0x00040005u,0x000000aau,
-    0x7272616eu,0x0000776fu,0x00040005u,0x000000bfu,0x65646977u,0x00000000u,0x00050005u,0x000000d4u,
-    0x646e6163u,0x74616469u,0x00000065u,0x00080005u,0x000000ecu,0x6574616du,0x6c616972u,0x74786554u,
-    0x46657275u,0x74636e75u,0x006e6f69u,0x00040005u,0x000000f1u,0x65657267u,0x0000006eu,0x00060005u,
-    0x000000f4u,0x465f6c67u,0x43676172u,0x64726f6fu,0x00000000u,0x00060005u,0x000000fcu,0x67617266u,
-    0x746e656du,0x6f6c6f43u,0x00000072u,0x00030005u,0x00000104u,0x00007675u,0x00030005u,0x00000106u,
-    0x00717675u,0x00030005u,0x0000010fu,0x00646f6cu,0x00060005u,0x00000116u,0x50646f6cu,0x6d617261u,
-    0x72657465u,0x00000073u,0x00040005u,0x0000011du,0x65786574u,0x0000006cu,0x00080005u,0x0000011eu,
-    0x6574616du,0x6c616972u,0x696e694du,0x61636966u,0x6e6f6974u,0x00000000u,0x00060005u,0x00000124u,
-    0x67616d69u,0x78655465u,0x65727574u,0x00000000u,0x00070005u,0x00000132u,0x6e67616du,0x65696669u,
-    0x78655464u,0x65727574u,0x00000000u,0x00040005u,0x00000140u,0x72756f73u,0x00006563u,0x00040005u,
-    0x00000145u,0x6f6c6f63u,0x00000072u,0x00050005u,0x0000014du,0x74736564u,0x74616e69u,0x006e6f69u,
-    0x00040005u,0x00000157u,0x75736572u,0x0000746cu,0x00060005u,0x0000015eu,0x77617244u,0x61726150u,
-    0x6574656du,0x00007372u,0x00070006u,0x0000015eu,0x00000000u,0x74786574u,0x46657275u,0x74636e75u,
-    0x006e6f69u,0x00060006u,0x0000015eu,0x00000001u,0x68706c61u,0x73655461u,0x00000074u,0x00060006u,
-    0x0000015eu,0x00000002u,0x53646f6cu,0x656c6163u,0x00000000u,0x00070006u,0x0000015eu,0x00000003u,
-    0x696e696du,0x61636966u,0x6e6f6974u,0x00000000u,0x00040005u,0x00000160u,0x77617264u,0x00000000u,
-    0x00040005u,0x00000183u,0x74706564u,0x00000068u,0x00050005u,0x0000018cu,0x72756f73u,0x65446563u,
-    0x00687470u,0x00060005u,0x00000196u,0x70796c47u,0x6d615368u,0x6e696c70u,0x00000067u,0x00050006u,
-    0x00000196u,0x00000000u,0x6e756f62u,0x00007364u,0x00060005u,0x00000198u,0x70796c67u,0x6d615368u,
-    0x6e696c70u,0x00000067u,0x00030005u,0x000001bdu,0x00000071u,0x00030005u,0x000001cdu,0x00646f6cu,
-    0x00030005u,0x000001d8u,0x00007675u,0x00070005u,0x000001e0u,0x70796c67u,0x756f4268u,0x4973646eu,
-    0x7865646eu,0x00000000u,0x00050005u,0x000001e5u,0x74636572u,0x6c676e61u,0x00000065u,0x00080005u,
-    0x000001efu,0x6574616du,0x6c616972u,0x6d616c43u,0x706f5470u,0x7466654cu,0x00000000u,0x00040005u,
-    0x000001f3u,0x65747865u,0x0000746eu,0x00040005u,0x00000208u,0x65786970u,0x0000006cu,0x00040005u,
-    0x0000020du,0x61726170u,0x0000006du,0x00050005u,0x00000215u,0x72726f63u,0x65746365u,0x00000064u,
-    0x00050005u,0x0000023cu,0x706d6173u,0x6f43656cu,0x00726f6cu,0x00070005u,0x00000260u,0x6574616du,
-    0x6c616972u,0x74786554u,0x6e697275u,0x00000067u,0x00040005u,0x00000264u,0x75736572u,0x0000746cu,
-    0x00070005u,0x000002a1u,0x6574616du,0x6c616972u,0x68706c41u,0x73655461u,0x00000074u,0x00090005u,
-    0x000002bau,0x776f6873u,0x65736163u,0x69766e45u,0x6d6e6f72u,0x42746e65u,0x646e656cu,0x00000000u,
-    0x00040005u,0x000002beu,0x72756f73u,0x00006563u,0x00050005u,0x000002c8u,0x72756f73u,0x6c416563u,
-    0x00616870u,0x00040047u,0x00000013u,0x00000021u,0x00000002u,0x00040047u,0x00000013u,0x00000022u,
-    0x00000000u,0x00040047u,0x000000ecu,0x00000001u,0x00000000u,0x00040047u,0x000000f4u,0x0000000bu,
-    0x0000000fu,0x00040047u,0x000000fcu,0x0000001eu,0x00000000u,0x00040047u,0x00000106u,0x0000001eu,
-    0x00000000u,0x00030047u,0x00000116u,0x0000000eu,0x00040047u,0x00000116u,0x0000001eu,0x00000002u,
-    0x00040047u,0x0000011eu,0x00000001u,0x00000002u,0x00040047u,0x00000124u,0x00000021u,0x00000000u,
-    0x00040047u,0x00000124u,0x00000022u,0x00000000u,0x00040047u,0x00000132u,0x00000021u,0x00000001u,
-    0x00040047u,0x00000132u,0x00000022u,0x00000000u,0x00030047u,0x00000145u,0x0000000du,0x00040047u,
-    0x00000145u,0x0000001eu,0x00000001u,0x00030047u,0x0000015eu,0x00000002u,0x00050048u,0x0000015eu,
-    0x00000000u,0x00000023u,0x00000000u,0x00050048u,0x0000015eu,0x00000001u,0x00000023u,0x00000004u,
-    0x00050048u,0x0000015eu,0x00000002u,0x00000023u,0x00000008u,0x00050048u,0x0000015eu,0x00000003u,
-    0x00000023u,0x0000000cu,0x00040047u,0x00000195u,0x00000006u,0x00000010u,0x00030047u,0x00000196u,
-    0x00000003u,0x00040048u,0x00000196u,0x00000000u,0x00000018u,0x00050048u,0x00000196u,0x00000000u,
-    0x00000023u,0x00000000u,0x00030047u,0x00000198u,0x00000018u,0x00040047u,0x00000198u,0x00000021u,
-    0x00000000u,0x00040047u,0x00000198u,0x00000022u,0x00000001u,0x00030047u,0x000001e0u,0x0000000eu,
-    0x00040047u,0x000001e0u,0x0000001eu,0x00000003u,0x00040047u,0x000001efu,0x00000001u,0x00000004u,
-    0x00040047u,0x00000260u,0x00000001u,0x00000003u,0x00040047u,0x000002a1u,0x00000001u,0x00000001u,
-    0x00040047u,0x000002bau,0x00000001u,0x00000005u,0x00020013u,0x00000002u,0x00030021u,0x00000003u,
-    0x00000002u,0x00030016u,0x00000006u,0x00000020u,0x00040017u,0x00000007u,0x00000006u,0x00000002u,
-    0x00040020u,0x00000008u,0x00000007u,0x00000007u,0x00040017u,0x00000009u,0x00000006u,0x00000004u,
-    0x00040021u,0x0000000au,0x00000009u,0x00000008u,0x0004002bu,0x00000006u,0x0000000fu,0x3f800000u,
-    0x00090019u,0x00000010u,0x00000006u,0x00000001u,0x00000000u,0x00000000u,0x00000000u,0x00000001u,
-    0x00000000u,0x0003001bu,0x00000011u,0x00000010u,0x00040020u,0x00000012u,0x00000000u,0x00000011u,
-    0x0004003bu,0x00000012u,0x00000013u,0x00000000u,0x00040015u,0x00000015u,0x00000020u,0x00000001u,
-    0x0004002bu,0x00000015u,0x00000016u,0x00000000u,0x00040017u,0x00000018u,0x00000015u,0x00000002u,
-    0x00040020u,0x0000001du,0x00000007u,0x00000009u,0x0004002bu,0x00000006u,0x00000021u,0x00000000u,
-    0x00040020u,0x00000023u,0x00000007u,0x00000006u,0x00040017u,0x00000025u,0x00000006u,0x00000003u,
-    0x0004002bu,0x00000006u,0x00000028u,0x3e991687u,0x0004002bu,0x00000006u,0x00000029u,0x3f1645a2u,
-    0x0004002bu,0x00000006u,0x0000002au,0x3de978d5u,0x0006002cu,0x00000025u,0x0000002bu,0x00000028u,
-    0x00000029u,0x0000002au,0x0004002bu,0x00000006u,0x00000030u,0xbf800000u,0x0005002cu,0x00000007u,
-    0x00000031u,0x00000030u,0x00000030u,0x0005002cu,0x00000007u,0x0000003bu,0x0000000fu,0x00000030u,
-    0x0005002cu,0x00000007u,0x00000045u,0x00000030u,0x0000000fu,0x0005002cu,0x00000007u,0x0000004fu,
-    0x0000000fu,0x0000000fu,0x0004002bu,0x00000006u,0x0000006du,0x3d000000u,0x0004002bu,0x00000006u,
-    0x0000006fu,0x3e000000u,0x00020014u,0x00000072u,0x0004002bu,0x00000006u,0x00000091u,0x3c000000u,
-    0x00040015u,0x00000094u,0x00000020u,0x00000000u,0x0004002bu,0x00000094u,0x00000095u,0x00000000u,
-    0x0004002bu,0x00000094u,0x00000099u,0x00000001u,0x0004002bu,0x00000006u,0x000000a2u,0xc1000000u,
-    0x0005002cu,0x00000007u,0x000000a3u,0x000000a2u,0x000000a2u,0x0004002bu,0x00000006u,0x000000a4u,
-    0x41000000u,0x0005002cu,0x00000007u,0x000000a5u,0x000000a4u,0x000000a4u,0x00040020u,0x000000a9u,
-    0x00000007u,0x00000025u,0x0004002bu,0x00000006u,0x000000abu,0x3f000000u,0x0004002bu,0x00000006u,
-    0x000000afu,0x40c00000u,0x0004002bu,0x00000006u,0x000000c2u,0x3e800000u,0x00040017u,0x000000e0u,
-    0x00000072u,0x00000003u,0x0004002bu,0x00000094u,0x000000e3u,0x00000003u,0x00040032u,0x00000015u,
-    0x000000ecu,0x00000000u,0x0004002bu,0x00000015u,0x000000edu,0x00000009u,0x00060034u,0x00000072u,
-    0x000000eeu,0x000000aau,0x000000ecu,0x000000edu,0x00040020u,0x000000f3u,0x00000001u,0x00000009u,
-    0x0004003bu,0x000000f3u,0x000000f4u,0x00000001u,0x00040020u,0x000000fbu,0x00000003u,0x00000009u,
-    0x0004003bu,0x000000fbu,0x000000fcu,0x00000003u,0x0004002bu,0x00000015u,0x00000100u,0x0000000au,
-    0x00060034u,0x00000072u,0x00000101u,0x000000aau,0x000000ecu,0x00000100u,0x00040020u,0x00000105u,
-    0x00000001u,0x00000025u,0x0004003bu,0x00000105u,0x00000106u,0x00000001u,0x0004002bu,0x00000094u,
-    0x00000109u,0x00000002u,0x00040020u,0x0000010au,0x00000001u,0x00000006u,0x00040020u,0x00000115u,
-    0x00000001u,0x00000007u,0x0004003bu,0x00000115u,0x00000116u,0x00000001u,0x00040032u,0x00000015u,
-    0x0000011eu,0x00000000u,0x0004002bu,0x00000015u,0x0000011fu,0xfffffffeu,0x00060034u,0x00000072u,
-    0x00000120u,0x000000aau,0x0000011eu,0x0000011fu,0x0004003bu,0x00000012u,0x00000124u,0x00000000u,
-    0x0004003bu,0x00000012u,0x00000132u,0x00000000u,0x0004002bu,0x00000015u,0x00000139u,0x00000002u,
-    0x00060034u,0x00000072u,0x0000013au,0x000000b1u,0x0000011eu,0x00000139u,0x0004002bu,0x00000006u,
-    0x00000143u,0x437f0000u,0x0004003bu,0x000000f3u,0x00000145u,0x00000001u,0x0004002bu,0x00000006u,
-    0x00000159u,0x43000000u,0x0006001eu,0x0000015eu,0x00000015u,0x00000015u,0x00000006u,0x00000015u,
-    0x00040020u,0x0000015fu,0x00000009u,0x0000015eu,0x0004003bu,0x0000015fu,0x00000160u,0x00000009u,
-    0x00040020u,0x00000161u,0x00000009u,0x00000006u,0x0004002bu,0x00000006u,0x00000175u,0x3fff0000u,
-    0x0004002bu,0x00000015u,0x0000017cu,0x00000005u,0x00060034u,0x00000072u,0x0000017du,0x000000aau,
-    0x000000ecu,0x0000017cu,0x0004002bu,0x00000015u,0x0000017eu,0x00000006u,0x00060034u,0x00000072u,
-    0x0000017fu,0x000000aau,0x000000ecu,0x0000017eu,0x00060034u,0x00000072u,0x00000180u,0x000000a6u,
-    0x0000017du,0x0000017fu,0x00040020u,0x0000018bu,0x00000007u,0x00000094u,0x0003001du,0x00000195u,
-    0x00000009u,0x0003001eu,0x00000196u,0x00000195u,0x00040020u,0x00000197u,0x00000002u,0x00000196u,
-    0x0004003bu,0x00000197u,0x00000198u,0x00000002u,0x0004002bu,0x00000015u,0x00000199u,0x00000003u,
-    0x00040020u,0x0000019au,0x00000009u,0x00000015u,0x0004002bu,0x00000094u,0x0000019fu,0x00000008u,
-    0x0004002bu,0x00000094u,0x000001a1u,0x000000ffu,0x00040020u,0x000001a4u,0x00000002u,0x00000009u,
-    0x0004002bu,0x00000015u,0x000001a8u,0x00000007u,0x00060034u,0x00000072u,0x000001a9u,0x000000aau,
-    0x000000ecu,0x000001a8u,0x0004002bu,0x00000015u,0x000001aau,0x00000008u,0x00060034u,0x00000072u,
-    0x000001abu,0x000000aau,0x000000ecu,0x000001aau,0x00060034u,0x00000072u,0x000001acu,0x000000a6u,
-    0x000001a9u,0x000001abu,0x00040020u,0x000001dfu,0x00000001u,0x00000094u,0x0004003bu,0x000001dfu,
-    0x000001e0u,0x00000001u,0x00040032u,0x00000015u,0x000001efu,0x00000000u,0x00060034u,0x00000072u,
-    0x000001f0u,0x000000abu,0x000001efu,0x00000016u,0x0005002cu,0x00000007u,0x000001f9u,0x000000abu,
-    0x000000abu,0x0004002bu,0x00000006u,0x000001fcu,0x3fc00000u,0x0005002cu,0x00000007u,0x000001fdu,
-    0x000001fcu,0x000001fcu,0x0004002bu,0x00000015u,0x00000201u,0x00000004u,0x00060034u,0x00000072u,
-    0x00000202u,0x000000aau,0x000000ecu,0x00000201u,0x0004002bu,0x00000015u,0x00000203u,0x0000000bu,
-    0x00060034u,0x00000072u,0x00000204u,0x000000aau,0x000000ecu,0x00000203u,0x00060034u,0x00000072u,
-    0x00000205u,0x000000a6u,0x00000202u,0x00000204u,0x00060034u,0x00000072u,0x00000209u,0x000000aau,
-    0x000000ecu,0x00000201u,0x0004002bu,0x00000015u,0x0000021fu,0x00000001u,0x0004002bu,0x00000006u,
-    0x00000223u,0x42c80000u,0x0004002bu,0x00000015u,0x00000238u,0xffffffffu,0x00060034u,0x00000072u,
-    0x00000239u,0x000000aau,0x0000011eu,0x00000238u,0x00060034u,0x00000072u,0x00000241u,0x000000aau,
-    0x0000011eu,0x0000011fu,0x00060034u,0x00000072u,0x00000257u,0x000000b1u,0x0000011eu,0x00000139u,
-    0x00040032u,0x00000015u,0x00000260u,0x00000001u,0x00060034u,0x00000072u,0x00000261u,0x000000aau,
-    0x00000260u,0x00000016u,0x0004002bu,0x00000006u,0x00000267u,0x3f008081u,0x00060034u,0x00000072u,
-    0x00000270u,0x000000aau,0x000000ecu,0x00000016u,0x00060034u,0x00000072u,0x00000277u,0x000000aau,
-    0x000000ecu,0x0000021fu,0x00060034u,0x00000072u,0x0000027cu,0x000000aau,0x000000ecu,0x00000139u,
-    0x00040032u,0x00000015u,0x000002a1u,0x00000000u,0x00060034u,0x00000072u,0x000002a2u,0x000000aau,
-    0x000002a1u,0x0000021fu,0x00060034u,0x00000072u,0x000002acu,0x000000aau,0x000002a1u,0x00000139u,
-    0x0004002bu,0x00000006u,0x000002b4u,0x42400000u,0x00040032u,0x00000015u,0x000002bau,0x00000000u,
-    0x00060034u,0x00000072u,0x000002bbu,0x000000abu,0x000002bau,0x00000016u,0x0006002cu,0x00000025u,
-    0x000002c2u,0x00000021u,0x00000021u,0x00000021u,0x0006002cu,0x00000025u,0x000002c3u,0x00000143u,
-    0x00000143u,0x00000143u,0x00050036u,0x00000002u,0x00000004u,0x00000000u,0x00000003u,0x000200f8u,
-    0x00000005u,0x0004003bu,0x00000023u,0x000000f1u,0x00000007u,0x0004003bu,0x00000008u,0x00000104u,
-    0x00000007u,0x0004003bu,0x00000023u,0x0000010fu,0x00000007u,0x0004003bu,0x0000001du,0x0000011du,
-    0x00000007u,0x0004003bu,0x0000001du,0x00000121u,0x00000007u,0x0004003bu,0x0000001du,0x0000012fu,
-    0x00000007u,0x0004003bu,0x000000a9u,0x00000140u,0x00000007u,0x0004003bu,0x000000a9u,0x0000014du,
-    0x00000007u,0x0004003bu,0x000000a9u,0x00000157u,0x00000007u,0x0004003bu,0x00000023u,0x00000183u,
-    0x00000007u,0x0004003bu,0x0000018bu,0x0000018cu,0x00000007u,0x0004003bu,0x00000023u,0x000001bdu,
-    0x00000007u,0x0004003bu,0x00000023u,0x000001c1u,0x00000007u,0x0004003bu,0x00000023u,0x000001cdu,
-    0x00000007u,0x0004003bu,0x00000008u,0x000001d8u,0x00000007u,0x0004003bu,0x0000001du,0x000001e5u,
-    0x00000007u,0x0004003bu,0x00000008u,0x000001f3u,0x00000007u,0x0004003bu,0x0000001du,0x00000208u,
-    0x00000007u,0x0004003bu,0x0000001du,0x0000020au,0x00000007u,0x0004003bu,0x00000008u,0x0000020du,
-    0x00000007u,0x0004003bu,0x000000a9u,0x00000215u,0x00000007u,0x0004003bu,0x0000001du,0x0000023cu,
-    0x00000007u,0x0004003bu,0x0000001du,0x0000024eu,0x00000007u,0x0004003bu,0x0000001du,0x00000264u,
-    0x00000007u,0x0004003bu,0x000000a9u,0x000002beu,0x00000007u,0x0004003bu,0x00000023u,0x000002c8u,
-    0x00000007u,0x000300f7u,0x000000f0u,0x00000000u,0x000400fau,0x000000eeu,0x000000efu,0x000000f0u,
-    0x000200f8u,0x000000efu,0x0004003du,0x00000011u,0x000000f2u,0x00000013u,0x0004003du,0x00000009u,
-    0x000000f5u,0x000000f4u,0x0007004fu,0x00000007u,0x000000f6u,0x000000f5u,0x000000f5u,0x00000000u,
-    0x00000001u,0x0004006eu,0x00000018u,0x000000f7u,0x000000f6u,0x00040064u,0x00000010u,0x000000f8u,
-    0x000000f2u,0x0007005fu,0x00000009u,0x000000f9u,0x000000f8u,0x000000f7u,0x00000002u,0x00000016u,
-    0x00050051u,0x00000006u,0x000000fau,0x000000f9u,0x00000001u,0x0003003eu,0x000000f1u,0x000000fau,
-    0x0004003du,0x00000006u,0x000000fdu,0x000000f1u,0x00070050u,0x00000009u,0x000000feu,0x000000fdu,
-    0x000000fdu,0x000000fdu,0x0000000fu,0x0003003eu,0x000000fcu,0x000000feu,0x000100fdu,0x000200f8u,
-    0x000000f0u,0x000300f7u,0x00000103u,0x00000000u,0x000400fau,0x00000101u,0x00000102u,0x00000103u,
-    0x000200f8u,0x00000102u,0x0004003du,0x00000025u,0x00000107u,0x00000106u,0x0007004fu,0x00000007u,
-    0x00000108u,0x00000107u,0x00000107u,0x00000000u,0x00000001u,0x00050041u,0x0000010au,0x0000010bu,
-    0x00000106u,0x00000109u,0x0004003du,0x00000006u,0x0000010cu,0x0000010bu,0x00050050u,0x00000007u,
-    0x0000010du,0x0000010cu,0x0000010cu,0x00050088u,0x00000007u,0x0000010eu,0x00000108u,0x0000010du,
-    0x0003003eu,0x00000104u,0x0000010eu,0x00050041u,0x0000010au,0x00000110u,0x00000106u,0x00000109u,
-    0x0004003du,0x00000006u,0x00000111u,0x00000110u,0x0006000cu,0x00000006u,0x00000112u,0x00000001u,
-    0x00000004u,0x00000111u,0x0006000cu,0x00000006u,0x00000113u,0x00000001u,0x0000001eu,0x00000112u,
-    0x0004007fu,0x00000006u,0x00000114u,0x00000113u,0x00050041u,0x0000010au,0x00000117u,0x00000116u,
-    0x00000095u,0x0004003du,0x00000006u,0x00000118u,0x00000117u,0x00050085u,0x00000006u,0x00000119u,
-    0x00000114u,0x00000118u,0x00050041u,0x0000010au,0x0000011au,0x00000116u,0x00000099u,0x0004003du,
-    0x00000006u,0x0000011bu,0x0000011au,0x00050081u,0x00000006u,0x0000011cu,0x00000119u,0x0000011bu,
-    0x0003003eu,0x0000010fu,0x0000011cu,0x000300f7u,0x00000123u,0x00000000u,0x000400fau,0x00000120u,
-    0x00000122u,0x0000012cu,0x000200f8u,0x00000122u,0x0004003du,0x00000011u,0x00000125u,0x00000124u,
-    0x0004003du,0x00000007u,0x00000126u,0x00000104u,0x0004003du,0x00000007u,0x00000127u,0x00000104u,
-    0x000400cfu,0x00000007u,0x00000128u,0x00000127u,0x0004003du,0x00000007u,0x00000129u,0x00000104u,
-    0x000400d0u,0x00000007u,0x0000012au,0x00000129u,0x00080058u,0x00000009u,0x0000012bu,0x00000125u,
-    0x00000126u,0x00000004u,0x00000128u,0x0000012au,0x0003003eu,0x00000121u,0x0000012bu,0x000200f9u,
-    0x00000123u,0x000200f8u,0x0000012cu,0x0004003du,0x00000006u,0x0000012du,0x0000010fu,0x000500bcu,
-    0x00000072u,0x0000012eu,0x0000012du,0x00000021u,0x000300f7u,0x00000131u,0x00000000u,0x000400fau,
-    0x0000012eu,0x00000130u,0x00000136u,0x000200f8u,0x00000130u,0x0004003du,0x00000011u,0x00000133u,
-    0x00000132u,0x0004003du,0x00000007u,0x00000134u,0x00000104u,0x00070058u,0x00000009u,0x00000135u,
-    0x00000133u,0x00000134u,0x00000002u,0x00000021u,0x0003003eu,0x0000012fu,0x00000135u,0x000200f9u,
-    0x00000131u,0x000200f8u,0x00000136u,0x0004003du,0x00000011u,0x00000137u,0x00000124u,0x0004003du,
-    0x00000007u,0x00000138u,0x00000104u,0x0004003du,0x00000006u,0x0000013bu,0x0000010fu,0x000600a9u,
-    0x00000006u,0x0000013cu,0x0000013au,0x00000021u,0x0000013bu,0x00070058u,0x00000009u,0x0000013du,
-    0x00000137u,0x00000138u,0x00000002u,0x0000013cu,0x0003003eu,0x0000012fu,0x0000013du,0x000200f9u,
-    0x00000131u,0x000200f8u,0x00000131u,0x0004003du,0x00000009u,0x0000013eu,0x0000012fu,0x0003003eu,
-    0x00000121u,0x0000013eu,0x000200f9u,0x00000123u,0x000200f8u,0x00000123u,0x0004003du,0x00000009u,
-    0x0000013fu,0x00000121u,0x0003003eu,0x0000011du,0x0000013fu,0x0004003du,0x00000009u,0x00000141u,
-    0x0000011du,0x0008004fu,0x00000025u,0x00000142u,0x00000141u,0x00000141u,0x00000000u,0x00000001u,
-    0x00000002u,0x0005008eu,0x00000025u,0x00000144u,0x00000142u,0x00000143u,0x0004003du,0x00000009u,
-    0x00000146u,0x00000145u,0x0008004fu,0x00000025u,0x00000147u,0x00000146u,0x00000146u,0x00000000u,
-    0x00000001u,0x00000002u,0x00050085u,0x00000025u,0x00000148u,0x00000144u,0x00000147u,0x00060050u,
-    0x00000025u,0x00000149u,0x00000021u,0x00000021u,0x00000021u,0x00060050u,0x00000025u,0x0000014au,
-    0x00000143u,0x00000143u,0x00000143u,0x0008000cu,0x00000025u,0x0000014bu,0x00000001u,0x0000002bu,
-    0x00000148u,0x00000149u,0x0000014au,0x0006000cu,0x00000025u,0x0000014cu,0x00000001u,0x00000008u,
-    0x0000014bu,0x0003003eu,0x00000140u,0x0000014cu,0x0004003du,0x00000011u,0x0000014eu,0x00000013u,
-    0x0004003du,0x00000009u,0x0000014fu,0x000000f4u,0x0007004fu,0x00000007u,0x00000150u,0x0000014fu,
-    0x0000014fu,0x00000000u,0x00000001u,0x0004006eu,0x00000018u,0x00000151u,0x00000150u,0x00040064u,
-    0x00000010u,0x00000152u,0x0000014eu,0x0007005fu,0x00000009u,0x00000153u,0x00000152u,0x00000151u,
-    0x00000002u,0x00000016u,0x0008004fu,0x00000025u,0x00000154u,0x00000153u,0x00000153u,0x00000000u,
-    0x00000001u,0x00000002u,0x0005008eu,0x00000025u,0x00000155u,0x00000154u,0x00000143u,0x0006000cu,
-    0x00000025u,0x00000156u,0x00000001u,0x00000001u,0x00000155u,0x0003003eu,0x0000014du,0x00000156u,
-    0x0004003du,0x00000025u,0x00000158u,0x0000014du,0x0005008eu,0x00000025u,0x0000015au,0x00000158u,
-    0x00000159u,0x0004003du,0x00000025u,0x0000015bu,0x0000014du,0x0004003du,0x00000025u,0x0000015cu,
-    0x00000140u,0x00050083u,0x00000025u,0x0000015du,0x0000015bu,0x0000015cu,0x00050041u,0x00000161u,
-    0x00000162u,0x00000160u,0x00000139u,0x0004003du,0x00000006u,0x00000163u,0x00000162u,0x00050085u,
-    0x00000006u,0x00000164u,0x00000163u,0x00000159u,0x0005008eu,0x00000025u,0x00000165u,0x0000015du,
-    0x00000164u,0x00050081u,0x00000025u,0x00000166u,0x0000015au,0x00000165u,0x00060050u,0x00000025u,
-    0x00000167u,0x00000159u,0x00000159u,0x00000159u,0x00050088u,0x00000025u,0x00000168u,0x00000166u,
-    0x00000167u,0x0006000cu,0x00000025u,0x00000169u,0x00000001u,0x00000008u,0x00000168u,0x0003003eu,
-    0x00000157u,0x00000169u,0x0004003du,0x00000025u,0x0000016au,0x00000157u,0x00060050u,0x00000025u,
-    0x0000016bu,0x00000021u,0x00000021u,0x00000021u,0x00060050u,0x00000025u,0x0000016cu,0x00000143u,
-    0x00000143u,0x00000143u,0x0008000cu,0x00000025u,0x0000016du,0x00000001u,0x0000002bu,0x0000016au,
-    0x0000016bu,0x0000016cu,0x00060050u,0x00000025u,0x0000016eu,0x00000143u,0x00000143u,0x00000143u,
-    0x00050088u,0x00000025u,0x0000016fu,0x0000016du,0x0000016eu,0x00050041u,0x00000023u,0x00000170u,
-    0x0000011du,0x000000e3u,0x0004003du,0x00000006u,0x00000171u,0x00000170u,0x00050041u,0x0000010au,
-    0x00000172u,0x00000145u,0x000000e3u,0x0004003du,0x00000006u,0x00000173u,0x00000172u,0x00050085u,
-    0x00000006u,0x00000174u,0x00000171u,0x00000173u,0x00050085u,0x00000006u,0x00000176u,0x00000174u,
-    0x00000175u,0x00050051u,0x00000006u,0x00000177u,0x0000016fu,0x00000000u,0x00050051u,0x00000006u,
-    0x00000178u,0x0000016fu,0x00000001u,0x00050051u,0x00000006u,0x00000179u,0x0000016fu,0x00000002u,
-    0x00070050u,0x00000009u,0x0000017au,0x00000177u,0x00000178u,0x00000179u,0x00000176u,0x0003003eu,
-    0x000000fcu,0x0000017au,0x000100fdu,0x000200f8u,0x00000103u,0x000300f7u,0x00000182u,0x00000000u,
-    0x000400fau,0x00000180u,0x00000181u,0x00000182u,0x000200f8u,0x00000181u,0x0004003du,0x00000011u,
-    0x00000184u,0x00000124u,0x0004003du,0x00000009u,0x00000185u,0x000000f4u,0x0007004fu,0x00000007u,
-    0x00000186u,0x00000185u,0x00000185u,0x00000000u,0x00000001u,0x0004006eu,0x00000018u,0x00000187u,
-    0x00000186u,0x00040064u,0x00000010u,0x00000188u,0x00000184u,0x0007005fu,0x00000009u,0x00000189u,
-    0x00000188u,0x00000187u,0x00000002u,0x00000016u,0x00050051u,0x00000006u,0x0000018au,0x00000189u,
-    0x00000000u,0x0003003eu,0x00000183u,0x0000018au,0x0004003du,0x00000006u,0x0000018du,0x00000183u,
-    0x00050083u,0x00000006u,0x0000018eu,0x0000000fu,0x0000018du,0x0008000cu,0x00000006u,0x0000018fu,
-    0x00000001u,0x0000002bu,0x0000018eu,0x00000021u,0x0000000fu,0x00050041u,0x00000161u,0x00000190u,
-    0x00000160u,0x00000139u,0x0004003du,0x00000006u,0x00000191u,0x00000190u,0x00050085u,0x00000006u,
-    0x00000192u,0x0000018fu,0x00000191u,0x0006000cu,0x00000006u,0x00000193u,0x00000001u,0x00000001u,
-    0x00000192u,0x0004006du,0x00000094u,0x00000194u,0x00000193u,0x0003003eu,0x0000018cu,0x00000194u,
-    0x00050041u,0x0000019au,0x0000019bu,0x00000160u,0x00000199u,0x0004003du,0x00000015u,0x0000019cu,
-    0x0000019bu,0x0004007cu,0x00000094u,0x0000019du,0x0000019cu,0x0004003du,0x00000094u,0x0000019eu,
-    0x0000018cu,0x000500c2u,0x00000094u,0x000001a0u,0x0000019eu,0x0000019fu,0x0007000cu,0x00000094u,
-    0x000001a2u,0x00000001u,0x00000026u,0x000001a0u,0x000001a1u,0x00050080u,0x00000094u,0x000001a3u,
-    0x0000019du,0x000001a2u,0x00060041u,0x000001a4u,0x000001a5u,0x00000198u,0x00000016u,0x000001a3u,
-    0x0004003du,0x00000009u,0x000001a6u,0x000001a5u,0x0003003eu,0x000000fcu,0x000001a6u,0x000100fdu,
-    0x000200f8u,0x00000182u,0x000300f7u,0x000001aeu,0x00000000u,0x000400fau,0x000001acu,0x000001adu,
-    0x000001aeu,0x000200f8u,0x000001adu,0x0004003du,0x00000011u,0x000001afu,0x00000013u,0x0004003du,
-    0x00000025u,0x000001b0u,0x00000106u,0x0007004fu,0x00000007u,0x000001b1u,0x000001b0u,0x000001b0u,
-    0x00000000u,0x00000001u,0x00050041u,0x0000010au,0x000001b2u,0x00000106u,0x00000109u,0x0004003du,
-    0x00000006u,0x000001b3u,0x000001b2u,0x00050050u,0x00000007u,0x000001b4u,0x000001b3u,0x000001b3u,
-    0x00050088u,0x00000007u,0x000001b5u,0x000001b1u,0x000001b4u,0x00070058u,0x00000009u,0x000001b6u,
-    0x000001afu,0x000001b5u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000001b7u,0x000001b6u,
-    0x000001b6u,0x00000000u,0x00000001u,0x00000002u,0x00050051u,0x00000006u,0x000001b8u,0x000001b7u,
-    0x00000000u,0x00050051u,0x00000006u,0x000001b9u,0x000001b7u,0x00000001u,0x00050051u,0x00000006u,
-    0x000001bau,0x000001b7u,0x00000002u,0x00070050u,0x00000009u,0x000001bbu,0x000001b8u,0x000001b9u,
-    0x000001bau,0x0000000fu,0x0003003eu,0x000000fcu,0x000001bbu,0x000100fdu,0x000200f8u,0x000001aeu,
-    0x00050041u,0x0000010au,0x000001beu,0x00000116u,0x00000095u,0x0004003du,0x00000006u,0x000001bfu,
-    0x000001beu,0x000500b4u,0x00000072u,0x000001c0u,0x000001bfu,0x00000021u,0x000300f7u,0x000001c3u,
-    0x00000000u,0x000400fau,0x000001c0u,0x000001c2u,0x000001c6u,0x000200f8u,0x000001c2u,0x00050041u,
-    0x0000010au,0x000001c4u,0x00000106u,0x00000109u,0x0004003du,0x00000006u,0x000001c5u,0x000001c4u,
-    0x0003003eu,0x000001c1u,0x000001c5u,0x000200f9u,0x000001c3u,0x000200f8u,0x000001c6u,0x00050041u,
-    0x0000010au,0x000001c7u,0x000000f4u,0x000000e3u,0x0004003du,0x00000006u,0x000001c8u,0x000001c7u,
-    0x00050041u,0x0000010au,0x000001c9u,0x00000116u,0x00000095u,0x0004003du,0x00000006u,0x000001cau,
-    0x000001c9u,0x00050085u,0x00000006u,0x000001cbu,0x000001c8u,0x000001cau,0x0003003eu,0x000001c1u,
-    0x000001cbu,0x000200f9u,0x000001c3u,0x000200f8u,0x000001c3u,0x0004003du,0x00000006u,0x000001ccu,
-    0x000001c1u,0x0003003eu,0x000001bdu,0x000001ccu,0x0004003du,0x00000006u,0x000001ceu,0x000001bdu,
-    0x0006000cu,0x00000006u,0x000001cfu,0x00000001u,0x00000004u,0x000001ceu,0x0006000cu,0x00000006u,
-    0x000001d0u,0x00000001u,0x0000001eu,0x000001cfu,0x0004007fu,0x00000006u,0x000001d1u,0x000001d0u,
-    0x00050041u,0x00000161u,0x000001d2u,0x00000160u,0x00000139u,0x0004003du,0x00000006u,0x000001d3u,
-    0x000001d2u,0x00050085u,0x00000006u,0x000001d4u,0x000001d1u,0x000001d3u,0x00050041u,0x0000010au,
-    0x000001d5u,0x00000116u,0x00000099u,0x0004003du,0x00000006u,0x000001d6u,0x000001d5u,0x00050081u,
-    0x00000006u,0x000001d7u,0x000001d4u,0x000001d6u,0x0003003eu,0x000001cdu,0x000001d7u,0x0004003du,
-    0x00000025u,0x000001d9u,0x00000106u,0x0007004fu,0x00000007u,0x000001dau,0x000001d9u,0x000001d9u,
-    0x00000000u,0x00000001u,0x00050041u,0x0000010au,0x000001dbu,0x00000106u,0x00000109u,0x0004003du,
-    0x00000006u,0x000001dcu,0x000001dbu,0x00050050u,0x00000007u,0x000001ddu,0x000001dcu,0x000001dcu,
-    0x00050088u,0x00000007u,0x000001deu,0x000001dau,0x000001ddu,0x0003003eu,0x000001d8u,0x000001deu,
-    0x0004003du,0x00000094u,0x000001e1u,0x000001e0u,0x000500abu,0x00000072u,0x000001e2u,0x000001e1u,
-    0x00000095u,0x000300f7u,0x000001e4u,0x00000000u,0x000400fau,0x000001e2u,0x000001e3u,0x000001e4u,
-    0x000200f8u,0x000001e3u,0x0004003du,0x00000094u,0x000001e6u,0x000001e0u,0x00060041u,0x000001a4u,
-    0x000001e7u,0x00000198u,0x00000016u,0x000001e6u,0x0004003du,0x00000009u,0x000001e8u,0x000001e7u,
-    0x0003003eu,0x000001e5u,0x000001e8u,0x0004003du,0x00000007u,0x000001e9u,0x000001d8u,0x0004003du,
-    0x00000009u,0x000001eau,0x000001e5u,0x0007004fu,0x00000007u,0x000001ebu,0x000001eau,0x000001eau,
-    0x00000000u,0x00000001u,0x0004003du,0x00000009u,0x000001ecu,0x000001e5u,0x0007004fu,0x00000007u,
-    0x000001edu,0x000001ecu,0x000001ecu,0x00000002u,0x00000003u,0x0008000cu,0x00000007u,0x000001eeu,
-    0x00000001u,0x0000002bu,0x000001e9u,0x000001ebu,0x000001edu,0x0003003eu,0x000001d8u,0x000001eeu,
-    0x000200f9u,0x000001e4u,0x000200f8u,0x000001e4u,0x000300f7u,0x000001f2u,0x00000000u,0x000400fau,
-    0x000001f0u,0x000001f1u,0x000001f2u,0x000200f8u,0x000001f1u,0x0004003du,0x00000011u,0x000001f4u,
-    0x00000124u,0x00040064u,0x00000010u,0x000001f5u,0x000001f4u,0x00050067u,0x00000018u,0x000001f6u,
-    0x000001f5u,0x00000016u,0x0004006fu,0x00000007u,0x000001f7u,0x000001f6u,0x0003003eu,0x000001f3u,
-    0x000001f7u,0x0004003du,0x00000007u,0x000001f8u,0x000001d8u,0x0004003du,0x00000007u,0x000001fau,
-    0x000001f3u,0x00050088u,0x00000007u,0x000001fbu,0x000001f9u,0x000001fau,0x0004003du,0x00000007u,
-    0x000001feu,0x000001f3u,0x00050088u,0x00000007u,0x000001ffu,0x000001fdu,0x000001feu,0x0008000cu,
-    0x00000007u,0x00000200u,0x00000001u,0x0000002bu,0x000001f8u,0x000001fbu,0x000001ffu,0x0003003eu,
-    0x000001d8u,0x00000200u,0x000200f9u,0x000001f2u,0x000200f8u,0x000001f2u,0x000300f7u,0x00000207u,
-    0x00000000u,0x000400fau,0x00000205u,0x00000206u,0x00000207u,0x000200f8u,0x00000206u,0x000300f7u,
-    0x0000020cu,0x00000000u,0x000400fau,0x00000209u,0x0000020bu,0x00000210u,0x000200f8u,0x0000020bu,
-    0x0004003du,0x00000007u,0x0000020eu,0x000001d8u,0x0003003eu,0x0000020du,0x0000020eu,0x00050039u,
-    0x00000009u,0x0000020fu,0x0000000cu,0x0000020du,0x0003003eu,0x0000020au,0x0000020fu,0x000200f9u,
-    0x0000020cu,0x000200f8u,0x00000210u,0x0004003du,0x00000011u,0x00000211u,0x00000013u,0x0004003du,
-    0x00000007u,0x00000212u,0x000001d8u,0x00070058u,0x00000009u,0x00000213u,0x00000211u,0x00000212u,
-    0x00000002u,0x00000021u,0x0003003eu,0x0000020au,0x00000213u,0x000200f9u,0x0000020cu,0x000200f8u,
-    0x0000020cu,0x0004003du,0x00000009u,0x00000214u,0x0000020au,0x0003003eu,0x00000208u,0x00000214u,
-    0x0004003du,0x00000009u,0x00000216u,0x00000208u,0x0008004fu,0x00000025u,0x00000217u,0x00000216u,
-    0x00000216u,0x00000000u,0x00000001u,0x00000002u,0x00060050u,0x00000025u,0x00000218u,0x000000abu,
-    0x000000abu,0x000000abu,0x00050083u,0x00000025u,0x00000219u,0x00000217u,0x00000218u,0x00050041u,
-    0x00000161u,0x0000021au,0x00000160u,0x00000139u,0x0004003du,0x00000006u,0x0000021bu,0x0000021au,
-    0x0005008eu,0x00000025u,0x0000021cu,0x00000219u,0x0000021bu,0x00060050u,0x00000025u,0x0000021du,
-    0x000000abu,0x000000abu,0x000000abu,0x00050081u,0x00000025u,0x0000021eu,0x0000021cu,0x0000021du,
-    0x00050041u,0x0000019au,0x00000220u,0x00000160u,0x0000021fu,0x0004003du,0x00000015u,0x00000221u,
-    0x00000220u,0x0004006fu,0x00000006u,0x00000222u,0x00000221u,0x00050088u,0x00000006u,0x00000224u,
-    0x00000222u,0x00000223u,0x00060050u,0x00000025u,0x00000225u,0x00000224u,0x00000224u,0x00000224u,
-    0x00050081u,0x00000025u,0x00000226u,0x0000021eu,0x00000225u,0x00060050u,0x00000025u,0x00000227u,
-    0x00000021u,0x00000021u,0x00000021u,0x00060050u,0x00000025u,0x00000228u,0x0000000fu,0x0000000fu,
-    0x0000000fu,0x0008000cu,0x00000025u,0x00000229u,0x00000001u,0x0000002bu,0x00000226u,0x00000227u,
-    0x00000228u,0x0003003eu,0x00000215u,0x00000229u,0x0004003du,0x00000025u,0x0000022au,0x00000215u,
-    0x00050041u,0x0000019au,0x0000022bu,0x00000160u,0x00000199u,0x0004003du,0x00000015u,0x0000022cu,
-    0x0000022bu,0x0004006fu,0x00000006u,0x0000022du,0x0000022cu,0x00050088u,0x00000006u,0x0000022eu,
-    0x00000223u,0x0000022du,0x00060050u,0x00000025u,0x0000022fu,0x0000022eu,0x0000022eu,0x0000022eu,
-    0x0007000cu,0x00000025u,0x00000230u,0x00000001u,0x0000001au,0x0000022au,0x0000022fu,0x00050041u,
-    0x00000023u,0x00000231u,0x00000208u,0x000000e3u,0x0004003du,0x00000006u,0x00000232u,0x00000231u,
-    0x00050051u,0x00000006u,0x00000233u,0x00000230u,0x00000000u,0x00050051u,0x00000006u,0x00000234u,
-    0x00000230u,0x00000001u,0x00050051u,0x00000006u,0x00000235u,0x00000230u,0x00000002u,0x00070050u,
-    0x00000009u,0x00000236u,0x00000233u,0x00000234u,0x00000235u,0x00000232u,0x0003003eu,0x000000fcu,
-    0x00000236u,0x000100fdu,0x000200f8u,0x00000207u,0x000300f7u,0x0000023bu,0x00000000u,0x000400fau,
-    0x00000239u,0x0000023au,0x00000240u,0x000200f8u,0x0000023au,0x0004003du,0x00000011u,0x0000023du,
-    0x00000013u,0x0004003du,0x00000007u,0x0000023eu,0x000001d8u,0x00070058u,0x00000009u,0x0000023fu,
-    0x0000023du,0x0000023eu,0x00000002u,0x00000021u,0x0003003eu,0x0000023cu,0x0000023fu,0x000200f9u,
-    0x0000023bu,0x000200f8u,0x00000240u,0x000300f7u,0x00000243u,0x00000000u,0x000400fau,0x00000241u,
-    0x00000242u,0x0000024bu,0x000200f8u,0x00000242u,0x0004003du,0x00000011u,0x00000244u,0x00000124u,
-    0x0004003du,0x00000007u,0x00000245u,0x000001d8u,0x0004003du,0x00000007u,0x00000246u,0x000001d8u,
-    0x000400cfu,0x00000007u,0x00000247u,0x00000246u,0x0004003du,0x00000007u,0x00000248u,0x000001d8u,
-    0x000400d0u,0x00000007u,0x00000249u,0x00000248u,0x00080058u,0x00000009u,0x0000024au,0x00000244u,
-    0x00000245u,0x00000004u,0x00000247u,0x00000249u,0x0003003eu,0x0000023cu,0x0000024au,0x000200f9u,
-    0x00000243u,0x000200f8u,0x0000024bu,0x0004003du,0x00000006u,0x0000024cu,0x000001cdu,0x000500bcu,
-    0x00000072u,0x0000024du,0x0000024cu,0x00000021u,0x000300f7u,0x00000250u,0x00000000u,0x000400fau,
-    0x0000024du,0x0000024fu,0x00000254u,0x000200f8u,0x0000024fu,0x0004003du,0x00000011u,0x00000251u,
-    0x00000132u,0x0004003du,0x00000007u,0x00000252u,0x000001d8u,0x00070058u,0x00000009u,0x00000253u,
-    0x00000251u,0x00000252u,0x00000002u,0x00000021u,0x0003003eu,0x0000024eu,0x00000253u,0x000200f9u,
-    0x00000250u,0x000200f8u,0x00000254u,0x0004003du,0x00000011u,0x00000255u,0x00000124u,0x0004003du,
-    0x00000007u,0x00000256u,0x000001d8u,0x0004003du,0x00000006u,0x00000258u,0x000001cdu,0x000600a9u,
-    0x00000006u,0x00000259u,0x00000257u,0x00000021u,0x00000258u,0x00070058u,0x00000009u,0x0000025au,
-    0x00000255u,0x00000256u,0x00000002u,0x00000259u,0x0003003eu,0x0000024eu,0x0000025au,0x000200f9u,
-    0x00000250u,0x000200f8u,0x00000250u,0x0004003du,0x00000009u,0x0000025bu,0x0000024eu,0x0003003eu,
-    0x0000023cu,0x0000025bu,0x000200f9u,0x00000243u,0x000200f8u,0x00000243u,0x000200f9u,0x0000023bu,
-    0x000200f8u,0x0000023bu,0x00050041u,0x00000023u,0x0000025cu,0x0000023cu,0x000000e3u,0x0004003du,
-    0x00000006u,0x0000025du,0x0000025cu,0x00050085u,0x00000006u,0x0000025eu,0x0000025du,0x00000175u,
-    0x00050041u,0x00000023u,0x0000025fu,0x0000023cu,0x000000e3u,0x0003003eu,0x0000025fu,0x0000025eu,
-    0x000300f7u,0x00000263u,0x00000000u,0x000400fau,0x00000261u,0x00000262u,0x0000026fu,0x000200f8u,
-    0x00000262u,0x0004003du,0x00000009u,0x00000265u,0x00000145u,0x0008004fu,0x00000025u,0x00000266u,
-    0x00000265u,0x00000265u,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000025u,0x00000268u,
-    0x00000266u,0x00000267u,0x00050041u,0x0000010au,0x00000269u,0x00000145u,0x000000e3u,0x0004003du,
-    0x00000006u,0x0000026au,0x00000269u,0x00050051u,0x00000006u,0x0000026bu,0x00000268u,0x00000000u,
-    0x00050051u,0x00000006u,0x0000026cu,0x00000268u,0x00000001u,0x00050051u,0x00000006u,0x0000026du,
-    0x00000268u,0x00000002u,0x00070050u,0x00000009u,0x0000026eu,0x0000026bu,0x0000026cu,0x0000026du,
-    0x0000026au,0x0003003eu,0x00000264u,0x0000026eu,0x000200f9u,0x00000263u,0x000200f8u,0x0000026fu,
-    0x000300f7u,0x00000272u,0x00000000u,0x000400fau,0x00000270u,0x00000271u,0x00000276u,0x000200f8u,
-    0x00000271u,0x0004003du,0x00000009u,0x00000273u,0x0000023cu,0x0004003du,0x00000009u,0x00000274u,
-    0x00000145u,0x00050085u,0x00000009u,0x00000275u,0x00000273u,0x00000274u,0x0003003eu,0x00000264u,
-    0x00000275u,0x000200f9u,0x00000272u,0x000200f8u,0x00000276u,0x000300f7u,0x00000279u,0x00000000u,
-    0x000400fau,0x00000277u,0x00000278u,0x0000027bu,0x000200f8u,0x00000278u,0x0004003du,0x00000009u,
-    0x0000027au,0x0000023cu,0x0003003eu,0x00000264u,0x0000027au,0x000200f9u,0x00000279u,0x000200f8u,
-    0x0000027bu,0x000300f7u,0x0000027eu,0x00000000u,0x000400fau,0x0000027cu,0x0000027du,0x00000291u,
-    0x000200f8u,0x0000027du,0x0004003du,0x00000009u,0x0000027fu,0x0000023cu,0x0008004fu,0x00000025u,
-    0x00000280u,0x0000027fu,0x0000027fu,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000009u,
-    0x00000281u,0x00000145u,0x0008004fu,0x00000025u,0x00000282u,0x00000281u,0x00000281u,0x00000000u,
-    0x00000001u,0x00000002u,0x00050085u,0x00000025u,0x00000283u,0x00000280u,0x00000282u,0x00050041u,
-    0x0000010au,0x00000284u,0x00000145u,0x000000e3u,0x0004003du,0x00000006u,0x00000285u,0x00000284u,
-    0x00060050u,0x00000025u,0x00000286u,0x00000285u,0x00000285u,0x00000285u,0x00050081u,0x00000025u,
-    0x00000287u,0x00000283u,0x00000286u,0x00050041u,0x00000023u,0x00000288u,0x0000023cu,0x000000e3u,
-    0x0004003du,0x00000006u,0x00000289u,0x00000288u,0x00050041u,0x0000010au,0x0000028au,0x00000145u,
-    0x000000e3u,0x0004003du,0x00000006u,0x0000028bu,0x0000028au,0x00050081u,0x00000006u,0x0000028cu,
-    0x00000289u,0x0000028bu,0x00050051u,0x00000006u,0x0000028du,0x00000287u,0x00000000u,0x00050051u,
-    0x00000006u,0x0000028eu,0x00000287u,0x00000001u,0x00050051u,0x00000006u,0x0000028fu,0x00000287u,
-    0x00000002u,0x00070050u,0x00000009u,0x00000290u,0x0000028du,0x0000028eu,0x0000028fu,0x0000028cu,
-    0x0003003eu,0x00000264u,0x00000290u,0x000200f9u,0x0000027eu,0x000200f8u,0x00000291u,0x0004003du,
-    0x00000009u,0x00000292u,0x0000023cu,0x0008004fu,0x00000025u,0x00000293u,0x00000292u,0x00000292u,
-    0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000009u,0x00000294u,0x00000145u,0x0008004fu,
-    0x00000025u,0x00000295u,0x00000294u,0x00000294u,0x00000000u,0x00000001u,0x00000002u,0x00050085u,
-    0x00000025u,0x00000296u,0x00000293u,0x00000295u,0x00050041u,0x0000010au,0x00000297u,0x00000145u,
-    0x000000e3u,0x0004003du,0x00000006u,0x00000298u,0x00000297u,0x00060050u,0x00000025u,0x00000299u,
-    0x00000298u,0x00000298u,0x00000298u,0x00050081u,0x00000025u,0x0000029au,0x00000296u,0x00000299u,
-    0x00050041u,0x00000023u,0x0000029bu,0x0000023cu,0x000000e3u,0x0004003du,0x00000006u,0x0000029cu,
-    0x0000029bu,0x00050051u,0x00000006u,0x0000029du,0x0000029au,0x00000000u,0x00050051u,0x00000006u,
-    0x0000029eu,0x0000029au,0x00000001u,0x00050051u,0x00000006u,0x0000029fu,0x0000029au,0x00000002u,
-    0x00070050u,0x00000009u,0x000002a0u,0x0000029du,0x0000029eu,0x0000029fu,0x0000029cu,0x0003003eu,
-    0x00000264u,0x000002a0u,0x000200f9u,0x0000027eu,0x000200f8u,0x0000027eu,0x000200f9u,0x00000279u,
-    0x000200f8u,0x00000279u,0x000200f9u,0x00000272u,0x000200f8u,0x00000272u,0x000200f9u,0x00000263u,
-    0x000200f8u,0x00000263u,0x000300f7u,0x000002a4u,0x00000000u,0x000400fau,0x000002a2u,0x000002a3u,
-    0x000002a4u,0x000200f8u,0x000002a3u,0x00050041u,0x00000023u,0x000002a5u,0x00000264u,0x000000e3u,
-    0x0004003du,0x00000006u,0x000002a6u,0x000002a5u,0x000500b4u,0x00000072u,0x000002a7u,0x000002a6u,
-    0x00000021u,0x000200f9u,0x000002a4u,0x000200f8u,0x000002a4u,0x000700f5u,0x00000072u,0x000002a8u,
-    0x000002a2u,0x00000263u,0x000002a7u,0x000002a3u,0x000300f7u,0x000002aau,0x00000000u,0x000400fau,
-    0x000002a8u,0x000002a9u,0x000002aau,0x000200f8u,0x000002a9u,0x000100fcu,0x000200f8u,0x000002aau,
-    0x000300f7u,0x000002aeu,0x00000000u,0x000400fau,0x000002acu,0x000002adu,0x000002aeu,0x000200f8u,
-    0x000002adu,0x00050041u,0x00000023u,0x000002afu,0x00000264u,0x000000e3u,0x0004003du,0x00000006u,
-    0x000002b0u,0x000002afu,0x00050085u,0x00000006u,0x000002b1u,0x000002b0u,0x00000159u,0x0008000cu,
-    0x00000006u,0x000002b2u,0x00000001u,0x0000002bu,0x000002b1u,0x00000021u,0x00000143u,0x0006000cu,
-    0x00000006u,0x000002b3u,0x00000001u,0x00000008u,0x000002b2u,0x000500bcu,0x00000072u,0x000002b5u,
-    0x000002b3u,0x000002b4u,0x000200f9u,0x000002aeu,0x000200f8u,0x000002aeu,0x000700f5u,0x00000072u,
-    0x000002b6u,0x000002acu,0x000002aau,0x000002b5u,0x000002adu,0x000300f7u,0x000002b8u,0x00000000u,
-    0x000400fau,0x000002b6u,0x000002b7u,0x000002b8u,0x000200f8u,0x000002b7u,0x000100fcu,0x000200f8u,
-    0x000002b8u,0x000300f7u,0x000002bdu,0x00000000u,0x000400fau,0x000002bbu,0x000002bcu,0x000002bdu,
-    0x000200f8u,0x000002bcu,0x0004003du,0x00000009u,0x000002bfu,0x00000264u,0x0008004fu,0x00000025u,
-    0x000002c0u,0x000002bfu,0x000002bfu,0x00000000u,0x00000001u,0x00000002u,0x0005008eu,0x00000025u,
-    0x000002c1u,0x000002c0u,0x00000143u,0x0008000cu,0x00000025u,0x000002c4u,0x00000001u,0x0000002bu,
-    0x000002c1u,0x000002c2u,0x000002c3u,0x0006000cu,0x00000025u,0x000002c5u,0x00000001u,0x00000008u,
-    0x000002c4u,0x00060050u,0x00000025u,0x000002c6u,0x00000143u,0x00000143u,0x00000143u,0x00050088u,
-    0x00000025u,0x000002c7u,0x000002c5u,0x000002c6u,0x0003003eu,0x000002beu,0x000002c7u,0x00050041u,
-    0x00000023u,0x000002c9u,0x00000264u,0x000000e3u,0x0004003du,0x00000006u,0x000002cau,0x000002c9u,
-    0x00050085u,0x00000006u,0x000002cbu,0x000002cau,0x00000159u,0x0008000cu,0x00000006u,0x000002ccu,
-    0x00000001u,0x0000002bu,0x000002cbu,0x00000021u,0x00000143u,0x0006000cu,0x00000006u,0x000002cdu,
-    0x00000001u,0x00000008u,0x000002ccu,0x00050088u,0x00000006u,0x000002ceu,0x000002cdu,0x00000159u,
-    0x0003003eu,0x000002c8u,0x000002ceu,0x0004003du,0x00000025u,0x000002cfu,0x000002beu,0x0004003du,
-    0x00000006u,0x000002d0u,0x000002c8u,0x0005008eu,0x00000025u,0x000002d1u,0x000002cfu,0x000002d0u,
-    0x00050041u,0x00000023u,0x000002d2u,0x00000264u,0x00000095u,0x00050051u,0x00000006u,0x000002d3u,
-    0x000002d1u,0x00000000u,0x0003003eu,0x000002d2u,0x000002d3u,0x00050041u,0x00000023u,0x000002d4u,
-    0x00000264u,0x00000099u,0x00050051u,0x00000006u,0x000002d5u,0x000002d1u,0x00000001u,0x0003003eu,
-    0x000002d4u,0x000002d5u,0x00050041u,0x00000023u,0x000002d6u,0x00000264u,0x00000109u,0x00050051u,
-    0x00000006u,0x000002d7u,0x000002d1u,0x00000002u,0x0003003eu,0x000002d6u,0x000002d7u,0x000200f9u,
-    0x000002bdu,0x000200f8u,0x000002bdu,0x0004003du,0x00000009u,0x000002d8u,0x00000264u,0x0003003eu,
-    0x000000fcu,0x000002d8u,0x000100fdu,0x00010038u,0x00050036u,0x00000009u,0x0000000cu,0x00000000u,
-    0x0000000au,0x00030037u,0x00000008u,0x0000000bu,0x000200f8u,0x0000000du,0x0004003bu,0x00000008u,
-    0x0000000eu,0x00000007u,0x0004003bu,0x0000001du,0x0000001eu,0x00000007u,0x0004003bu,0x00000023u,
-    0x00000024u,0x00000007u,0x0004003bu,0x00000023u,0x0000002du,0x00000007u,0x0004003bu,0x00000023u,
-    0x00000038u,0x00000007u,0x0004003bu,0x00000023u,0x00000042u,0x00000007u,0x0004003bu,0x00000023u,
-    0x0000004cu,0x00000007u,0x0004003bu,0x00000023u,0x00000056u,0x00000007u,0x0004003bu,0x00000023u,
-    0x00000060u,0x00000007u,0x0004003bu,0x00000008u,0x00000078u,0x00000007u,0x0004003bu,0x00000023u,
-    0x00000088u,0x00000007u,0x0004003bu,0x000000a9u,0x000000aau,0x00000007u,0x0004003bu,0x000000a9u,
-    0x000000bfu,0x00000007u,0x0004003bu,0x00000023u,0x000000d4u,0x00000007u,0x0004003du,0x00000011u,
-    0x00000014u,0x00000013u,0x00040064u,0x00000010u,0x00000017u,0x00000014u,0x00050067u,0x00000018u,
-    0x00000019u,0x00000017u,0x00000016u,0x0004006fu,0x00000007u,0x0000001au,0x00000019u,0x00050050u,
-    0x00000007u,0x0000001bu,0x0000000fu,0x0000000fu,0x00050088u,0x00000007u,0x0000001cu,0x0000001bu,
-    0x0000001au,0x0003003eu,0x0000000eu,0x0000001cu,0x0004003du,0x00000011u,0x0000001fu,0x00000013u,
-    0x0004003du,0x00000007u,0x00000020u,0x0000000bu,0x00070058u,0x00000009u,0x00000022u,0x0000001fu,
-    0x00000020u,0x00000002u,0x00000021u,0x0003003eu,0x0000001eu,0x00000022u,0x0004003du,0x00000009u,
-    0x00000026u,0x0000001eu,0x0008004fu,0x00000025u,0x00000027u,0x00000026u,0x00000026u,0x00000000u,
-    0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x0000002cu,0x00000027u,0x0000002bu,0x0003003eu,
-    0x00000024u,0x0000002cu,0x0004003du,0x00000011u,0x0000002eu,0x00000013u,0x0004003du,0x00000007u,
-    0x0000002fu,0x0000000bu,0x0004003du,0x00000007u,0x00000032u,0x0000000eu,0x00050085u,0x00000007u,
-    0x00000033u,0x00000031u,0x00000032u,0x00050081u,0x00000007u,0x00000034u,0x0000002fu,0x00000033u,
-    0x00070058u,0x00000009u,0x00000035u,0x0000002eu,0x00000034u,0x00000002u,0x00000021u,0x0008004fu,
-    0x00000025u,0x00000036u,0x00000035u,0x00000035u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,
-    0x00000006u,0x00000037u,0x00000036u,0x0000002bu,0x0003003eu,0x0000002du,0x00000037u,0x0004003du,
-    0x00000011u,0x00000039u,0x00000013u,0x0004003du,0x00000007u,0x0000003au,0x0000000bu,0x0004003du,
-    0x00000007u,0x0000003cu,0x0000000eu,0x00050085u,0x00000007u,0x0000003du,0x0000003bu,0x0000003cu,
-    0x00050081u,0x00000007u,0x0000003eu,0x0000003au,0x0000003du,0x00070058u,0x00000009u,0x0000003fu,
-    0x00000039u,0x0000003eu,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x00000040u,0x0000003fu,
-    0x0000003fu,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,0x00000041u,0x00000040u,
-    0x0000002bu,0x0003003eu,0x00000038u,0x00000041u,0x0004003du,0x00000011u,0x00000043u,0x00000013u,
-    0x0004003du,0x00000007u,0x00000044u,0x0000000bu,0x0004003du,0x00000007u,0x00000046u,0x0000000eu,
-    0x00050085u,0x00000007u,0x00000047u,0x00000045u,0x00000046u,0x00050081u,0x00000007u,0x00000048u,
-    0x00000044u,0x00000047u,0x00070058u,0x00000009u,0x00000049u,0x00000043u,0x00000048u,0x00000002u,
-    0x00000021u,0x0008004fu,0x00000025u,0x0000004au,0x00000049u,0x00000049u,0x00000000u,0x00000001u,
-    0x00000002u,0x00050094u,0x00000006u,0x0000004bu,0x0000004au,0x0000002bu,0x0003003eu,0x00000042u,
-    0x0000004bu,0x0004003du,0x00000011u,0x0000004du,0x00000013u,0x0004003du,0x00000007u,0x0000004eu,
-    0x0000000bu,0x0004003du,0x00000007u,0x00000050u,0x0000000eu,0x00050085u,0x00000007u,0x00000051u,
-    0x0000004fu,0x00000050u,0x00050081u,0x00000007u,0x00000052u,0x0000004eu,0x00000051u,0x00070058u,
-    0x00000009u,0x00000053u,0x0000004du,0x00000052u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,
-    0x00000054u,0x00000053u,0x00000053u,0x00000000u,0x00000001u,0x00000002u,0x00050094u,0x00000006u,
-    0x00000055u,0x00000054u,0x0000002bu,0x0003003eu,0x0000004cu,0x00000055u,0x0004003du,0x00000006u,
-    0x00000057u,0x00000024u,0x0004003du,0x00000006u,0x00000058u,0x0000002du,0x0004003du,0x00000006u,
-    0x00000059u,0x00000038u,0x0007000cu,0x00000006u,0x0000005au,0x00000001u,0x00000025u,0x00000058u,
-    0x00000059u,0x0004003du,0x00000006u,0x0000005bu,0x00000042u,0x0004003du,0x00000006u,0x0000005cu,
-    0x0000004cu,0x0007000cu,0x00000006u,0x0000005du,0x00000001u,0x00000025u,0x0000005bu,0x0000005cu,
-    0x0007000cu,0x00000006u,0x0000005eu,0x00000001u,0x00000025u,0x0000005au,0x0000005du,0x0007000cu,
-    0x00000006u,0x0000005fu,0x00000001u,0x00000025u,0x00000057u,0x0000005eu,0x0003003eu,0x00000056u,
-    0x0000005fu,0x0004003du,0x00000006u,0x00000061u,0x00000024u,0x0004003du,0x00000006u,0x00000062u,
-    0x0000002du,0x0004003du,0x00000006u,0x00000063u,0x00000038u,0x0007000cu,0x00000006u,0x00000064u,
-    0x00000001u,0x00000028u,0x00000062u,0x00000063u,0x0004003du,0x00000006u,0x00000065u,0x00000042u,
-    0x0004003du,0x00000006u,0x00000066u,0x0000004cu,0x0007000cu,0x00000006u,0x00000067u,0x00000001u,
-    0x00000028u,0x00000065u,0x00000066u,0x0007000cu,0x00000006u,0x00000068u,0x00000001u,0x00000028u,
-    0x00000064u,0x00000067u,0x0007000cu,0x00000006u,0x00000069u,0x00000001u,0x00000028u,0x00000061u,
-    0x00000068u,0x0003003eu,0x00000060u,0x00000069u,0x0004003du,0x00000006u,0x0000006au,0x00000060u,
-    0x0004003du,0x00000006u,0x0000006bu,0x00000056u,0x00050083u,0x00000006u,0x0000006cu,0x0000006au,
-    0x0000006bu,0x0004003du,0x00000006u,0x0000006eu,0x00000060u,0x00050085u,0x00000006u,0x00000070u,
-    0x0000006eu,0x0000006fu,0x0007000cu,0x00000006u,0x00000071u,0x00000001u,0x00000028u,0x0000006du,
-    0x00000070u,0x000500b8u,0x00000072u,0x00000073u,0x0000006cu,0x00000071u,0x000300f7u,0x00000075u,
-    0x00000000u,0x000400fau,0x00000073u,0x00000074u,0x00000075u,0x000200f8u,0x00000074u,0x0004003du,
-    0x00000009u,0x00000076u,0x0000001eu,0x000200feu,0x00000076u,0x000200f8u,0x00000075u,0x0004003du,
-    0x00000006u,0x00000079u,0x00000042u,0x0004003du,0x00000006u,0x0000007au,0x0000004cu,0x00050081u,
-    0x00000006u,0x0000007bu,0x00000079u,0x0000007au,0x0004003du,0x00000006u,0x0000007cu,0x0000002du,
-    0x00050083u,0x00000006u,0x0000007du,0x0000007bu,0x0000007cu,0x0004003du,0x00000006u,0x0000007eu,
-    0x00000038u,0x00050083u,0x00000006u,0x0000007fu,0x0000007du,0x0000007eu,0x0004003du,0x00000006u,
-    0x00000080u,0x0000002du,0x0004003du,0x00000006u,0x00000081u,0x00000042u,0x00050081u,0x00000006u,
-    0x00000082u,0x00000080u,0x00000081u,0x0004003du,0x00000006u,0x00000083u,0x00000038u,0x00050083u,
-    0x00000006u,0x00000084u,0x00000082u,0x00000083u,0x0004003du,0x00000006u,0x00000085u,0x0000004cu,
-    0x00050083u,0x00000006u,0x00000086u,0x00000084u,0x00000085u,0x00050050u,0x00000007u,0x00000087u,
-    0x0000007fu,0x00000086u,0x0003003eu,0x00000078u,0x00000087u,0x0004003du,0x00000006u,0x00000089u,
-    0x0000002du,0x0004003du,0x00000006u,0x0000008au,0x00000038u,0x00050081u,0x00000006u,0x0000008bu,
-    0x00000089u,0x0000008au,0x0004003du,0x00000006u,0x0000008cu,0x00000042u,0x00050081u,0x00000006u,
-    0x0000008du,0x0000008bu,0x0000008cu,0x0004003du,0x00000006u,0x0000008eu,0x0000004cu,0x00050081u,
-    0x00000006u,0x0000008fu,0x0000008du,0x0000008eu,0x00050085u,0x00000006u,0x00000090u,0x0000008fu,
-    0x0000006du,0x0007000cu,0x00000006u,0x00000092u,0x00000001u,0x00000028u,0x00000090u,0x00000091u,
-    0x0003003eu,0x00000088u,0x00000092u,0x0004003du,0x00000007u,0x00000093u,0x00000078u,0x00050041u,
-    0x00000023u,0x00000096u,0x00000078u,0x00000095u,0x0004003du,0x00000006u,0x00000097u,0x00000096u,
-    0x0006000cu,0x00000006u,0x00000098u,0x00000001u,0x00000004u,0x00000097u,0x00050041u,0x00000023u,
-    0x0000009au,0x00000078u,0x00000099u,0x0004003du,0x00000006u,0x0000009bu,0x0000009au,0x0006000cu,
-    0x00000006u,0x0000009cu,0x00000001u,0x00000004u,0x0000009bu,0x0007000cu,0x00000006u,0x0000009du,
-    0x00000001u,0x00000025u,0x00000098u,0x0000009cu,0x0004003du,0x00000006u,0x0000009eu,0x00000088u,
-    0x00050081u,0x00000006u,0x0000009fu,0x0000009du,0x0000009eu,0x00050050u,0x00000007u,0x000000a0u,
-    0x0000009fu,0x0000009fu,0x00050088u,0x00000007u,0x000000a1u,0x00000093u,0x000000a0u,0x0008000cu,
-    0x00000007u,0x000000a6u,0x00000001u,0x0000002bu,0x000000a1u,0x000000a3u,0x000000a5u,0x0004003du,
-    0x00000007u,0x000000a7u,0x0000000eu,0x00050085u,0x00000007u,0x000000a8u,0x000000a6u,0x000000a7u,
-    0x0003003eu,0x00000078u,0x000000a8u,0x0004003du,0x00000011u,0x000000acu,0x00000013u,0x0004003du,
-    0x00000007u,0x000000adu,0x0000000bu,0x0004003du,0x00000007u,0x000000aeu,0x00000078u,0x00050050u,
-    0x00000007u,0x000000b0u,0x000000afu,0x000000afu,0x00050088u,0x00000007u,0x000000b1u,0x000000aeu,
-    0x000000b0u,0x00050083u,0x00000007u,0x000000b2u,0x000000adu,0x000000b1u,0x00070058u,0x00000009u,
-    0x000000b3u,0x000000acu,0x000000b2u,0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000000b4u,
-    0x000000b3u,0x000000b3u,0x00000000u,0x00000001u,0x00000002u,0x0004003du,0x00000011u,0x000000b5u,
-    0x00000013u,0x0004003du,0x00000007u,0x000000b6u,0x0000000bu,0x0004003du,0x00000007u,0x000000b7u,
-    0x00000078u,0x00050050u,0x00000007u,0x000000b8u,0x000000afu,0x000000afu,0x00050088u,0x00000007u,
-    0x000000b9u,0x000000b7u,0x000000b8u,0x00050081u,0x00000007u,0x000000bau,0x000000b6u,0x000000b9u,
-    0x00070058u,0x00000009u,0x000000bbu,0x000000b5u,0x000000bau,0x00000002u,0x00000021u,0x0008004fu,
-    0x00000025u,0x000000bcu,0x000000bbu,0x000000bbu,0x00000000u,0x00000001u,0x00000002u,0x00050081u,
-    0x00000025u,0x000000bdu,0x000000b4u,0x000000bcu,0x0005008eu,0x00000025u,0x000000beu,0x000000bdu,
-    0x000000abu,0x0003003eu,0x000000aau,0x000000beu,0x0004003du,0x00000025u,0x000000c0u,0x000000aau,
-    0x0005008eu,0x00000025u,0x000000c1u,0x000000c0u,0x000000abu,0x0004003du,0x00000011u,0x000000c3u,
-    0x00000013u,0x0004003du,0x00000007u,0x000000c4u,0x0000000bu,0x0004003du,0x00000007u,0x000000c5u,
-    0x00000078u,0x0005008eu,0x00000007u,0x000000c6u,0x000000c5u,0x000000abu,0x00050083u,0x00000007u,
-    0x000000c7u,0x000000c4u,0x000000c6u,0x00070058u,0x00000009u,0x000000c8u,0x000000c3u,0x000000c7u,
-    0x00000002u,0x00000021u,0x0008004fu,0x00000025u,0x000000c9u,0x000000c8u,0x000000c8u,0x00000000u,
-    0x00000001u,0x00000002u,0x0004003du,0x00000011u,0x000000cau,0x00000013u,0x0004003du,0x00000007u,
-    0x000000cbu,0x0000000bu,0x0004003du,0x00000007u,0x000000ccu,0x00000078u,0x0005008eu,0x00000007u,
-    0x000000cdu,0x000000ccu,0x000000abu,0x00050081u,0x00000007u,0x000000ceu,0x000000cbu,0x000000cdu,
-    0x00070058u,0x00000009u,0x000000cfu,0x000000cau,0x000000ceu,0x00000002u,0x00000021u,0x0008004fu,
-    0x00000025u,0x000000d0u,0x000000cfu,0x000000cfu,0x00000000u,0x00000001u,0x00000002u,0x00050081u,
-    0x00000025u,0x000000d1u,0x000000c9u,0x000000d0u,0x0005008eu,0x00000025u,0x000000d2u,0x000000d1u,
-    0x000000c2u,0x00050081u,0x00000025u,0x000000d3u,0x000000c1u,0x000000d2u,0x0003003eu,0x000000bfu,
-    0x000000d3u,0x0004003du,0x00000025u,0x000000d5u,0x000000bfu,0x00050094u,0x00000006u,0x000000d6u,
-    0x000000d5u,0x0000002bu,0x0003003eu,0x000000d4u,0x000000d6u,0x0004003du,0x00000006u,0x000000d7u,
-    0x000000d4u,0x0004003du,0x00000006u,0x000000d8u,0x00000056u,0x000500b8u,0x00000072u,0x000000d9u,
-    0x000000d7u,0x000000d8u,0x0004003du,0x00000006u,0x000000dau,0x000000d4u,0x0004003du,0x00000006u,
-    0x000000dbu,0x00000060u,0x000500bau,0x00000072u,0x000000dcu,0x000000dau,0x000000dbu,0x000500a6u,
-    0x00000072u,0x000000ddu,0x000000d9u,0x000000dcu,0x0004003du,0x00000025u,0x000000deu,0x000000aau,
-    0x0004003du,0x00000025u,0x000000dfu,0x000000bfu,0x00060050u,0x000000e0u,0x000000e1u,0x000000ddu,
-    0x000000ddu,0x000000ddu,0x000600a9u,0x00000025u,0x000000e2u,0x000000e1u,0x000000deu,0x000000dfu,
-    0x00050041u,0x00000023u,0x000000e4u,0x0000001eu,0x000000e3u,0x0004003du,0x00000006u,0x000000e5u,
-    0x000000e4u,0x00050051u,0x00000006u,0x000000e6u,0x000000e2u,0x00000000u,0x00050051u,0x00000006u,
-    0x000000e7u,0x000000e2u,0x00000001u,0x00050051u,0x00000006u,0x000000e8u,0x000000e2u,0x00000002u,
-    0x00070050u,0x00000009u,0x000000e9u,0x000000e6u,0x000000e7u,0x000000e8u,0x000000e5u,0x000200feu,
-    0x000000e9u,0x00010038u,
-};
-
-// END GENERATED VULKAN SHADERS
-
-struct VkVertex {
-    std::array<float,4> position;std::array<float,3> uvq;std::array<float,4> color;
-    // Constant per original strip, carried with vertices so adjacent strips
-    // with different K can still share the same native draw/material state.
-    std::array<float,2> lod{};
-    std::uint32_t glyphBoundsIndex{};
-    std::array<float,3> normal{};
-};
-using VkNativeDrawPush = NativeVulkanDrawPush;
-
-// One job packs a disjoint raw source range on a cold geometry-cache miss.
-// Texture resolution, topology and draw order stay on the recording thread;
-// no CPU job evaluates lighting or reflection for the native Vulkan path.
-struct VkSolidStripJob {
-    const EcstasyDrawCommand* draw{};
-    std::uint32_t destination{};
-    std::array<float,2> scroll{},lod{};
-    std::uint32_t glyphBoundsIndex{};
-    std::uint32_t workUnits{};
-    std::array<std::uint8_t,48> sourceOrder{};
-    std::uint8_t count{};
-    bool reflection{},targetSample{};
-    bool lineTopology{};
-    VkVertex* residentOutput{};
-};
-std::uint32_t NativePendingVertexWork(const VkSolidStripJob& job)
-{
-    return job.count;
-}
-
-struct VkNativeStripWorkRange {
-    std::size_t first{},last{};
-};
-
-struct VkSolidTopology {
-    std::array<std::uint8_t,48> sourceOrder{};
-    std::array<std::uint8_t,138> indices{};
-    std::uint32_t indexCount{};
-    std::uint8_t count{};
-};
-
-// Only topology inputs are captured here. Positions, UVs and lighting still
-// have their normal owners and are evaluated independently for each view.
-struct VkSolidTopologyInputs {
-    std::size_t count{},uniqueCount{},triangleCount{},preparedCount{};
-    std::uint64_t disableMask{},preparedMask{};
-    std::array<std::uint8_t,48> unique{};
-    std::array<std::uint8_t,138> triangles{};
-    bool Matches(const EditorMarkerSolidGeometry::Strip& strip) const {
-        return count==strip.positions.size() && uniqueCount==strip.nativeUniqueOrder.size() &&
-            triangleCount==strip.nativeTriangleOrder.size() && preparedCount==strip.nativeTopologyCount &&
-            disableMask==strip.drawDisableMask && preparedMask==strip.nativeTopologyMask &&
-            (!uniqueCount || std::memcmp(unique.data(),strip.nativeUniqueOrder.data(),uniqueCount)==0) &&
-            (!triangleCount || std::memcmp(triangles.data(),strip.nativeTriangleOrder.data(),triangleCount)==0);
-    }
-    void Capture(const EditorMarkerSolidGeometry::Strip& strip) {
-        count=strip.positions.size();uniqueCount=strip.nativeUniqueOrder.size();
-        triangleCount=strip.nativeTriangleOrder.size();preparedCount=strip.nativeTopologyCount;
-        disableMask=strip.drawDisableMask;preparedMask=strip.nativeTopologyMask;
-        if(uniqueCount)std::memcpy(unique.data(),strip.nativeUniqueOrder.data(),uniqueCount);
-        if(triangleCount)std::memcpy(triangles.data(),strip.nativeTriangleOrder.data(),triangleCount);
-    }
-};
-
-VkSolidTopology DecodeNativeSolidTopology(const EditorMarkerSolidGeometry::Strip& strip,bool lines=false)
-{
-    const auto count=strip.positions.size();
-    Require(count<=48 && strip.nativeUniqueOrder.size()<=48 && strip.nativeTriangleOrder.size()<=138,
-        "Native strip topology exceeds its source packet bound");
-    VkSolidTopology result;std::array<std::uint8_t,48> decoded{};std::uint64_t mask{};
-    const auto vertex=[&](std::size_t index) {
-        Require(index<count && result.count<48,"Native strip vertex ordinal is invalid");
-        decoded[index]=result.count;result.sourceOrder[result.count++]=static_cast<std::uint8_t>(index);
-        mask|=std::uint64_t(1)<<index;
-    };
-    if(lines) {
-        // PAL AttachMicroCode selects GS LINE_STRIP, not triangle outlines.
-        // XYZ with ADC1 still advances the vertex FIFO but suppresses its
-        // draw kick. Explicit pairs preserve that exact FIFO/ADC sequence.
-        for(std::size_t current=1;current<count;++current) {
-            if(strip.drawDisableMask&(std::uint64_t(1)<<current))continue;
-            for(const auto index:{current-1,current}) {
-                if(!(mask&(std::uint64_t(1)<<index)))vertex(index);
-                result.indices[result.indexCount++]=decoded[index];
-            }
-        }
-    } else if(strip.nativeTopologyCount==count && strip.nativeTopologyMask==strip.drawDisableMask) {
-        for(const auto index:strip.nativeUniqueOrder)vertex(index);
-        for(const auto index:strip.nativeTriangleOrder) {
-            Require(index<count && (mask&(std::uint64_t(1)<<index)),
-                "Native triangle references an absent source vertex");
-            result.indices[result.indexCount++]=decoded[index];
-        }
-    } else {
-        for(std::size_t triangle=2;triangle<count;++triangle) {
-            if(strip.drawDisableMask&(std::uint64_t(1)<<triangle))continue;
-            const std::size_t corners[]={triangle-2+(triangle&1u),triangle-1-(triangle&1u),triangle};
-            for(const auto index:corners) {
-                if(!(mask&(std::uint64_t(1)<<index)))vertex(index);
-                result.indices[result.indexCount++]=decoded[index];
-            }
-        }
-    }
-    return result;
-}
-
-// Immutable source geometry only. Lighting, reflection direction/sphere UV,
-// material alpha, scroll and unit-vector input are evaluated by the GPU from
-// a separately captured draw record, including on cache-capacity misses.
-void PrepareNativeSolidStripVertices(const VkSolidStripJob& job,VkVertex* output)
-{
-    const auto& strip=*job.draw->strip;
-    for(std::size_t ordinal=0;ordinal<job.count;++ordinal) {
-        const auto index=job.sourceOrder[ordinal];const auto packed=strip.colors[index];
-        auto& vertex=output[job.destination+ordinal];
-        vertex={{{strip.positions[index][0],strip.positions[index][1],strip.positions[index][2],1.0f}},
-            {{strip.textureCoordinates[index][0],strip.textureCoordinates[index][1],1.0f}},
-            {{static_cast<float>(packed&31u)/16.0f,static_cast<float>((packed>>5)&31u)/16.0f,
-              static_cast<float>((packed>>10)&31u)/16.0f,1.0f}},job.lod,job.glyphBoundsIndex};
-        if(index<strip.normals.size())vertex.normal=strip.normals[index];
-        for(const auto value:vertex.position)
-            if(!std::isfinite(value))throw std::runtime_error("Nonfinite original vertex position");
-        for(const auto value:vertex.uvq)
-            if(!std::isfinite(value))throw std::runtime_error("Nonfinite original texture coordinate");
-        for(const auto value:vertex.normal)
-            if(!std::isfinite(value))throw std::runtime_error("Nonfinite original vertex normal");
-    }
-}
-
-// Only topology/strip metadata remain in the key. Exact source bytes below
-// invalidate position/normal/UV/color changes, including live animation and
-// address reuse after unload. All passes share raw geometry, never final RGB.
-struct VkResidentGeometryKey {
-    std::array<std::uint32_t,3> words{};
-    bool operator==(const VkResidentGeometryKey& other) const noexcept {return words==other.words;}
-};
-
-bool NativeResidentGeometryKey(const VkSolidStripJob& job,VkResidentGeometryKey& key)
-{
-    key.words[0]=job.lineTopology ? 1u:0u;
-    std::memcpy(&key.words[1],job.lod.data()+1,sizeof(float));
-    key.words[2]=job.glyphBoundsIndex;
-    return true;
-}
-
-// Frame-owned immutable inputs share the existing fenced vertex/fragment
-// SSBO. Its offsets never enter resident geometry. Each decoded material is
-// snapshotted once per frame; FE and IG variants retain their actual tables.
-class VkNativeFrameShading {
-    using Record=std::array<std::array<float,4>,19>;
-    using Key=std::array<std::uint32_t,76>;
-    struct Input {
-        const EditorMarkerLightMaterial* material{};
-        std::uint32_t flags{},mode{},index{};
-        float alpha{};
-        std::array<float,2> scroll{};
-        std::array<float,4> unit{};
-        std::array<float,16> coefficients{};
-        std::shared_ptr<const SceneLightContext> context;
-        bool valid{};
-        bool Matches(const VkSolidStripJob& job,std::uint32_t requestedMode) const noexcept {
-            const auto& draw=*job.draw;
-            if(!valid || flags!=draw.drawFlags || mode!=requestedMode ||
-                std::memcmp(&alpha,&draw.alphaScale,sizeof(alpha)) ||
-                std::memcmp(scroll.data(),job.scroll.data(),sizeof(scroll)) ||
-                std::memcmp(unit.data(),eUnitVector4,sizeof(unit)))return false;
-            if(!(job.reflection || (draw.drawFlags&0xc0u)))return true;
-            if(material!=draw.lightMaterial || !draw.lightMaterial || !draw.lightContext)return false;
-            if(std::memcmp(coefficients.data(),draw.lightMaterial->NativeCoefficients(),sizeof(coefficients)))return false;
-            if(context==draw.lightContext)return true;
-            const auto& light=*draw.lightContext;
-            return std::memcmp(context->colorMatrix.data(),light.colorMatrix.data(),sizeof(context->colorMatrix))==0 &&
-                std::memcmp(context->directionMatrix.data(),light.directionMatrix.data(),sizeof(context->directionMatrix))==0 &&
-                std::memcmp(context->environmentMatrix.data(),light.environmentMatrix.data(),sizeof(context->environmentMatrix))==0 &&
-                std::memcmp(context->localEye.data(),light.localEye.data(),sizeof(context->localEye))==0;
-        }
-        void Capture(const VkSolidStripJob& job,std::uint32_t requestedMode,std::uint32_t first) noexcept {
-            const auto& draw=*job.draw;
-            flags=draw.drawFlags;mode=requestedMode;alpha=draw.alphaScale;
-            scroll=job.scroll;std::copy_n(eUnitVector4,unit.size(),unit.begin());index=first;
-            if(job.reflection || (draw.drawFlags&0xc0u)) {
-                material=draw.lightMaterial;context=draw.lightContext;
-                std::copy_n(draw.lightMaterial->NativeCoefficients(),coefficients.size(),coefficients.begin());
-            } else {material=nullptr;context.reset();}
-            valid=true;
-        }
-    };
-    struct RecordSlot {
-        std::uint64_t hash{};
-        std::uint32_t first{};
-    };
-public:
-    void Clear() {
-        materials_.clear();recordCount_=0;lastIndex_=0;
-        std::fill(records_.begin(),records_.end(),RecordSlot{});
-        for(auto& input:inputs_) {input.valid=false;input.context.reset();}
-        lastInput_=inputs_.size();
-    }
-    std::uint32_t Capture(const VkSolidStripJob& job,std::vector<std::array<float,4>>& data) {
-        const auto& draw=*job.draw;
-        // Raw resident vertices already contain alpha=1, UVQ and homogeneous
-        // W=1. When shading would return those exact inputs, use the shader's
-        // pass-through path and avoid both the frame record and its GPU loads.
-        static constexpr std::array<float,4> homogeneousOrigin{{0,0,0,1}};
-        if(!job.reflection && (draw.drawFlags&0xc0u)==0 && draw.alphaScale==1.0f &&
-            job.scroll[0]==0.0f && job.scroll[1]==0.0f &&
-            std::memcmp(eUnitVector4,homogeneousOrigin.data(),sizeof(eUnitVector4))==0)return 0;
-        const auto mode=(job.reflection ? 1u:0u)|(job.targetSample ? 2u:0u);
-        // Strips of the same model reference one immutable captured light
-        // context. Distinct captures can still share a record when their
-        // consumed values match. All input references expire at Clear().
-        if(lastInput_<inputs_.size() && inputs_[lastInput_].Matches(job,mode))return inputs_[lastInput_].index;
-        const auto inputSlot=InputSlot(job,mode);
-        if(inputs_[inputSlot].Matches(job,mode)) {
-            lastInput_=inputSlot;return inputs_[inputSlot].index;
-        }
-        const auto remember=[&](std::uint32_t first) {
-            inputs_[inputSlot].Capture(job,mode,first);lastInput_=inputSlot;return first;
-        };
-        Record record{};
-        const auto finite=[](float value) {
-            if(!std::isfinite(value))throw std::runtime_error("Native GPU shading input is nonfinite");
-        };
-        finite(draw.alphaScale);for(const auto value:job.scroll)finite(value);
-        record[1]={{draw.alphaScale,job.scroll[0],job.scroll[1],0}};
-        for(std::size_t axis=0;axis<4;++axis) {finite(eUnitVector4[axis]);record[2][axis]=eUnitVector4[axis];}
-        std::uint32_t materialIndex=0;
-        if(job.reflection || (draw.drawFlags&0xc0u)) {
-            Require(draw.lightContext && draw.lightMaterial,"Native GPU shading lost its immutable inputs");
-            const auto& context=*draw.lightContext;
-            materialIndex=Material(*draw.lightMaterial,data);
-            record[3]=context.localEye;
-            for(std::size_t column=0;column<4;++column) {
-                std::copy_n(context.directionMatrix.data()+column*4,4,record[4+column].data());
-                std::copy_n(context.environmentMatrix.data()+column*4,4,record[8+column].data());
-            }
-            // Products are constant for this draw; per-vertex dot products,
-            // normalization, response lookup, accumulation and quantization
-            // remain on the GPU in the original precise arithmetic order.
-            const auto lighting=PrepareNativeVertexLighting(context,*draw.lightMaterial,draw.drawFlags);
-            record[12]=lighting.ambient;
-            for(std::size_t light=0;light<3;++light)for(std::size_t axis=0;axis<4;++axis) {
-                record[13+light][axis]=lighting.diffuse[axis][light];
-                record[16+light][axis]=lighting.specular[axis][light];
-            }
-            for(std::size_t at=3;at<record.size();++at)for(const auto value:record[at])finite(value);
-        }
-        std::memcpy(&record[0][0],&draw.drawFlags,sizeof(draw.drawFlags));
-        std::memcpy(&record[0][1],&mode,sizeof(mode));
-        std::memcpy(&record[0][2],&materialIndex,sizeof(materialIndex));
-        Key key{};
-        static_assert(sizeof(record)==sizeof(key),"Native shading record packing changed");
-        std::memcpy(key.data(),record.data(),sizeof(record));
-        if(lastIndex_ && key==lastKey_)return remember(lastIndex_);
-        const auto hash=RecordHash(key);
-        if(!records_.empty()) {
-            auto slot=static_cast<std::size_t>(hash)&(records_.size()-1);
-            while(records_[slot].hash) {
-                const auto& entry=records_[slot];
-                // Hash collisions never establish equality. The retained
-                // frame table supplies all 304 exact bytes without a second
-                // large key allocation or a pointer tree rebuilt each frame.
-                if(entry.hash==hash && std::memcmp(data.data()+entry.first,record.data(),sizeof(record))==0) {
-                    lastKey_=key;lastIndex_=entry.first;return remember(lastIndex_);
-                }
-                slot=(slot+1)&(records_.size()-1);
-            }
-        }
-        Require(data.size()<=UINT32_MAX-record.size(),"Native GPU shading table exceeds32-bit addressing");
-        ReserveRecord();
-        const auto first=static_cast<std::uint32_t>(data.size());
-        data.insert(data.end(),record.begin(),record.end());
-        auto slot=static_cast<std::size_t>(hash)&(records_.size()-1);
-        while(records_[slot].hash)slot=(slot+1)&(records_.size()-1);
-        records_[slot]={hash,first};++recordCount_;
-        lastKey_=key;lastIndex_=first;return remember(first);
-    }
-private:
-    std::size_t InputSlot(const VkSolidStripJob& job,std::uint32_t mode) const noexcept {
-        const auto& draw=*job.draw;
-        const auto bits=[](float value) {std::uint32_t result;std::memcpy(&result,&value,sizeof(result));return result;};
-        auto hash=static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(draw.lightMaterial));
-        hash=(hash>>4)^(hash>>20)^draw.drawFlags^(static_cast<std::uint64_t>(mode)<<16);
-        hash=(hash^bits(draw.alphaScale))*1099511628211ull;
-        hash=(hash^bits(job.scroll[0]))*1099511628211ull;
-        if((job.reflection || (draw.drawFlags&0xc0u)) && draw.lightContext) {
-            hash=(hash^bits(draw.lightContext->localEye[0]))*1099511628211ull;
-            hash=(hash^bits(draw.lightContext->localEye[2]))*1099511628211ull;
-        }
-        return static_cast<std::size_t>(hash^(hash>>32))&(inputs_.size()-1);
-    }
-    static std::uint64_t RecordHash(const Key& key) noexcept {
-        std::uint64_t first=1469598103934665603ull,second=1099511628211ull;
-        for(std::size_t index=0;index<key.size();index+=2) {
-            first=(first^key[index])*1099511628211ull;
-            second=(second^key[index+1])*1099511628211ull;
-        }
-        const auto hash=first^(second+(first<<6)+(first>>2));
-        return hash ? hash:1u;
-    }
-    void ReserveRecord() {
-        if(recordCount_<records_.size()/2)return;
-        std::vector<RecordSlot> next(std::max<std::size_t>(128,records_.size()*2));
-        for(const auto& entry:records_)if(entry.hash) {
-            auto slot=static_cast<std::size_t>(entry.hash)&(next.size()-1);
-            while(next[slot].hash)slot=(slot+1)&(next.size()-1);
-            next[slot]=entry;
-        }
-        records_.swap(next);
-    }
-    std::uint32_t Material(const EditorMarkerLightMaterial& material,std::vector<std::array<float,4>>& data) {
-        const auto found=materials_.find(&material);if(found!=materials_.end())return found->second;
-        constexpr std::size_t tableVectors=(EditorMarkerLightMaterial::kNativeResponseSamples+3)/4;
-        constexpr std::size_t materialVectors=5+2*tableVectors;
-        static_assert(EditorMarkerLightMaterial::kNativeResponseSamples==1025 && tableVectors==257,
-            "Native GPU response-table addressing differs from the authored material");
-        Require(data.size()<=UINT32_MAX-materialVectors,"Native GPU material table exceeds32-bit addressing");
-        const auto first=static_cast<std::uint32_t>(data.size());
-        data.resize(data.size()+materialVectors);
-        const auto* coefficients=material.NativeCoefficients();
-        for(std::size_t index=0;index<16;++index) {
-            if(!std::isfinite(coefficients[index]))throw std::runtime_error("Native GPU material coefficient is nonfinite");
-            data[first+index/4][index%4]=coefficients[index];
-        }
-        data[first+4][0]=material.nativeSpecularReady ? 1.0f:0.0f;
-        if(material.nativeSpecularReady)for(std::size_t table=0;table<2;++table)
-            for(std::size_t index=0;index<EditorMarkerLightMaterial::kNativeResponseSamples;++index) {
-                const auto value=material.nativeSpecularResponse[table][index];
-                if(!std::isfinite(value))throw std::runtime_error("Native GPU specular response sample is nonfinite");
-                data[first+5+table*tableVectors+index/4][index%4]=value;
-            }
-        materials_.emplace(&material,first);return first;
-    }
-    std::unordered_map<const EditorMarkerLightMaterial*,std::uint32_t> materials_;
-    std::vector<RecordSlot> records_;
-    std::size_t recordCount_{};
-    std::array<Input,256> inputs_{};
-    std::size_t lastInput_{inputs_.size()};
-    Key lastKey_{};
-    std::uint32_t lastIndex_{};
-};
-
-struct VkResidentGeometrySource {
-    std::uint64_t vertexRevision{};
-    const EditorMarkerSolidGeometry::Strip* token{};
-    std::uint64_t validatedGather{},generation{},queuedValidationGather{};
-    std::size_t queuedValidation{};
-    std::size_t count{},normalCount{},uniqueCount{},triangleCount{},topologyCount{};
-    std::uint64_t disableMask{},topologyMask{};
-    std::array<std::array<float,3>,48> positions{},normals{};
-    std::array<std::array<float,2>,48> coordinates{};
-    std::array<std::uint16_t,48> colors{};
-    std::array<std::uint8_t,48> unique{};
-    std::array<std::uint8_t,138> triangles{};
-    std::array<std::uint32_t,4> variants{};
-    std::size_t variantCount{};
-    VkSolidTopology topology;
-    VkSolidTopology lineTopology;
-
-    bool Matches(const EditorMarkerSolidGeometry::Strip& strip) const {
-        if(count!=strip.positions.size() || normalCount!=strip.normals.size() ||
-            uniqueCount!=strip.nativeUniqueOrder.size() || triangleCount!=strip.nativeTriangleOrder.size() ||
-            topologyCount!=strip.nativeTopologyCount || disableMask!=strip.drawDisableMask ||
-            topologyMask!=strip.nativeTopologyMask)return false;
-        const auto equal=[&](const void* a,const void* b,std::size_t bytes) {
-            return !bytes || std::memcmp(a,b,bytes)==0;
-        };
-        return equal(positions.data(),strip.positions.data(),count*sizeof(positions[0])) &&
-            equal(coordinates.data(),strip.textureCoordinates.data(),count*sizeof(coordinates[0])) &&
-            equal(colors.data(),strip.colors.data(),count*sizeof(colors[0])) &&
-            equal(normals.data(),strip.normals.data(),std::min<std::size_t>(normalCount,48)*sizeof(normals[0])) &&
-            equal(unique.data(),strip.nativeUniqueOrder.data(),uniqueCount) &&
-            equal(triangles.data(),strip.nativeTriangleOrder.data(),triangleCount);
-    }
-    void Capture(const EditorMarkerSolidGeometry::Strip& strip) {
-        const auto cooked=DecodeNativeSolidTopology(strip);
-        const auto cookedLines=DecodeNativeSolidTopology(strip,true);
-        count=strip.positions.size();normalCount=strip.normals.size();
-        uniqueCount=strip.nativeUniqueOrder.size();triangleCount=strip.nativeTriangleOrder.size();
-        topologyCount=strip.nativeTopologyCount;disableMask=strip.drawDisableMask;topologyMask=strip.nativeTopologyMask;
-        const auto copy=[](void* to,const void* from,std::size_t bytes) {if(bytes)std::memcpy(to,from,bytes);};
-        copy(positions.data(),strip.positions.data(),count*sizeof(positions[0]));
-        copy(coordinates.data(),strip.textureCoordinates.data(),count*sizeof(coordinates[0]));
-        copy(colors.data(),strip.colors.data(),count*sizeof(colors[0]));
-        copy(normals.data(),strip.normals.data(),std::min<std::size_t>(normalCount,48)*sizeof(normals[0]));
-        copy(unique.data(),strip.nativeUniqueOrder.data(),uniqueCount);
-        copy(triangles.data(),strip.nativeTriangleOrder.data(),triangleCount);
-        topology=cooked;lineTopology=cookedLines;++generation;
-    }
-};
-
-// A resident hit reads this header without walking through the 3 KiB
-// vertex shadow and index payload. Payload bytes and the GPU slot layout
-// are unchanged; the small counts retain their source packet bounds.
-struct VkResidentGeometryEntry {
-    const EditorMarkerSolidGeometry::Strip* source{};
-    std::uint64_t sourceGeneration{},lastGather{},indexToken{};
-    std::list<std::uint32_t>::iterator recency;
-    VkResidentGeometryKey key;
-    std::uint32_t slot{};
-    std::uint16_t indexCount{};
-    std::uint8_t count{};
-    bool prepared{},uploaded{},indicesUploaded{};
-    std::uint64_t fixedIndexGather{};
-    std::array<VkVertex,48> shadow{};
-    std::array<std::uint32_t,138> indices{};
-};
-
-class VkResidentGeometryCache {
-    struct Validation {
-        const VkResidentGeometrySource* source{};
-        const EditorMarkerSolidGeometry::Strip* token{};
-        bool matches{};
-    };
-public:
-    static constexpr std::size_t VerticesPerSlot=48;
-    static constexpr std::size_t SlotBytes=VerticesPerSlot*sizeof(VkVertex);
-    static constexpr std::uint32_t IndicesPerSlot=std::tuple_size_v<decltype(VkResidentGeometryEntry::indices)>;
-
-    void Configure(std::size_t count) {
-        Require(entries_.empty(),"Resident geometry capacity cannot change while entries exist");
-        entries_.resize(count);free_.reserve(count);
-        for(std::size_t at=count;at;--at)free_.push_back(static_cast<std::uint32_t>(at-1));
-    }
-    std::size_t Capacity() const noexcept {return entries_.size();}
-    std::uint32_t FixedIndexCount() const noexcept {
-        return static_cast<std::uint32_t>(Capacity())*IndicesPerSlot;
-    }
-    std::size_t Size() const noexcept {return recency_.size();}
-    const std::vector<std::uint32_t>& Active() const noexcept {return active_;}
-    VkResidentGeometryEntry& Entry(std::uint32_t slot) {return *entries_.at(slot);}
-    void Begin(std::uint64_t gather) {
-        // These entries and shadows are CPU-owned. A fully cached frame can
-        // prepare them while the GPU reads the separate native buffers; the
-        // presenter still waits before any GPU allocation, upload or reuse.
-        // No current-Gather slot is recycled, even under cache pressure.
-        if(gather<=gather_) {
-            sources_.clear();recency_.clear();free_.clear();
-            for(std::size_t at=entries_.size();at;--at) {
-                entries_[at-1].reset();free_.push_back(static_cast<std::uint32_t>(at-1));
-            }
-        }
-        gather_=gather;active_.clear();frameEntries_.fill(nullptr);frameSources_.fill(nullptr);
-        validations_.clear();validationsReady_=false;
-        while(!recency_.empty() && gather_-entries_[recency_.front()]->lastGather>600)
-            Evict(recency_.front());
-    }
-    std::size_t PreparedValidationCount() const noexcept {return validationsReady_ ? validations_.size():0;}
-    void ValidateSources(const std::vector<EcstasyDrawCommand>& commands,unsigned workers) {
-        if(workers<2 || commands.size()<1024 || sources_.empty())return;
-        // Resolve and deduplicate all borrowed sources on the owner. The
-        // workers only compare immutable bytes with separate result slots;
-        // they never insert/erase cache entries or publish a generation.
-        for(const auto& draw:commands) {
-            if(draw.kind!=EcstasyDrawKind::SolidStrip && draw.kind!=EcstasyDrawKind::SolidReflectionStrip &&
-                draw.kind!=EcstasyDrawKind::SolidSpecularStrip)continue;
-            const auto* token=draw.strip;
-            if(!token || token->nativeVertexRevision)continue;
-            // Malformed or cropped-out commands keep their existing Gather
-            // validation point. Do not add a failure for a draw that would
-            // never reach Acquire after its authored scissor is applied.
-            const auto count=token->positions.size();
-            if(count>48 || token->textureCoordinates.size()!=count || token->colors.size()!=count)continue;
-            auto* source=FindSource(token);
-            if(!source || source->validatedGather==gather_ || source->queuedValidationGather==gather_)continue;
-            const auto index=validations_.size();validations_.push_back({source,token,false});
-            source->queuedValidation=index;source->queuedValidationGather=gather_;
-        }
-        if(validations_.size()<512)return;
-        RunNativeSceneJobs(validations_.size(),[&](std::size_t index) {
-            auto& validation=validations_[index];
-            validation.matches=validation.source->generation && validation.source->Matches(*validation.token);
-        },512,workers);
-        // RunNativeSceneJobs drains every reader, including its exception
-        // path, before the owner can evict a snapshot or unwind the frame.
-        validationsReady_=true;
-    }
-    VkResidentGeometryEntry* Acquire(VkSolidStripJob& job,bool& prepare) {
-        prepare=false;VkResidentGeometryKey key;
-        if(!Capacity() || !NativeResidentGeometryKey(job,key))return nullptr;
-        const auto* token=job.draw->strip;
-        const auto identity=reinterpret_cast<std::uintptr_t>(token);
-        const auto hash=(identity>>4)^(identity>>12)^(identity>>20)^
-            (static_cast<std::size_t>(key.words[1])*0x9e3779b9u)^key.words[0]^key.words[2];
-        auto& cached=frameEntries_[hash&(frameEntries_.size()-1)];
-        // Only an acquired current-Gather entry enters this table. It has
-        // already passed source revision or byte validation and is
-        // protected against eviction until this Gather finishes. This skips
-        // repeated map/variant traversal for another pass of the same strip,
-        // not the validation at its first use in each frame.
-        if(cached && cached->source==token && cached->key==key) {
-            job.count=cached->count;Touch(*cached);return cached;
-        }
-        auto* resolved=FindSource(token);
-        if(!resolved) {
-            if(free_.empty() && (!recency_.empty() && entries_[recency_.front()]->lastGather==gather_)) {
-                return nullptr;
-            }
-            resolved=sources_.emplace(token,std::make_unique<VkResidentGeometrySource>()).first->second.get();
-            resolved->token=token;FrameSource(token)=resolved;
-        }
-        auto& source=*resolved;
-        if(source.validatedGather!=gather_) {
-            const auto revision=token->nativeVertexRevision;
-            const bool compared=validationsReady_ && source.queuedValidationGather==gather_;
-            const bool sameRevision=revision!=0 && revision==source.vertexRevision;
-            const bool matches=sameRevision ||
-                (compared ? validations_[source.queuedValidation].matches:source.generation && source.Matches(*token));
-            if(!matches)source.Capture(*token);
-            source.vertexRevision=revision;
-            source.validatedGather=gather_;
-        }
-        for(std::size_t at=0;at<source.variantCount;++at) {
-            auto& entry=*entries_[source.variants[at]];
-            if(entry.sourceGeneration==source.generation && entry.key==key) {
-                job.count=entry.count;prepare=!entry.prepared && entry.lastGather!=gather_;
-                if(prepare)job.sourceOrder=(job.lineTopology ? source.lineTopology:source.topology).sourceOrder;
-                Touch(entry);cached=&entry;return &entry;
-            }
-        }
-        const auto& topology=job.lineTopology ? source.lineTopology:source.topology;
-        job.count=topology.count;
-        if(!job.count) {
-            if(!source.variantCount)ForgetSource(token);
-            return nullptr;
-        }
-        job.sourceOrder=topology.sourceOrder;
-        if(source.variantCount==source.variants.size()) {
-            auto victim=source.variants[0];
-            for(std::size_t at=1;at<source.variantCount;++at)
-                if(entries_[source.variants[at]]->lastGather<entries_[victim]->lastGather)victim=source.variants[at];
-            if(entries_[victim]->lastGather==gather_) {return nullptr;}
-            // A changed strip metadata value needs new vertex bytes, not
-            // a new allocation or a new identity for identical GPU indices.
-            // This variant has not been referenced by this Gather. Its CPU
-            // shadow can be prepared without invalidating a current shade
-            // copy; native-buffer writes remain behind the preceding fence.
-            auto& entry=*entries_[victim];
-            const auto first=entry.slot*static_cast<std::uint32_t>(VerticesPerSlot);
-            bool sameIndices=entry.indexCount==topology.indexCount;
-            for(std::size_t index=0;sameIndices && index<topology.indexCount;++index)
-                sameIndices=entry.indices[index]==first+topology.indices[index];
-            if(!sameIndices)Require(nextIndexToken_!=std::numeric_limits<std::uint64_t>::max(),
-                "Native geometry index token exhausted");
-            entry.sourceGeneration=source.generation;entry.key=key;entry.count=job.count;
-            if(!sameIndices) {
-                entry.indexCount=static_cast<std::uint16_t>(topology.indexCount);entry.indexToken=++nextIndexToken_;
-                entry.indicesUploaded=false;
-                for(std::size_t index=0;index<entry.indexCount;++index)
-                    entry.indices[index]=first+topology.indices[index];
-
-            }
-            entry.prepared=false;entry.uploaded=false;
-            Touch(entry);prepare=true;cached=&entry;return &entry;
-        }
-        if(free_.empty()) {
-            if(recency_.empty() || entries_[recency_.front()]->lastGather==gather_) {
-                if(!source.variantCount)ForgetSource(token);
-                return nullptr;
-            }
-            Evict(recency_.front());
-        }
-        const auto slot=free_.back();free_.pop_back();
-        auto owned=std::make_unique<VkResidentGeometryEntry>();auto& entry=*owned;
-        entry.source=token;entry.sourceGeneration=source.generation;entry.key=key;
-        entry.slot=slot;entry.count=job.count;
-        Require(nextIndexToken_!=std::numeric_limits<std::uint64_t>::max(),"Native geometry index token exhausted");
-        entry.indexToken=++nextIndexToken_;entry.indexCount=static_cast<std::uint16_t>(topology.indexCount);
-        const auto first=slot*static_cast<std::uint32_t>(VerticesPerSlot);
-        for(std::size_t index=0;index<entry.indexCount;++index)entry.indices[index]=first+topology.indices[index];
-        recency_.push_back(slot);entry.recency=std::prev(recency_.end());
-        entries_[slot]=std::move(owned);source.variants[source.variantCount++]=slot;
-        Touch(entry);prepare=true;cached=&entry;return &entry;
-    }
-    void CompletePreparation() {
-        for(const auto slot:active_)entries_[slot]->prepared=true;
-    }
-    void PublishUploads(const std::vector<std::uint32_t>& slots) {
-        for(const auto slot:slots)entries_[slot]->uploaded=true;
-    }
-    void InvalidateUploads() {
-        for(auto& entry:entries_)if(entry)entry->uploaded=false;
-    }
-    void InvalidateIndexUploads() {
-        for(auto& entry:entries_)if(entry)entry->indicesUploaded=false;
-    }
-private:
-    VkResidentGeometrySource*& FrameSource(const EditorMarkerSolidGeometry::Strip* token) noexcept {
-        const auto identity=reinterpret_cast<std::uintptr_t>(token);
-        const auto hash=(identity>>4)^(identity>>12)^(identity>>20);
-        return frameSources_[hash&(frameSources_.size()-1)];
-    }
-    VkResidentGeometrySource* FindSource(const EditorMarkerSolidGeometry::Strip* token) {
-        auto& cached=FrameSource(token);
-        if(cached && cached->token==token)return cached;
-        const auto found=sources_.find(token);
-        if(found==sources_.end())return nullptr;
-        cached=found->second.get();return cached;
-    }
-    void ForgetSource(const EditorMarkerSolidGeometry::Strip* token) {
-        auto& cached=FrameSource(token);
-        if(cached && cached->token==token)cached=nullptr;
-        sources_.erase(token);
-    }
-    void Touch(VkResidentGeometryEntry& entry) {
-        // All uses within this Gather have the same eviction age.
-        if(entry.lastGather==gather_)return;
-        active_.push_back(entry.slot);entry.lastGather=gather_;
-        recency_.splice(recency_.end(),recency_,entry.recency);
-    }
-    void Evict(std::uint32_t slot) {
-        auto& entry=*entries_[slot];
-        Require(entry.lastGather!=gather_,"Cannot recycle resident geometry referenced by the current frame");
-        auto found=sources_.find(entry.source);
-        if(found!=sources_.end()) {
-            auto& source=*found->second;
-            for(std::size_t at=0;at<source.variantCount;++at)if(source.variants[at]==slot) {
-                source.variants[at]=source.variants[--source.variantCount];break;
-            }
-            if(!source.variantCount && source.validatedGather!=gather_)ForgetSource(entry.source);
-        }
-        recency_.erase(entry.recency);entries_[slot].reset();free_.push_back(slot);
-    }
-    std::uint64_t gather_{};
-    std::uint64_t nextIndexToken_{};
-    std::vector<std::unique_ptr<VkResidentGeometryEntry>> entries_;
-    std::array<VkResidentGeometryEntry*,1024> frameEntries_{};
-    std::array<VkResidentGeometrySource*,1024> frameSources_{};
-    std::vector<Validation> validations_;
-    bool validationsReady_{};
-    std::vector<std::uint32_t> free_,active_;
-    std::list<std::uint32_t> recency_;
-    std::unordered_map<const EditorMarkerSolidGeometry::Strip*,std::unique_ptr<VkResidentGeometrySource>> sources_;
-};
-
-// An index token identifies one immutable sequence of absolute GPU indices.
-// Updating vertex bytes in the same slot preserves it only while that exact
-// index sequence is unchanged. Tokens are never reassigned to other indices.
-// A merged draw is keyed by their exact ordered tokens, not a hash alone.
-// The cache retains only tokens and index bytes, never geometry pointers.
-struct VkResidentIndexEntry {
-    std::vector<std::uint64_t> tokens;
-    std::vector<std::uint32_t> shadow;
-    std::uint64_t hash{},lastGather{};
-    std::uint32_t first{},allocated{};
-    bool uploaded{};
-};
-
-class VkResidentIndexCache {
-public:
-    void Configure(std::uint32_t capacity) {
-        Require(entries_.empty(),"Resident index capacity cannot change while entries exist");
-        capacity_=capacity&~std::uint32_t(63);free_.clear();
-        if(capacity_)free_.emplace(0,capacity_);
-    }
-    std::uint32_t Capacity() const noexcept {return capacity_;}
-    std::size_t Size() const noexcept {return entries_.size();}
-    const std::vector<VkResidentIndexEntry*>& Active() const noexcept {return active_;}
-    void Begin(std::uint64_t gather) {
-        if(gather<=gather_) {
-            entries_.clear();lookup_.clear();free_.clear();
-            if(capacity_)free_.emplace(0,capacity_);
-        }
-        gather_=gather;active_.clear();
-        while(!entries_.empty() && gather_-entries_.front().lastGather>600)Evict(entries_.begin());
-    }
-    VkResidentIndexEntry* Acquire(const std::vector<const VkResidentGeometryEntry*>& spans,
-        std::uint32_t first,std::uint32_t count)
-    {
-        Require(first<=spans.size() && count<=spans.size()-first,"Resident index spans exceed their frame owner");
-        std::uint64_t hash=1469598103934665603ull;std::uint64_t indices=0;
-        for(std::size_t at=first;at<static_cast<std::size_t>(first)+count;++at) {
-            const auto& span=*spans[at];indices+=span.indexCount;
-            hash=(hash^span.indexToken)*1099511628211ull;
-        }
-        if(!indices || indices>capacity_) {return nullptr;}
-        const auto candidates=lookup_.equal_range(hash);
-        for(auto found=candidates.first;found!=candidates.second;++found) {
-            auto entry=found->second;
-            if(entry->tokens.size()!=count)continue;
-            bool equal=true;
-            for(std::size_t at=0;at<count;++at)
-                if(entry->tokens[at]!=spans[first+at]->indexToken) {equal=false;break;}
-            if(!equal)continue;
-            Touch(entry);return &*entry;
-        }
-        const auto needed=(static_cast<std::uint32_t>(indices)+63u)&~std::uint32_t(63);
-        auto range=Find(needed);
-        while(range==free_.end()) {
-            if(entries_.empty() || entries_.front().lastGather==gather_) {return nullptr;}
-            Evict(entries_.begin());range=Find(needed);
-        }
-        // Allocate payload before consuming a free range, so allocation
-        // failures cannot leave a partially published GPU index entry.
-        VkResidentIndexEntry value;value.hash=hash;value.first=range->first;value.allocated=needed;
-        value.tokens.reserve(count);value.shadow.reserve(static_cast<std::size_t>(indices));
-        for(std::size_t at=first;at<static_cast<std::size_t>(first)+count;++at) {
-            const auto& span=*spans[at];value.tokens.push_back(span.indexToken);
-            value.shadow.insert(value.shadow.end(),span.indices.begin(),span.indices.begin()+span.indexCount);
-        }
-        const auto remaining=range->second-needed;const auto after=range->first+needed;
-        // Publish both associative owners before removing the available range.
-        entries_.push_back(std::move(value));auto entry=std::prev(entries_.end());
-        try {lookup_.emplace(hash,entry);}catch(...) {entries_.erase(entry);throw;}
-        if(remaining) {
-            try {free_.emplace(after,remaining);}catch(...) {
-                EraseLookup(entry);entries_.erase(entry);throw;
-            }
-        }
-        free_.erase(range);Touch(entry);
-        return &*entry;
-    }
-    void InvalidateUploads() {for(auto& entry:entries_)entry.uploaded=false;}
-    void PublishUploads(const std::vector<VkResidentIndexEntry*>& entries) {
-        for(auto* entry:entries)entry->uploaded=true;
-    }
-private:
-    using Entries=std::list<VkResidentIndexEntry>;
-    using Ranges=std::map<std::uint32_t,std::uint32_t>;
-    Ranges::iterator Find(std::uint32_t count) {
-        return std::find_if(free_.begin(),free_.end(),[&](const auto& range){return range.second>=count;});
-    }
-    void Touch(Entries::iterator entry) {
-        if(entry->lastGather!=gather_) {active_.push_back(&*entry);entry->lastGather=gather_;}
-        entries_.splice(entries_.end(),entries_,entry);
-    }
-    void EraseLookup(Entries::iterator entry) {
-        const auto candidates=lookup_.equal_range(entry->hash);
-        for(auto at=candidates.first;at!=candidates.second;++at)if(at->second==entry) {lookup_.erase(at);return;}
-    }
-    void Evict(Entries::iterator entry) {
-        Require(entry->lastGather!=gather_,"Cannot recycle resident indices referenced by the current frame");
-        auto first=entry->first;auto count=entry->allocated;
-        auto next=free_.lower_bound(first);
-        if(next!=free_.begin()) {
-            auto previous=std::prev(next);
-            if(previous->first+previous->second==first) {
-                first=previous->first;count+=previous->second;free_.erase(previous);
-            }
-        }
-        next=free_.lower_bound(first);
-        if(next!=free_.end() && first+count==next->first) {count+=next->second;free_.erase(next);}
-        free_.emplace(first,count);EraseLookup(entry);entries_.erase(entry);
-    }
-    std::uint64_t gather_{};
-    std::uint32_t capacity_{};
-    Entries entries_;
-    Ranges free_;
-    std::unordered_multimap<std::uint64_t,Entries::iterator> lookup_;
-    std::vector<VkResidentIndexEntry*> active_;
-};
-
-struct VkNativeBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size{};void* mapped{};};
-struct VkNativeImage {VkImage image{};VkDeviceMemory memory{};VkImageView view{};};
-struct VkNativeTextureKey {
-    const TextureInfo* source{};
-    bool repeatedPadding{true};
-    bool operator==(const VkNativeTextureKey& other) const noexcept
-    {return source==other.source && repeatedPadding==other.repeatedPadding;}
-    bool operator<(const VkNativeTextureKey& other) const noexcept
-    {return source!=other.source ? std::less<const TextureInfo*>{}(source,other.source):repeatedPadding<other.repeatedPadding;}
-};
-struct VkNativeTextureKeyHash {
-    std::size_t operator()(const VkNativeTextureKey& key) const noexcept
-    {return std::hash<const TextureInfo*>{}(key.source)^(key.repeatedPadding ? std::size_t(0x9e3779b9u):0u);}
-};
-bool NativeDrawClampsTexture(const EcstasyDrawCommand& draw) noexcept
-{
-    return !draw.sampledTarget && draw.kind!=EcstasyDrawKind::ScreenFilterPolygon &&
-        draw.kind!=EcstasyDrawKind::RenderTargetStrip && draw.kind!=EcstasyDrawKind::DestinationFilterPass &&
-        (draw.nativeRenderEggState&EcstasyRenderEggClampTopLeft)!=0;
-}
-VkNativeTextureKey NativeTextureKey(const TextureInfo& texture,bool forcedClamp)
-{
-    const auto* descriptor=texture.descriptor;
-    Require(descriptor && descriptor->authoredRecord && descriptor->authoredRecordSize>=164,
-        "Native texture context lost its retained descriptor");
-    const auto* wire=descriptor->authoredRecord;
-    Require(wire[0x48]<=14 && wire[0x49]<=14,"Native texture context has invalid dimensions");
-    const bool repeatNpot=((wire[0x4c]&1u) && ReadU16(wire+0x24)<(1u<<wire[0x48])) ||
-        ((wire[0x4c]&2u) && ReadU16(wire+0x26)<(1u<<wire[0x49]));
-    // The same retained texture can be drawn in both source contexts. A
-    // forced region-clamp uses the previous padded image byte-for-byte;
-    // only a repeating NPOT context gets the repaired native extension.
-    return {&texture,!(forcedClamp && repeatNpot)};
-}
-void CollectNativeTextureReferences(std::vector<VkNativeTextureKey>& referenced,
-    const std::vector<EcstasyDrawCommand>& commands)
-{
-    struct SeenTexture {
-        const TextureInfo* source{};
-        unsigned contexts{};
-    };
-    std::array<SeenTexture,1024> seen{};
-    referenced.clear();
-    for(const auto& draw:commands) {
-        if(draw.kind==EcstasyDrawKind::FogPass || draw.kind==EcstasyDrawKind::FocusMaskPass ||
-            draw.kind==EcstasyDrawKind::DepthOfFieldPass || draw.kind==EcstasyDrawKind::BlackAndWhitePass)continue;
-        if(draw.sampledTarget) {
-            Require(!draw.texture,"Target-sampled draw has conflicting image owners");continue;
-        }
-        Require(draw.texture,"Vulkan draw lost its actual texture");
-        const bool clamp=NativeDrawClampsTexture(draw);
-        const auto address=reinterpret_cast<std::uintptr_t>(draw.texture);
-        auto& entry=seen[((address>>4)^(address>>12)^(address>>20))&(seen.size()-1)];
-        const unsigned context=1u<<static_cast<unsigned>(clamp);
-        if(entry.source!=draw.texture)entry={draw.texture,0};
-        if(entry.contexts&context)continue;
-        referenced.push_back(NativeTextureKey(*draw.texture,clamp));
-        entry.contexts|=context;
-    }
-    // Sorting still coalesces cache collisions and identical clamp/repeat images.
-    std::sort(referenced.begin(),referenced.end());
-    referenced.erase(std::unique(referenced.begin(),referenced.end()),referenced.end());
-}
-// CPU scratch for one sealed frame only. Collection stays at its original
-// first-use point, preserving preflight short-circuit/error/fence ordering.
-// The view owns no resource and never survives this Render invocation.
-class VkNativeFrameTextureReferences {
-public:
-    VkNativeFrameTextureReferences(const std::vector<EcstasyDrawCommand>& commands,
-        std::vector<VkNativeTextureKey>& scratch) noexcept
-        :commands_(commands),keys_(scratch) {}
-    const std::vector<VkNativeTextureKey>& Get() const {
-        if(!collected_) {
-            CollectNativeTextureReferences(keys_,commands_);
-            collected_=true;
-        }
-        return keys_;
-    }
-private:
-    const std::vector<EcstasyDrawCommand>& commands_;
-    std::vector<VkNativeTextureKey>& keys_;
-    mutable bool collected_{};
-};
-
-bool NativeTextureReferenced(const std::vector<VkNativeTextureKey>& referenced,VkNativeTextureKey key)
-{return std::binary_search(referenced.begin(),referenced.end(),key);}
-
-struct VkDrawTexture {
-    VkNativeImage image;VkSampler sampler{},magnifiedSampler{},uiSampler{};VkDescriptorSet descriptor{};
-    std::uint32_t width{},height{},levels{};
-    // Identity is only an associative token. It is never dereferenced after
-    // its source frame. Reuse requires exact descriptors and either the
-    // same published immutable byte range or a fresh byte comparison.
-    // Escaped writable pointers and borrowed movie planes always use the
-    // latter path. No game resource owner is retained here.
-    const TextureInfo* source{};
-    bool repeatedPadding{true};
-    std::array<std::uint8_t,164> sourceDescriptor{};
-    std::vector<std::uint8_t> sourcePixels,sourcePalette;
-    std::int32_t sourcePaletteBytes{};
-    // Weak lifetime witnesses keep no track/menu resource alive. A texture
-    // absent from one alternating environment face is still reusable while
-    // its actual pack metadata and loaded bytes remain owned by the game.
-    std::weak_ptr<const TextureMetadataStorage> metadataOwner;
-    std::weak_ptr<TexturePixelStorage> pixelOwner,paletteOwner;
-    std::size_t sourcePixelOffset{},sourcePaletteOffset{};
-    bool hasPaletteOwner{},sourcePaletteLinear{};
-    std::uint64_t lastReferencedFrame{};
-    std::uint64_t validatedGather{};
-    bool uploadCompleted{};
-    bool OwnersAlive() const noexcept
-    {
-        return !metadataOwner.expired() && !pixelOwner.expired() &&
-            (!hasPaletteOwner || !paletteOwner.expired());
-    }
-    void CaptureOwners(const TextureInfo& texture)
-    {
-        metadataOwner=textureMetadataOwner(texture.descriptor);
-        pixelOwner=texture.pixels.borrowed ? std::weak_ptr<TexturePixelStorage>{}:texture.pixels.owner;
-        paletteOwner=texture.palette.borrowed ? std::weak_ptr<TexturePixelStorage>{}:texture.palette.owner;
-        sourcePixelOffset=texture.pixels.offset;sourcePaletteOffset=texture.palette.offset;
-        sourcePaletteLinear=texture.palette.nativeLinearPalette;
-        hasPaletteOwner=!sourcePalette.empty();
-    }
-    bool Matches(const TextureInfo& texture) const noexcept
-    {
-        const auto* textureDescriptor=texture.descriptor;
-        if(!uploadCompleted || !image.image || !textureDescriptor || !textureDescriptor->authoredRecord ||
-            textureDescriptor->authoredRecordSize<sourceDescriptor.size() ||
-            std::memcmp(textureDescriptor->authoredRecord,sourceDescriptor.data(),sourceDescriptor.size()) ||
-            !texture.pixels.Data() || texture.pixels.size<sourcePixels.size() ||
-            texture.paletteBytes!=sourcePaletteBytes || texture.palette.nativeLinearPalette!=sourcePaletteLinear ||
-            (!sourcePalette.empty() && (!texture.palette.Data() || texture.palette.size<sourcePalette.size())))return false;
-        const auto sameBytes=[&](const TextureByteView& view,
-            const std::weak_ptr<TexturePixelStorage>& owner,std::size_t offset,
-            const std::vector<std::uint8_t>& bytes) {
-            if(!view.borrowed && view.owner && view.offset==offset &&
-                view.owner->PublishedReadOnly() && owner.lock()==view.owner) {
-                return true;
-            }
-
-            return std::memcmp(view.Data(),bytes.data(),bytes.size())==0;
-        };
-        return sameBytes(texture.pixels,pixelOwner,sourcePixelOffset,sourcePixels) &&
-            (sourcePalette.empty() || sameBytes(texture.palette,paletteOwner,sourcePaletteOffset,sourcePalette));
-    }
-};
-struct VkDecodedTexture {
-    VkNativeTextureKey key{};
-    std::uint32_t width{},height{};
-    std::size_t sourceBytes{};
-    std::vector<std::uint8_t> pixels;
-    std::vector<VkBufferImageCopy> copies;
-    std::exception_ptr failure;
-};
-struct VkDrawTarget {
-    VkNativeImage color,depth,previous;
-    VkImageView reflectionSampleView{},previousReflectionSampleView{};
-    // Current-stage snapshot, never aliases previous-frame history.
-    VkNativeImage feedback;
-    VkDescriptorPool feedbackPool{};
-    VkDescriptorSet feedbackDescriptor{},filterFeedbackDescriptor{};
-    bool feedbackInitialized{};
-    VkFramebuffer framebuffer{};
-    VkSampler sampler{},magnifiedSampler{};
-    VkDescriptorPool descriptorPool{};
-    VkDescriptorSet descriptor{},previousDescriptor{};
-    std::uint32_t width{},height{};
-    bool initialized{};
-};
-
-struct VkDrawBatch {
-    static constexpr std::uint32_t NoTexturePage=UINT32_MAX;
-    static constexpr std::uint32_t ParticleRecordSize=6;
-    std::uint32_t first{},count{};
-    bool indexed{};
-    bool particleQuads{};
-    bool residentGeometry{};
-    bool residentIndices{};
-    std::uint32_t nativeSpanFirst{},nativeSpanCount{};
-    std::size_t texture{};
-    std::uint32_t texturePage{NoTexturePage};
-    std::int32_t target{},sampledTarget{-1};
-    std::uint32_t feedbackGroup{};
-    bool sampledPreviousFrame{};
-    std::uint32_t blend{};
-    float blendConstant{};
-    bool depth{};
-    bool depthWrite{};
-    bool postProcess{};
-    bool showcaseEnvironmentBlend{};
-    bool screenLinearColor{};
-    bool wireframe{},untextured{},clampTopLeft{};
-    VkRect2D scissor{};
-    VkViewport viewport{};
-    std::int32_t textureFunction{},alphaTest{};
-    float lodScale{1.0f};
-    std::int32_t minification{};
-    std::uint32_t focusFirst{};
-    std::int32_t focusPassCount{};
-    float focusBlend{};
-    // This model-owned transform is no longer redundantly applied to every
-    // source vertex on the CPU. GPU push constants affect draw continuity:
-    // different instances must never merge even with identical materials.
-    bool nativeGpuPosition{};
-    std::uint32_t nativeIndirectCount{},nativeTransformIndex{},nativeShadingIndex{};
-    float nativeTextureQScale{};
-    std::array<float,16> nativeLocalToClip{};
-    std::array<float,4> nativeClipMapping{{1.0f,1.0f,0.0f,0.0f}};
-    bool SameDrawState(const VkDrawBatch& previous,bool indexedTextures=false) const noexcept
-    {
-        return residentGeometry==previous.residentGeometry && residentIndices==previous.residentIndices &&
-            nativeGpuPosition==previous.nativeGpuPosition &&
-            indexed==previous.indexed && particleQuads==previous.particleQuads &&
-            (indexedTextures || texture==previous.texture) &&
-            target==previous.target && sampledTarget==previous.sampledTarget &&
-            feedbackGroup==previous.feedbackGroup &&
-            sampledPreviousFrame==previous.sampledPreviousFrame && blend==previous.blend &&
-            blendConstant==previous.blendConstant && depth==previous.depth && depthWrite==previous.depthWrite &&
-            postProcess==previous.postProcess && showcaseEnvironmentBlend==previous.showcaseEnvironmentBlend &&
-            screenLinearColor==previous.screenLinearColor &&
-            wireframe==previous.wireframe &&
-            untextured==previous.untextured && clampTopLeft==previous.clampTopLeft &&
-            textureFunction==previous.textureFunction && alphaTest==previous.alphaTest &&
-            focusFirst==previous.focusFirst && focusPassCount==previous.focusPassCount && focusBlend==previous.focusBlend &&
-            lodScale==previous.lodScale && minification==previous.minification &&
-            scissor.offset.x==previous.scissor.offset.x && scissor.offset.y==previous.scissor.offset.y &&
-            scissor.extent.width==previous.scissor.extent.width && scissor.extent.height==previous.scissor.extent.height &&
-            viewport.x==previous.viewport.x && viewport.y==previous.viewport.y &&
-            viewport.width==previous.viewport.width && viewport.height==previous.viewport.height &&
-            viewport.minDepth==previous.viewport.minDepth && viewport.maxDepth==previous.viewport.maxDepth;
-    }
-    bool Continues(const VkDrawBatch& previous) const noexcept
-    {
-        const auto previousEnd=previous.first+static_cast<std::uint64_t>(previous.count)*
-            (particleQuads ? ParticleRecordSize:1u);
-        return SameDrawState(previous) && previousEnd==first &&
-            (!residentGeometry || previous.nativeSpanFirst+previous.nativeSpanCount==nativeSpanFirst) &&
-            (!nativeGpuPosition || (nativeLocalToClip==previous.nativeLocalToClip &&
-                nativeClipMapping==previous.nativeClipMapping && nativeTextureQScale==previous.nativeTextureQScale &&
-                nativeShadingIndex==previous.nativeShadingIndex));
-    }
-};
-
-struct VkFogDepthPlan {
-    std::size_t first{},last{};
-    bool present{},direct{};
-};
-
-VkFogDepthPlan PlanFogDepth(const std::vector<VkDrawBatch*>& packets)
-{
-    VkFogDepthPlan plan;
-    for(std::size_t index=0;index<packets.size();++index) {
-        const auto function=packets[index]->textureFunction;
-        if(function!=5 && function!=6)continue;
-        if(!plan.present)plan.first=index;
-        plan.last=index;plan.present=true;
-    }
-    if(!plan.present)return plan;
-    plan.direct=true;
-    // All source views share the resolved main Z image. A later view must
-    // still read the FIRST fog stage's snapshot if an authored packet uses
-    // depth between readers. That stream needs the original separate copy.
-    // Otherwise omit the depth attachment entirely while sampling it: even
-    // a depth-disabled attachment STORE/resolve may write the same image.
-    for(auto index=plan.first;index<=plan.last;++index) {
-        const auto& packet=*packets[index];
-        if(packet.depth || packet.depthWrite) {plan.direct=false;break;}
-    }
-    return plan;
-}
-
-void ResolveNativeResidentIndices(VkResidentGeometryCache& geometry,VkResidentIndexCache& merged,
-    const std::vector<const VkResidentGeometryEntry*>& spans,std::vector<std::uint32_t>& indices,
-    std::vector<VkDrawBatch>& batches,std::vector<std::uint32_t>& fixedSlots,std::uint64_t gather)
-{
-    fixedSlots.clear();
-    for(auto& batch:batches) {
-        if(!batch.residentGeometry)continue;
-        if(batch.nativeSpanCount==1) {
-            // An isolated strip uses its mesh slot directly. Nearby draws
-            // can enter and leave the visible set without rebuilding it.
-            auto& entry=geometry.Entry(spans[batch.nativeSpanFirst]->slot);
-            Require(entry.indexCount==batch.count,"Resident strip index extent changed during Gather");
-            batch.first=entry.slot*VkResidentGeometryCache::IndicesPerSlot;
-            batch.residentIndices=true;
-            if(entry.fixedIndexGather!=gather) {
-                fixedSlots.push_back(entry.slot);
-                entry.fixedIndexGather=gather;
-            }
-        } else if(auto* entry=merged.Acquire(spans,batch.nativeSpanFirst,batch.nativeSpanCount)) {
-            Require(entry->shadow.size()==batch.count,"Resident merged index extent changed during Gather");
-            batch.residentIndices=true;batch.first=geometry.FixedIndexCount()+entry->first;
-        } else {
-            // Capacity pressure changes only transport; preserve one indexed
-            // draw and the exact same triangle order in the frame buffer.
-            Require(indices.size()+batch.count<=std::numeric_limits<std::uint32_t>::max(),
-                "Native streamed frame index count exceeds32-bit draw range");
-            batch.first=static_cast<std::uint32_t>(indices.size());
-            for(std::size_t at=batch.nativeSpanFirst;at<static_cast<std::size_t>(batch.nativeSpanFirst)+batch.nativeSpanCount;++at) {
-                const auto& source=*spans[at];
-                indices.insert(indices.end(),source.indices.begin(),source.indices.begin()+source.indexCount);
-            }
-        }
-    }
-}
-
-
-std::array<float,4> vulkanColor(std::uint32_t color,float alphaScale)
-{
-    return {static_cast<float>(color&255u)/128.0f,static_cast<float>((color>>8)&255u)/128.0f,
-        static_cast<float>((color>>16)&255u)/128.0f,static_cast<float>(color>>24)*alphaScale/128.0f};
-}
-}
-
-struct EcstasyVulkanDevice::Storage {
-    bool sharpScaling{};
-    EcstasyVulkanOptions options;
-    std::uint64_t completedFrameSerial{};
-    float actualAnisotropy{1.0f};
-    VkInstance instance{};
-    VkPhysicalDevice physical{};
-    VkPhysicalDeviceProperties properties{};
-    VkPhysicalDeviceMemoryProperties memoryProperties{};
-    VkDevice device{};
-    VkQueue queue{};
-    std::uint32_t queueFamily{},timestampValidBits{};
-    VkQueryPool timestampQueries{};
-    std::uint64_t nextSubmission{},querySubmission{};
-    EcstasyVulkanFrameStatistics statistics;
-    VkSurfaceKHR surface{};
-    VkSwapchainKHR swapchain{};
-    VkFormat swapFormat{};
-    std::vector<VkImage> swapImages;
-    VkSemaphore acquired{};
-    std::vector<VkSemaphore> presentationSemaphores;
-    VkCommandPool commandPool{};
-    VkCommandBuffer commands{};
-    struct NativeRecordingLane {
-        VkCommandPool pool{};
-        std::vector<VkCommandBuffer> buffers;
-        std::size_t used{};
-    };
-    // One externally synchronized command pool per simultaneous recording
-    // job. A lane can be reused by a later job only after the prior batch
-    // drains; its buffers remain intact until this frame's GPU fence.
-    std::vector<NativeRecordingLane> recordingLanes;
-    VkFence fence{};
-    VkRenderPass renderPass{},auxiliaryRenderPass{},preserveRenderPass{},postProcessRenderPass{},resumeRenderPass{};
-    VkRenderPass focusBlurRenderPass{};
-    VkRenderPass multisampleRenderPass{},resumeMultisampleRenderPass{};
-    VkRenderPass depthSamplingRenderPass{};
-    VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
-    VkExtent2D presentationExtent{};
-    VkFramebuffer framebuffer{},postProcessFramebuffer{};
-    VkFramebuffer depthSamplingFramebuffer{};
-    VkNativeImage color,depth;
-    VkNativeImage multisampleColor,multisampleDepth;
-    struct SmaaResources {
-        std::array<VkNativeImage,2> targets,tables;
-        std::array<VkFramebuffer,2> framebuffers{};
-        std::array<VkPipeline,3> pipelines{};
-        std::array<VkPipelineLayout,3> layouts{};
-        std::array<VkDescriptorSet,5> descriptors{};
-        VkDescriptorSetLayout descriptorLayout{};
-        VkDescriptorPool pool{};
-        VkSampler sampler{};
-        VkRenderPass renderPass{};
-        VkNativeBuffer lookupUpload;
-        bool tablesReady{};
-    } smaa;
-
-    // Targets7..14 are the original rear/face/remap images. Target0 owns
-    // only the actual preceding presentation image; IDs0..6 alias the same
-    // main color attachment. Histories prevent illegal attachment feedback.
-    std::map<std::int32_t,VkDrawTarget> renderedTargets;
-    VkDrawTarget fogDepth,focusSource,focusBlur;
-    // This set borrows depth.view; fogDepth owns only its sampler/pool and
-    // the optional COPY image. Never alias the source image's ownership.
-    VkDescriptorSet fogSourceDescriptor{};
-    VkNativeBuffer vertices,indices,glyphBounds,indirectCommands;
-    bool nativeMultiDraw{};
-    std::vector<VkDrawIndexedIndirectCommand> nativeDrawCommands;
-    VkNativeBuffer vertexStaging,indexStaging;
-    VkNativeBuffer residentVertices,residentStaging;
-    VkNativeBuffer residentIndices,residentIndexStaging;
-    VkResidentGeometryCache residentGeometry;
-    VkResidentIndexCache residentIndexCache;
-    std::vector<const VkResidentGeometryEntry*> gatheredResidentIndexSpans;
-    std::vector<std::uint32_t> gatheredFixedIndexSlots,residentFixedIndexPendingUploads;
-    std::vector<VkResidentIndexEntry*> residentIndexPendingUploads;
-    std::vector<VkBufferCopy> residentIndexCopies;
-    std::vector<std::uint32_t> residentPendingUploads;
-    std::vector<VkBufferCopy> residentCopies;
-    std::uint64_t residentFrameVertices{};
-    std::uint64_t residentFrameIndices{};
-    enum class GeometryMemory { HostCoherent, LocalCoherent, StagedDeviceLocal };
-    GeometryMemory geometryMemory{GeometryMemory::HostCoherent};
-    VkDescriptorSetLayout descriptorLayout{};
-    VkDescriptorPool descriptorPool{};
-    VkDescriptorSetLayout frameDescriptorLayout{};
-    VkDescriptorPool frameDescriptorPool{};
-    VkDescriptorSet frameDescriptor{};
-    VkPipelineLayout pipelineLayout{};
-    VkPipelineCache pipelineCache{};
-    VkShaderModule vertexShader{},fragmentShader{},screenLinearFragmentShader{};
-    VkShaderModule batchVertexShader{},batchFragmentShader{},particleVertexShader{};
-    struct TexturePage {
-        std::vector<VkDescriptorImageInfo> images,uploadedImages;
-        VkDescriptorPool pool{};
-        VkDescriptorSet descriptor{};
-        std::uint64_t textureGeneration{};
-        bool used{};
-    };
-    struct TextureSlot {std::uint32_t page{VkDrawBatch::NoTexturePage},first{};};
-    std::vector<TexturePage> texturePages;
-    std::vector<TextureSlot> batchTextureSlots;
-    VkDescriptorSetLayout batchTextureLayout{};
-    std::uint32_t batchTextureCapacity{};
-    std::uint64_t batchTextureGeneration{};
-    using PipelineKey=std::tuple<std::uint32_t,bool,bool,bool,bool,bool,
-        std::int32_t,std::int32_t,std::int32_t,bool,bool,bool,bool,bool,bool,bool>;
-    std::map<PipelineKey,VkPipeline> pipelines;
-    PipelineKey lastPipelineKey{};
-    VkPipeline lastPipeline{};
-    std::vector<VkDrawTexture> textures;
-    std::vector<VkDecodedTexture> decodedBeforeFence;
-    std::unordered_map<VkNativeTextureKey,std::size_t,VkNativeTextureKeyHash> textureIndices;
-    std::vector<VkNativeTextureKey> referencedTextures;
-    std::uint64_t gatherSerial{};
-    std::uint32_t journalWorkTicks{};
-    bool journalWorkReported{};
-    std::vector<VkVertex> gatheredVertices;
-    std::vector<std::uint32_t> gatheredIndices;
-    std::vector<VkDrawBatch> gatheredBatches;
-    // Keep lists in the original per-target packet order, but do not scan
-    // the entire draw stream again for every sampled target and effect view.
-    std::array<std::vector<VkDrawBatch*>,15> targetDraws;
-    std::array<std::vector<VkPipeline>,15> preparedTargetPipelines;
-    void WriteDescriptors(std::uint32_t count,const VkWriteDescriptorSet* writes) {
-        vkUpdateDescriptorSets(device,count,writes,0,nullptr);
-    }
-    std::array<std::vector<std::int32_t>,15> targetDependencies;
-    std::array<bool,15> targetDepthCanBeDiscarded{};
-    std::array<std::size_t,15> targetNativeDraws{};
-    std::vector<std::array<float,4>> gatheredGlyphBounds;
-    struct NativePreparedFrame {
-        bool valid{};
-        std::size_t sourceCommands{},textureKeys{};
-        std::array<std::int32_t,3> picture{};
-        std::array<double,2> displayTranslation{};
-        std::array<VkDeviceSize,15> indirectOffsets{};
-        EcstasyNativeHistoryReaders historyReaders;
-        VkFogDepthPlan fog;
-        std::set<std::int32_t> destinations;
-        std::vector<EcstasyDepthTransfer> depthTransfers;
-    } preparedFrame;
-    // The host admits only unchanged visual generations. A repeated
-    // presentation blits the final colour image, with AA and picture
-    // correction already applied. No geometry, depth or history is redrawn.
-    bool CanRenderPrepared() const noexcept {
-        const auto& settings=nativeRenderSettings();
-        return preparedFrame.valid && hasFrame && preparedFrame.picture==
-            std::array<std::int32_t,3>{{settings.brightness,settings.contrast,settings.gamma}};
-    }
-    void InvalidatePrepared() noexcept {
-        preparedFrame.valid=false;
-        preparedFrame.depthTransfers.clear();
-        preparedFrame.destinations.clear();
-    }
-    void CapturePreparedInputs(const EcstasyFrame& frame) {
-        preparedFrame.valid=false;
-        preparedFrame.sourceCommands=frame.Commands().size();
-        preparedFrame.displayTranslation=frame.DisplayTranslation();
-        preparedFrame.historyReaders=EcstasyFindNativeHistoryReaders(frame.Commands());
-        preparedFrame.destinations.clear();
-        preparedFrame.destinations.insert(0);
-        std::array<bool,15> seen{};
-        seen[0]=true;
-        for(const auto& draw:frame.Commands()) {
-            Require(draw.target && draw.target->id>=0 && draw.target->id<15,"Vulkan draw has no valid destination");
-            const auto id=draw.target->id;
-            if(!seen[id]) {
-                seen[id]=true;
-                if(id>=7)preparedFrame.destinations.insert(id);
-            }
-        }
-        preparedFrame.depthTransfers=frame.DepthTransfers();
-    }
-    struct TextureUploadPage {
-        VkNativeBuffer buffer;
-        VkDeviceSize used{};
-        std::uint64_t lastFrame{};
-    };
-    std::vector<TextureUploadPage> textureUploadPages;
-    struct NativeDepthPalette {
-        const EcstasyDepthPalettePass* source{};
-        std::array<std::uint32_t,256> colors{};
-        std::array<std::array<float,4>,256> converted{};
-        std::uint64_t gathered{};
-        std::uint32_t offset{};
-        bool valid{};
-    };
-    std::array<NativeDepthPalette,8> depthPaletteCache{};
-    // The sole released producer is SunResources, once per active target.
-    // Retain one mapped native buffer, not one Vulkan allocation per tile
-    // and frame. All reuse and growth happen after the preceding frame fence.
-    static constexpr std::size_t MaximumDepthReadbacks=15;
-    VkNativeBuffer depthStaging;
-    struct DepthReadback {
-        EcstasyDepthTransfer request;
-        VkDeviceSize byteOffset{};
-        std::int32_t left{},top{},width{},height{};
-        float scaleX{},scaleY{};
-        double translationX{},translationY{};
-        double SampleX(std::int32_t index) const noexcept {
-            const float source=static_cast<float>(static_cast<std::int64_t>(request.x)+index)+0.5f;
-            return static_cast<double>((static_cast<float>(request.targetLeft)+
-                source*request.nativeSampleScale)*scaleX)+translationX;
-        }
-        double SampleY(std::int32_t index) const noexcept {
-            const float source=static_cast<float>(static_cast<std::int64_t>(request.y)+index)+0.5f;
-            return static_cast<double>((static_cast<float>(request.targetTop)+
-                source*request.nativeSampleScale)*scaleY)+translationY;
-        }
-    };
-    std::vector<DepthReadback> depthReadbacks;
-    bool hasFrame{};
-    // Only Vulkan-owned resources remain live after CPU frame completion.
-    // Wait for this fence before reusing the command buffer, mapped geometry,
-    // image descriptors or temporary staging allocations. The CPU may build
-    // the NEXT game frame while the GPU executes the previous submission.
-    bool nativeSubmissionPending{};
-
-    explicit Storage(const EcstasyVulkanOptions& value):options(value)
-    {
-        try {Initialize();}
-        catch(const std::exception& error) {
-            platform::RecordSessionEvent("renderer.initialize.failed",error.what());
-            Close();throw;
-        } catch(...) {
-            platform::RecordSessionEvent("renderer.initialize.failed","Unknown native renderer failure");
-            Close();throw;
-        }
-    }
-    ~Storage(){Close();}
-    void ResetRecordingLanes()
-    {
-        for(auto& lane:recordingLanes) {
-            vkRequired(vkResetCommandPool(device,lane.pool,0),"vkResetCommandPool(recording)");
-            lane.used=0;
-        }
-    }
-    std::vector<VkCommandBuffer> AcquireRecordingBuffers(std::size_t count)
-    {
-        while(recordingLanes.size()<count) {
-            recordingLanes.emplace_back();
-            VkCommandPoolCreateInfo create{};create.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-            create.queueFamilyIndex=queueFamily;create.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-            try {
-                vkRequired(vkCreateCommandPool(device,&create,nullptr,&recordingLanes.back().pool),
-                    "vkCreateCommandPool(recording)");
-            } catch(...) {recordingLanes.pop_back();throw;}
-        }
-        std::vector<VkCommandBuffer> result;result.reserve(count);
-        for(std::size_t index=0;index<count;++index) {
-            auto& lane=recordingLanes[index];
-            if(lane.used==lane.buffers.size()) {
-                // Retain the slot before allocation: an allocation exception
-                // cannot leak a command-buffer handle outside its owner.
-                lane.buffers.push_back(VK_NULL_HANDLE);
-                VkCommandBufferAllocateInfo allocate{};allocate.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                allocate.commandPool=lane.pool;allocate.level=VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-                allocate.commandBufferCount=1;
-                try {
-                    vkRequired(vkAllocateCommandBuffers(device,&allocate,&lane.buffers.back()),
-                        "vkAllocateCommandBuffers(recording)");
-                } catch(...) {lane.buffers.pop_back();throw;}
-            }
-            result.push_back(lane.buffers[lane.used++]);
-        }
-        return result;
-    }
-    std::uint32_t MemoryType(std::uint32_t mask,VkMemoryPropertyFlags flags) const
-    {
-        for (std::uint32_t index=0;index<memoryProperties.memoryTypeCount;++index)
-            if ((mask&(1u<<index)) && (memoryProperties.memoryTypes[index].propertyFlags&flags)==flags)return index;
-        throw std::runtime_error("Vulkan device has no memory type with the required properties");
-    }
-    void Destroy(VkNativeBuffer& buffer) noexcept
-    {
-        if (buffer.mapped)vkUnmapMemory(device,buffer.memory);
-        if (buffer.buffer)vkDestroyBuffer(device,buffer.buffer,nullptr);
-        if (buffer.memory)vkFreeMemory(device,buffer.memory,nullptr);
-        buffer={};
-    }
-    void Destroy(VkNativeImage& image) noexcept
-    {
-        if (image.view)vkDestroyImageView(device,image.view,nullptr);
-        if (image.image)vkDestroyImage(device,image.image,nullptr);
-        if (image.memory)vkFreeMemory(device,image.memory,nullptr);
-        image={};
-    }
-    void CreateBuffer(VkNativeBuffer& output,VkDeviceSize size,VkBufferUsageFlags usage,
-        VkMemoryPropertyFlags memoryFlags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        bool persistentMap=false)
-    {
-        VkBufferCreateInfo create{};create.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        create.size=std::max<VkDeviceSize>(size,4);create.usage=usage;create.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-        vkRequired(vkCreateBuffer(device,&create,nullptr,&output.buffer),"vkCreateBuffer");
-        VkMemoryRequirements requirements{};vkGetBufferMemoryRequirements(device,output.buffer,&requirements);
-        VkMemoryAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocation.allocationSize=requirements.size;
-        allocation.memoryTypeIndex=MemoryType(requirements.memoryTypeBits,memoryFlags);
-        vkRequired(vkAllocateMemory(device,&allocation,nullptr,&output.memory),"vkAllocateMemory(buffer)");
-        vkRequired(vkBindBufferMemory(device,output.buffer,output.memory,0),"vkBindBufferMemory");output.size=create.size;
-        // The preceding frame fence protects the shared upload storage. A
-        // persistent coherent mapping removes Vulkan mapping/driver calls
-        // from every geometry-heavy frame without changing a single byte.
-        if(persistentMap)vkRequired(vkMapMemory(device,output.memory,0,output.size,0,&output.mapped),
-            "vkMapMemory(persistent buffer)");
-    }
-    void EnsureDepthReadbackCapacity(VkDeviceSize required,VkDeviceSize maximum)
-    {
-        Require(!nativeSubmissionPending,"Depth storage reuse precedes its completed frame fence");
-        Require(required && required<=maximum && required<=std::numeric_limits<std::size_t>::max(),
-            "Native depth readback exceeds its actual target/request bound");
-        if(depthStaging.size>=required) {
-            Require(depthStaging.mapped,"Retained depth buffer lost its persistent mapping");
-            return;
-        }
-        Require(depthStaging.size<=maximum,"Retained depth buffer exceeds its current attachment bound");
-        const auto extra=std::min(depthStaging.size/2,maximum-depthStaging.size);
-        const auto capacity=std::max(required,depthStaging.size+extra);
-        VkNativeBuffer replacement;
-        try {
-            CreateBuffer(replacement,capacity,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,true);
-        } catch(...) {Destroy(replacement);throw;}
-        // Keep the preceding allocation intact until creation/mapping succeeds.
-        Destroy(depthStaging);depthStaging=replacement;
-    }
-    void CreateImage(VkNativeImage& output,std::uint32_t width,std::uint32_t height,VkFormat format,
-        VkImageUsageFlags usage,VkImageAspectFlags aspect,std::uint32_t levels=1,
-        VkSampleCountFlagBits imageSamples=VK_SAMPLE_COUNT_1_BIT)
-    {
-        VkImageCreateInfo create{};create.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        create.imageType=VK_IMAGE_TYPE_2D;create.format=format;create.extent={width,height,1};
-        create.mipLevels=levels;create.arrayLayers=1;create.samples=imageSamples;
-        create.tiling=VK_IMAGE_TILING_OPTIMAL;create.usage=usage;create.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-        vkRequired(vkCreateImage(device,&create,nullptr,&output.image),"vkCreateImage");
-        VkMemoryRequirements requirements{};vkGetImageMemoryRequirements(device,output.image,&requirements);
-        VkMemoryAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocation.allocationSize=requirements.size;
-        allocation.memoryTypeIndex=MemoryType(requirements.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        vkRequired(vkAllocateMemory(device,&allocation,nullptr,&output.memory),"vkAllocateMemory(image)");
-        vkRequired(vkBindImageMemory(device,output.image,output.memory,0),"vkBindImageMemory");
-        VkImageViewCreateInfo view{};view.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        view.image=output.image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=format;
-        view.subresourceRange={aspect,0,levels,0,1};
-        vkRequired(vkCreateImageView(device,&view,nullptr,&output.view),"vkCreateImageView");
-    }
-    void Barrier(VkImage image,VkImageLayout oldLayout,VkImageLayout newLayout,
-        VkAccessFlags sourceAccess,VkAccessFlags destinationAccess,
-        VkPipelineStageFlags sourceStage,VkPipelineStageFlags destinationStage,
-        VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT,std::uint32_t levels=1)
-    {
-        VkImageMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.oldLayout=oldLayout;barrier.newLayout=newLayout;barrier.srcAccessMask=sourceAccess;
-        barrier.dstAccessMask=destinationAccess;barrier.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=image;
-        barrier.subresourceRange={aspect,0,levels,0,1};
-        vkCmdPipelineBarrier(commands,sourceStage,destinationStage,0,0,nullptr,0,nullptr,1,&barrier);
-    }
-    void Destroy(VkDrawTexture& texture) noexcept
-    {
-        if(texture.image.view)++batchTextureGeneration;
-        if(texture.descriptor)(void)vkFreeDescriptorSets(device,descriptorPool,1,&texture.descriptor);
-        if(texture.sampler)vkDestroySampler(device,texture.sampler,nullptr);
-        if(texture.magnifiedSampler)vkDestroySampler(device,texture.magnifiedSampler,nullptr);
-        if(texture.uiSampler)vkDestroySampler(device,texture.uiSampler,nullptr);
-
-        Destroy(texture.image);texture={};
-    }
-    struct TextureUploadSlice {VkBuffer buffer{};VkDeviceSize offset{};};
-    TextureUploadSlice StageTexture(const std::vector<std::uint8_t>& pixels)
-    {
-        Require(!nativeSubmissionPending,"Texture staging reuse precedes its completed frame fence");
-        const auto bytes=static_cast<VkDeviceSize>(pixels.size());
-        Require(bytes!=0,"Texture staging payload is empty");
-        const auto alignment=std::max<VkDeviceSize>(4,properties.limits.optimalBufferCopyOffsetAlignment);
-        for(auto& page:textureUploadPages) {
-            const auto remainder=page.used%alignment;
-            const auto offset=page.used+(remainder ? alignment-remainder:0);
-            if(offset<=page.buffer.size && bytes<=page.buffer.size-offset) {
-                Require(page.buffer.mapped,"Retained texture upload page lost its mapping");
-                std::memcpy(static_cast<std::uint8_t*>(page.buffer.mapped)+offset,pixels.data(),pixels.size());
-                page.used=offset+bytes;page.lastFrame=completedFrameSerial;
-                return {page.buffer.buffer,offset};
-            }
-        }
-        TextureUploadPage page;
-        const auto capacity=std::max<VkDeviceSize>(4u*1024u*1024u,bytes);
-        try {
-            CreateBuffer(page.buffer,capacity,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,true);
-            textureUploadPages.push_back(page);
-        } catch(...) {Destroy(page.buffer);throw;}
-        ++statistics.textureStagingAllocations;
-        auto& retained=textureUploadPages.back();
-        std::memcpy(retained.buffer.mapped,pixels.data(),pixels.size());
-        retained.used=bytes;retained.lastFrame=completedFrameSerial;
-        return {retained.buffer.buffer,0};
-    }
-    void ClearFrameAllocations() noexcept
-    {
-        // Every caller has joined the actual previous fence (or device idle).
-        // Keep hot mapped pages; discard idle peaks after two seconds at60Hz.
-        for(auto it=textureUploadPages.begin();it!=textureUploadPages.end();) {
-            if(completedFrameSerial-it->lastFrame>120) {Destroy(it->buffer);it=textureUploadPages.erase(it);}
-            else {it->used=0;++it;}
-        }
-        depthReadbacks.clear();
-    }
-    std::uint32_t DepthPalette(const EcstasyDepthPalettePass& palette)
-    {
-        for(auto& cached:depthPaletteCache)
-            if(cached.source==&palette && cached.gathered==gatherSerial)return cached.offset;
-        auto* entry=&depthPaletteCache.front();
-        bool matched=false;
-        for(auto& cached:depthPaletteCache) {
-            if(cached.valid && cached.colors==palette.palette) {entry=&cached;matched=true;break;}
-            if(cached.gathered<entry->gathered)entry=&cached;
-        }
-        if(!matched) {
-            entry->colors=palette.palette;entry->valid=true;
-            for(std::size_t index=0;index<256;++index) {
-                const auto paletteColor=entry->colors[index];
-                entry->converted[index]={{static_cast<float>(paletteColor&255)/255.0f,
-                    static_cast<float>((paletteColor>>8)&255)/255.0f,static_cast<float>((paletteColor>>16)&255)/255.0f,
-                    static_cast<float>(paletteColor>>24)/128.0f}};
-            }
-        }
-        if(entry->gathered!=gatherSerial || !matched) {
-            Require(gatheredGlyphBounds.size()<=UINT32_MAX-256u,"Native palette table exceeds32-bit addressing");
-            entry->offset=static_cast<std::uint32_t>(gatheredGlyphBounds.size());
-            gatheredGlyphBounds.insert(gatheredGlyphBounds.end(),entry->converted.begin(),entry->converted.end());
-        }
-        entry->source=&palette;entry->gathered=gatherSerial;
-        return entry->offset;
-    }
-    void BeginGather()
-    {
-        if(++gatherSerial==0) {
-            for(auto& texture:textures)texture.validatedGather=0;
-            for(auto& palette:depthPaletteCache)palette.gathered=0;
-            ++gatherSerial;
-        }
-    }
-    void PublishGpuTime()
-    {
-        if(!timestampQueries || !querySubmission)return;
-        std::uint64_t ticks[2]{};
-        // This path follows the already-required submission fence. Never add
-        // WAIT_BIT or stall a current GPU frame merely to obtain diagnostics.
-        const auto result=vkGetQueryPoolResults(device,timestampQueries,0,2,sizeof(ticks),ticks,
-            sizeof(ticks[0]),VK_QUERY_RESULT_64_BIT);
-        if(result==VK_NOT_READY)return;
-        vkRequired(result,"vkGetQueryPoolResults(completed frame)");
-        const auto mask=timestampValidBits==64 ? UINT64_MAX:(std::uint64_t{1}<<timestampValidBits)-1u;
-        const auto elapsed=(ticks[1]-ticks[0])&mask;
-        statistics.gpuMilliseconds=static_cast<double>(elapsed)*properties.limits.timestampPeriod/1000000.0;
-        statistics.completedGpuFrame=querySubmission;
-        statistics.gpuTimeAvailable=elapsed!=0 && std::isfinite(statistics.gpuMilliseconds);
-    }
-    bool RetireUnusedTextures(const VkNativeFrameTextureReferences& frameTextures)
-    {
-        // Called only after the prior GPU fence and command-buffer reset.
-        // Residency follows the real loaded resource lifetime, rather than
-        // one frame's visibility. Alternate environment views revisit live
-        // textures; destroying them on every absent frame causes upload churn.
-        // Borrowed movie planes have no independent owner and are retired
-        // when absent. No expired TextureInfo pointer is dereferenced here.
-        const auto& referenced=frameTextures.Get();
-        const auto isReferenced=[&](const VkDrawTexture& texture) {
-            return NativeTextureReferenced(referenced,{texture.source,texture.repeatedPadding});
-        };
-        Require(referenced.size()<=4096,"Frame exceeds the Vulkan descriptor allocation capacity");
-        bool changed=false;
-        for(auto at=textures.begin();at!=textures.end();) {
-            if(isReferenced(*at)) {
-                at->lastReferencedFrame=completedFrameSerial;++at;
-            } else if(!at->OwnersAlive()) {Destroy(*at);at=textures.erase(at);changed=true;}
-            else ++at;
-        }
-        std::size_t missing=referenced.size();
-        for(const auto& texture:textures)if(isReferenced(texture))--missing;
-        // The existing native descriptor budget remains bounded. Only
-        // unreferenced images may be evicted, oldest use first; a frame's
-        // full actual resource set always fits before recording starts.
-        while(textures.size()+missing>4096) {
-            auto oldest=textures.end();
-            for(auto at=textures.begin();at!=textures.end();++at)
-                if(!isReferenced(*at) && (oldest==textures.end() ||
-                    at->lastReferencedFrame<oldest->lastReferencedFrame))oldest=at;
-            Require(oldest!=textures.end(),"Texture residency exceeds the actual frame budget");
-            Destroy(*oldest);textures.erase(oldest);changed=true;
-        }
-        if(changed) {
-            textureIndices.clear();textureIndices.reserve(textures.size());
-            for(std::size_t index=0;index<textures.size();++index)
-                textureIndices.emplace(VkNativeTextureKey{textures[index].source,textures[index].repeatedPadding},index);
-        }
-        return changed;
-    }
-    void Destroy(VkDrawTarget& target) noexcept
-    {
-        if(target.feedbackPool)vkDestroyDescriptorPool(device,target.feedbackPool,nullptr);
-        if(target.framebuffer)vkDestroyFramebuffer(device,target.framebuffer,nullptr);
-        if(target.descriptorPool)vkDestroyDescriptorPool(device,target.descriptorPool,nullptr);
-        if(target.sampler)vkDestroySampler(device,target.sampler,nullptr);
-        if(target.magnifiedSampler)vkDestroySampler(device,target.magnifiedSampler,nullptr);
-        if(target.reflectionSampleView)vkDestroyImageView(device,target.reflectionSampleView,nullptr);
-        if(target.previousReflectionSampleView)vkDestroyImageView(device,target.previousReflectionSampleView,nullptr);
-        Destroy(target.color);Destroy(target.depth);Destroy(target.previous);Destroy(target.feedback);target={};
-    }
-    void CreateSampledTarget(std::int32_t id,std::uint32_t width,std::uint32_t height);
-    void InitializeSampledTargets();
-    void CreateDepthSamplingPass();
-    void CreateFogDepth(bool direct);
-    void SetFogDepthReadable(bool readable);
-    void CopyFogDepth();
-    void CreateFocusTargets();
-    void BlurFocus(const VkDrawBatch& batch);
-    void CopyHistory(std::int32_t id,VkImage current,bool readableLayout);
-    void CreateFeedback(std::int32_t id,const VkDrawTexture* source);
-    void CopyFeedback(std::int32_t id);
-    void CreateSmaa();
-    void RenderSmaa();
-    void DestroySmaa() noexcept;
-    void RecordDepthTransfers(const std::vector<EcstasyDepthTransfer>& requests,
-        const std::array<double,2>& displayTranslation);
-    void PublishDepthTransfers();
-    EcstasyVulkanColorReadback ReadColorTarget(std::int32_t targetId);
-    void CloseTargets() noexcept
-    {
-        DestroySmaa();
-        // A resize retires the actual depth image. A request for that image
-        // cannot later be applied to a differently sized replacement.
-        preparedFrame.valid=false;
-        depthReadbacks.clear();Destroy(depthStaging);hasFrame=false;
-        nativeSubmissionPending=false;
-        for(auto& entry:renderedTargets)Destroy(entry.second);
-        renderedTargets.clear();
-        Destroy(fogDepth);fogSourceDescriptor=VK_NULL_HANDLE;
-        Destroy(focusSource);Destroy(focusBlur);
-        if (framebuffer)vkDestroyFramebuffer(device,framebuffer,nullptr);
-        framebuffer=VK_NULL_HANDLE;
-        if(postProcessFramebuffer)vkDestroyFramebuffer(device,postProcessFramebuffer,nullptr);
-        postProcessFramebuffer=VK_NULL_HANDLE;
-        if(depthSamplingFramebuffer)vkDestroyFramebuffer(device,depthSamplingFramebuffer,nullptr);
-        depthSamplingFramebuffer=VK_NULL_HANDLE;
-        Destroy(color);Destroy(depth);Destroy(multisampleColor);Destroy(multisampleDepth);
-        for (auto semaphore:presentationSemaphores)vkDestroySemaphore(device,semaphore,nullptr);
-        presentationSemaphores.clear();
-        if (swapchain)vkDestroySwapchainKHR(device,swapchain,nullptr);
-        swapchain=VK_NULL_HANDLE;swapImages.clear();
-    }
-    void Close() noexcept
-    {
-        if (device) {
-            (void)vkDeviceWaitIdle(device);
-            ClearFrameAllocations();
-            for(auto& page:textureUploadPages)Destroy(page.buffer);
-            textureUploadPages.clear();Destroy(vertices);Destroy(indices);Destroy(indirectCommands);
-            Destroy(residentVertices);Destroy(residentStaging);
-            Destroy(residentIndices);Destroy(residentIndexStaging);
-            Destroy(vertexStaging);Destroy(indexStaging);Destroy(glyphBounds);
-            for(auto& texture:textures)Destroy(texture);
-            textures.clear();CloseTargets();
-            for (const auto& pipeline:pipelines)vkDestroyPipeline(device,pipeline.second,nullptr);
-            pipelines.clear();lastPipeline=VK_NULL_HANDLE;
-            if(pipelineCache)vkDestroyPipelineCache(device,pipelineCache,nullptr);
-            if(timestampQueries)vkDestroyQueryPool(device,timestampQueries,nullptr);
-            if(vertexShader)vkDestroyShaderModule(device,vertexShader,nullptr);
-            if(fragmentShader)vkDestroyShaderModule(device,fragmentShader,nullptr);
-            if(screenLinearFragmentShader)vkDestroyShaderModule(device,screenLinearFragmentShader,nullptr);
-            if(batchVertexShader)vkDestroyShaderModule(device,batchVertexShader,nullptr);
-            if(batchFragmentShader)vkDestroyShaderModule(device,batchFragmentShader,nullptr);
-            if(particleVertexShader)vkDestroyShaderModule(device,particleVertexShader,nullptr);
-            for(const auto& page:texturePages)if(page.pool)vkDestroyDescriptorPool(device,page.pool,nullptr);
-            if(batchTextureLayout)vkDestroyDescriptorSetLayout(device,batchTextureLayout,nullptr);
-            if(pipelineLayout)vkDestroyPipelineLayout(device,pipelineLayout,nullptr);
-            if(descriptorPool)vkDestroyDescriptorPool(device,descriptorPool,nullptr);
-            if(descriptorLayout)vkDestroyDescriptorSetLayout(device,descriptorLayout,nullptr);
-            if(frameDescriptorPool)vkDestroyDescriptorPool(device,frameDescriptorPool,nullptr);
-            if(frameDescriptorLayout)vkDestroyDescriptorSetLayout(device,frameDescriptorLayout,nullptr);
-            if(renderPass)vkDestroyRenderPass(device,renderPass,nullptr);
-            if(auxiliaryRenderPass)vkDestroyRenderPass(device,auxiliaryRenderPass,nullptr);
-            if(resumeRenderPass)vkDestroyRenderPass(device,resumeRenderPass,nullptr);
-            if(preserveRenderPass)vkDestroyRenderPass(device,preserveRenderPass,nullptr);
-            if(postProcessRenderPass)vkDestroyRenderPass(device,postProcessRenderPass,nullptr);
-            if(focusBlurRenderPass)vkDestroyRenderPass(device,focusBlurRenderPass,nullptr);
-            if(multisampleRenderPass)vkDestroyRenderPass(device,multisampleRenderPass,nullptr);
-            if(resumeMultisampleRenderPass)vkDestroyRenderPass(device,resumeMultisampleRenderPass,nullptr);
-            if(depthSamplingRenderPass)vkDestroyRenderPass(device,depthSamplingRenderPass,nullptr);
-            if(fence)vkDestroyFence(device,fence,nullptr);
-            for(auto& lane:recordingLanes)if(lane.pool)vkDestroyCommandPool(device,lane.pool,nullptr);
-            recordingLanes.clear();
-            if(commandPool)vkDestroyCommandPool(device,commandPool,nullptr);
-            if(acquired)vkDestroySemaphore(device,acquired,nullptr);
-            vkDestroyDevice(device,nullptr);device=VK_NULL_HANDLE;
-        }
-        if(surface)vkDestroySurfaceKHR(instance,surface,nullptr);
-        surface=VK_NULL_HANDLE;
-        if(instance)vkDestroyInstance(instance,nullptr);
-        instance=VK_NULL_HANDLE;
-    }
-    void Initialize();
-    void CreateTargets();
-    VkPipeline Pipeline(const VkDrawBatch& batch,bool samplingDepth=false);
-    void UploadTexture(const TextureInfo& texture,std::size_t index,bool repeatedPadding);
-    void DecodeUploadsBeforeFence(const VkNativeFrameTextureReferences& frameTextures);
-    // Reused across frames. Input commands belong to the sealed source frame;
-    // workers only read that frame and write disjoint completed vertex slots.
-    std::vector<VkSolidStripJob> nativeStripJobs;
-    VkNativeFrameShading nativeFrameShading;
-    std::vector<VkNativeStripWorkRange> nativeWorkRanges;
-    void Gather(const EcstasyFrame& frame,
-        std::vector<VkVertex>& output,std::vector<std::uint32_t>& elementIndices,
-        std::vector<VkDrawBatch>& batches);
-    EcstasyNativeMirrorPresentation MirrorPresentation(const EcstasyFrame& frame) const;
-    bool CanGatherBeforeCompletion(const EcstasyFrame& frame,
-        const EcstasyNativeMirrorPresentation& mirror,const VkNativeFrameTextureReferences& frameTextures);
-    bool PlanDraws();
-    void BeginRecordedCommands();
-    void RecordPresentTransfer(std::uint32_t swapIndex);
-    void SubmitRecordedCommands(std::uint32_t swapIndex);
-    void PresentSwapchainImage(std::uint32_t swapIndex);
-    std::uint32_t AddBatchTexture(std::uint32_t page,std::size_t texture);
-    void UploadBatchTextures();
-    void PrepareDrawPipelines(const VkFogDepthPlan& mainFogPlan);
-    std::vector<VkNativeTextureKey> gatheredTextureKeys;
-    void RemapGatheredTextures(std::vector<VkDrawBatch>& batches) const;
-    bool Render(EcstasyFrame* frame);
-};
-
-namespace {
-std::uint32_t vulkanInstanceVersion()
+std::uint32_t vulkanInstanceVersion(bool generatedCommands=false)
 {
     std::uint32_t loaderVersion=VK_API_VERSION_1_0;
     const auto instanceVersion=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
         vkGetInstanceProcAddr(VK_NULL_HANDLE,"vkEnumerateInstanceVersion"));
     if(instanceVersion)vkRequired(instanceVersion(&loaderVersion),"vkEnumerateInstanceVersion");
     Require(loaderVersion>=VK_API_VERSION_1_1,"The native renderer requires Vulkan 1.1 or newer");
-    return std::min(loaderVersion,VK_API_VERSION_1_2);
+    return std::min(loaderVersion,generatedCommands ? VK_API_VERSION_1_3:VK_API_VERSION_1_2);
 }
 
 VkInstance createVulkanInstance(std::uint32_t apiVersion,const std::vector<const char*>& extensions)
@@ -9440,6 +4138,61 @@ std::string vulkanAdapterId(VkPhysicalDevice device)
     }
     return key;
 }
+
+NativePcieLink vulkanPcieLink(VkPhysicalDevice device,std::uint32_t vendor) noexcept
+{
+    NativePcieLink result;
+#ifdef _WIN32
+    // Optional read-only driver query. No NVML import/deployment requirement;
+    // absent APIs, Wine and unsupported adapters retain the ordinary path.
+    if(vendor!=0x10de)return result;
+    try {
+        std::uint32_t count{};
+        if(vkEnumerateDeviceExtensionProperties(device,nullptr,&count,nullptr)!=VK_SUCCESS)return result;
+        std::vector<VkExtensionProperties> extensions(count);
+        if(vkEnumerateDeviceExtensionProperties(device,nullptr,&count,extensions.data())!=VK_SUCCESS)return result;
+        if(std::none_of(extensions.begin(),extensions.end(),[](const auto& extension) {
+            return std::strcmp(extension.extensionName,VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)==0;
+        }))return result;
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci{};pci.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 properties{};properties.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext=&pci;vkGetPhysicalDeviceProperties2(device,&properties);
+        char bus[32]{};std::snprintf(bus,sizeof(bus),"%08x:%02x:%02x.%x",pci.pciDomain,pci.pciBus,pci.pciDevice,pci.pciFunction);
+        static std::mutex mutex;
+        static std::map<std::string,NativePcieLink> cache;
+        const std::lock_guard<std::mutex> lock(mutex);
+        if(const auto found=cache.find(bus);found!=cache.end())return found->second;
+        struct DriverLibrary {
+            HMODULE module=LoadLibraryExW(L"nvml.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+            using Status=int(__cdecl*)();
+            Status shutdown{};bool initialized{};
+            ~DriverLibrary(){if(initialized)shutdown();if(module)FreeLibrary(module);}
+        } library;
+        if(library.module) {
+            using Device=void*;
+            using Find=int(__cdecl*)(const char*,Device*);
+            using Query=int(__cdecl*)(Device,unsigned*);
+            const auto init=reinterpret_cast<DriverLibrary::Status>(GetProcAddress(library.module,"nvmlInit_v2"));
+            library.shutdown=reinterpret_cast<DriverLibrary::Status>(GetProcAddress(library.module,"nvmlShutdown"));
+            const auto find=reinterpret_cast<Find>(GetProcAddress(library.module,"nvmlDeviceGetHandleByPciBusId_v2"));
+            const auto generation=reinterpret_cast<Query>(GetProcAddress(library.module,"nvmlDeviceGetCurrPcieLinkGeneration"));
+            const auto width=reinterpret_cast<Query>(GetProcAddress(library.module,"nvmlDeviceGetCurrPcieLinkWidth"));
+            const auto maximumGeneration=reinterpret_cast<Query>(GetProcAddress(library.module,"nvmlDeviceGetMaxPcieLinkGeneration"));
+            const auto maximumWidth=reinterpret_cast<Query>(GetProcAddress(library.module,"nvmlDeviceGetMaxPcieLinkWidth"));
+            if(init && library.shutdown && find && generation && width && maximumGeneration && maximumWidth && init()==0) {
+                library.initialized=true;Device target{};
+                result.known=find(bus,&target)==0 && generation(target,&result.generation)==0 &&
+                    width(target,&result.width)==0 && maximumGeneration(target,&result.maximumGeneration)==0 &&
+                    maximumWidth(target,&result.maximumWidth)==0;
+            }
+        }
+        cache.emplace(bus,result);
+    }catch(...) {return {};}
+#else
+    (void)device;(void)vendor;
+#endif
+    return result;
+}
 }
 
 std::vector<EcstasyVulkanAdapter> ecstasyVulkanAdapters()
@@ -9481,6 +4234,61 @@ std::vector<EcstasyVulkanAdapter> ecstasyVulkanAdapters()
     return adapters;
 }
 
+static std::filesystem::path PipelineCachePath(const VkPhysicalDeviceProperties& properties)
+{
+#ifdef _WIN32
+    wchar_t directory[32768];const auto count=GetEnvironmentVariableW(L"LOCALAPPDATA",directory,32768);
+    if(!count || count>=32768)return {};
+    char name[160]{};const auto prefix=std::snprintf(name,sizeof(name),"%08x-%08x-%08x-",
+        properties.vendorID,properties.deviceID,properties.driverVersion);
+    for(unsigned i=0;i<VK_UUID_SIZE;++i)std::snprintf(name+prefix+i*2,3,"%02x",properties.pipelineCacheUUID[i]);
+    return std::filesystem::path(directory)/L"NFSHP2"/L"Cache"/L"Vulkan"/(std::string(name)+".bin");
+#else
+    return {};
+#endif
+}
+
+static std::vector<std::uint8_t> ReadPipelineCache(const VkPhysicalDeviceProperties& properties)
+{
+    try {
+        const auto path=PipelineCachePath(properties);if(path.empty())return {};
+        std::ifstream file(path,std::ios::binary|std::ios::ate);if(!file)return {};
+        const auto size=file.tellg();if(size<32 || size>64*1024*1024)return {};
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));file.seekg(0);
+        if(!file.read(reinterpret_cast<char*>(bytes.data()),size))return {};
+        if(ReadU32(bytes.data())<32 || ReadU32(bytes.data())>bytes.size() ||
+            ReadU32(bytes.data()+4)!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+            ReadU32(bytes.data()+8)!=properties.vendorID || ReadU32(bytes.data()+12)!=properties.deviceID ||
+            std::memcmp(bytes.data()+16,properties.pipelineCacheUUID,VK_UUID_SIZE)!=0)return {};
+        platform::RecordSessionEvent("renderer.pipeline_cache","Loaded validated driver cache");
+        return bytes;
+    } catch(...) {return {};}
+}
+
+void EcstasyVulkanDevice::Storage::SavePipelineCache() noexcept
+{
+    // Save after queue/compiler retirement, never perform filesystem IO in
+    // the frame path. A missing/read-only cache cannot prevent the game exit.
+    try {
+        if(!pipelineCache || pipelines.empty())return;
+        const auto path=PipelineCachePath(properties);if(path.empty())return;
+        std::size_t size{};if(vkGetPipelineCacheData(device,pipelineCache,&size,nullptr)!=VK_SUCCESS ||
+            size<32 || size>64*1024*1024)return;
+        std::vector<std::uint8_t> bytes(size);
+        if(vkGetPipelineCacheData(device,pipelineCache,&size,bytes.data())!=VK_SUCCESS)return;
+        std::filesystem::create_directories(path.parent_path());
+#ifdef _WIN32
+        const auto temporary=std::filesystem::path(path.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".tmp");
+        {std::ofstream out(temporary,std::ios::binary|std::ios::trunc);
+            if(!out.write(reinterpret_cast<const char*>(bytes.data()),size))return;
+            out.close();if(!out)return;}
+        if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            std::error_code error;std::filesystem::remove(temporary,error);
+        }
+#endif
+    } catch(...) {}
+}
+
 void EcstasyVulkanDevice::Storage::Initialize()
 {
     Require(options.width && options.height && options.logicalWidth && options.logicalHeight,"Vulkan target dimensions must be positive");
@@ -9494,16 +4302,31 @@ void EcstasyVulkanDevice::Storage::Initialize()
     case EcstasyAntialiasing::Msaa8:samples=VK_SAMPLE_COUNT_8_BIT;break;
     default:throw std::runtime_error("Unknown native antialiasing mode");
     }
-    const auto apiVersion=vulkanInstanceVersion();
+    const auto apiVersion=vulkanInstanceVersion(options.deviceGeneratedCommands);
     std::vector<const char*> extensions;
+    bool surfaceMaintenance=false;
     if (options.nativeWindow) {
 #ifdef _WIN32
         Require(options.nativeInstance,"A Win32 Vulkan surface requires its real HINSTANCE");
         extensions={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+        if(options.presentationFenceSync) {
+            std::uint32_t count{};
+            vkRequired(vkEnumerateInstanceExtensionProperties(nullptr,&count,nullptr),"vkEnumerateInstanceExtensionProperties");
+            std::vector<VkExtensionProperties> available(count);
+            vkRequired(vkEnumerateInstanceExtensionProperties(nullptr,&count,available.data()),"vkEnumerateInstanceExtensionProperties");
+            const auto has=[&](const char* name) {return std::any_of(available.begin(),available.end(),
+                [&](const auto& value){return std::strcmp(value.extensionName,name)==0;});};
+            surfaceMaintenance=has(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) && has(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            if(surfaceMaintenance) {
+                extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+                extensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+            }
+        }
 #else
         throw std::runtime_error("This Vulkan build has no native window surface for this platform");
 #endif
     }
+    surfaceModeCapabilities=surfaceMaintenance;
     instance=createVulkanInstance(apiVersion,extensions);
 #ifdef _WIN32
     if(options.nativeWindow) {
@@ -9544,7 +4367,8 @@ void EcstasyVulkanDevice::Storage::Initialize()
     for(std::uint32_t heap=0;heap<memoryProperties.memoryHeapCount;++heap)
         if(memoryProperties.memoryHeaps[heap].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             geometryHeap=std::max(geometryHeap,memoryProperties.memoryHeaps[heap].size);
-    const auto geometryBudget=std::min<VkDeviceSize>(64u*1024u*1024u,geometryHeap/64u);
+    auto geometryBudget=std::min<VkDeviceSize>(64u*1024u*1024u,geometryHeap/64u);
+    if(options.residentGeometryByteLimit)geometryBudget=std::min<VkDeviceSize>(geometryBudget,options.residentGeometryByteLimit);
     residentGeometry.Configure(static_cast<std::size_t>(geometryBudget/VkResidentGeometryCache::SlotBytes));
     // Keep single-strip ranges alongside their resident geometry slots.
     // The merged ranges use the remainder of the same index memory budget.
@@ -9564,6 +4388,23 @@ void EcstasyVulkanDevice::Storage::Initialize()
     if(geometryMemory==GeometryMemory::HostCoherent &&
         properties.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
         geometryMemory=GeometryMemory::StagedDeviceLocal;
+    pcieLink=vulkanPcieLink(physical,properties.vendorID);
+    const bool transferUploads=options.transferUploadReference || pcieLink.Narrow();
+    if(transferUploads && properties.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        geometryMemory=GeometryMemory::StagedDeviceLocal;
+    // Shader transforms/materials and MDI commands are read repeatedly by
+    // the GPU. HOST_VISIBLE alone selected system RAM on discrete adapters,
+    // even when resident vertices themselves were already device-local.
+    // Stream these compact tables once, then read them entirely in VRAM.
+    const bool referenceHost=options.drawDataMemory==EcstasyDrawDataMemory::HostReference;
+    const bool referenceStaging=options.drawDataMemory==EcstasyDrawDataMemory::StagedReference;
+    Require(referenceHost || referenceStaging || options.drawDataMemory==EcstasyDrawDataMemory::Automatic,
+        "Unknown native draw-data memory policy");
+    stagedDrawData=referenceStaging || (!referenceHost && geometryMemory==GeometryMemory::StagedDeviceLocal);
+    deltaDrawUploads=transferUploads && stagedDrawData;
+    drawDataMemoryFlags=stagedDrawData?VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:
+        (!referenceHost && geometryMemory==GeometryMemory::LocalCoherent)?coherentLocal:
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     char adapterDetails[384]{};
     const auto* memoryMode=geometryMemory==GeometryMemory::LocalCoherent ? "local-coherent":
         geometryMemory==GeometryMemory::StagedDeviceLocal ? "staged-device-local":"host-coherent";
@@ -9574,6 +4415,11 @@ void EcstasyVulkanDevice::Storage::Initialize()
         VK_VERSION_MINOR(properties.apiVersion),VK_VERSION_PATCH(properties.apiVersion),memoryMode,adapterId.c_str(),
         options.adapterId.empty() ? "automatic":"explicit");
     platform::RecordSessionEvent("renderer.adapter",adapterDetails);
+    char linkDetail[224]{};
+    std::snprintf(linkDetail,sizeof(linkDetail),"known=%u generation=%u lanes=%u maximum_generation=%u maximum_lanes=%u transfer_uploads=%u delta_tables=%u",
+        pcieLink.known?1u:0u,pcieLink.generation,pcieLink.width,pcieLink.maximumGeneration,pcieLink.maximumWidth,
+        transferUploads?1u:0u,deltaDrawUploads?1u:0u);
+    platform::RecordSessionEvent("renderer.pcie",linkDetail);
     // A sample count must work for both physical attachment formats, not
     // merely appear in the device's general color-limit mask.
     const auto imageProperties=reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
@@ -9670,12 +4516,109 @@ void EcstasyVulkanDevice::Storage::Initialize()
             }
         }
     }
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT presentFeatures{};
+    presentFeatures.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+    if(surfaceMaintenance) {
+        std::uint32_t count{};
+        vkRequired(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr),"vkEnumerateDeviceExtensionProperties(present)");
+        std::vector<VkExtensionProperties> available(count);
+        vkRequired(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,available.data()),"vkEnumerateDeviceExtensionProperties(present)");
+        if(std::any_of(available.begin(),available.end(),[](const auto& value) {
+            return std::strcmp(value.extensionName,VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)==0;})) {
+            VkPhysicalDeviceFeatures2 features{};features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features.pNext=&presentFeatures;vkGetPhysicalDeviceFeatures2(physical,&features);
+            if(presentFeatures.swapchainMaintenance1) {
+                deviceExtensions.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+                presentFeatures.pNext=const_cast<void*>(deviceCreate.pNext);deviceCreate.pNext=&presentFeatures;
+                presentFenceSync=true;
+            }
+        }
+    }
+    const auto* originalFeatureChain=deviceCreate.pNext;
+    VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT generatedFeatures{};
+    generatedFeatures.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT;
+    VkPhysicalDeviceBufferDeviceAddressFeatures addressFeatures{};
+    addressFeatures.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenanceFeatures{};
+    maintenanceFeatures.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    if(options.deviceGeneratedCommands && nativeMultiDraw && batchTextureCapacity>=64 &&
+        std::min(apiVersion,properties.apiVersion)>=VK_API_VERSION_1_3) {
+        std::uint32_t count{};
+        vkRequired(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr),"vkEnumerateDeviceExtensionProperties(generated)");
+        std::vector<VkExtensionProperties> available(count);
+        vkRequired(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,available.data()),"vkEnumerateDeviceExtensionProperties(generated)");
+        const auto has=[&](const char* name) {return std::any_of(available.begin(),available.end(),
+            [&](const auto& value){return std::strcmp(value.extensionName,name)==0;});};
+        if(has(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && has(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+            generatedFeatures.pNext=&addressFeatures;addressFeatures.pNext=&maintenanceFeatures;
+            VkPhysicalDeviceFeatures2 features{};features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features.pNext=&generatedFeatures;vkGetPhysicalDeviceFeatures2(physical,&features);
+            generatedProperties.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 all{};all.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            all.pNext=&generatedProperties;vkGetPhysicalDeviceProperties2(physical,&all);
+            constexpr auto stages=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
+            nativeGeneratedCommands=generatedFeatures.deviceGeneratedCommands && addressFeatures.bufferDeviceAddress &&
+                maintenanceFeatures.maintenance5 && generatedProperties.deviceGeneratedCommandsMultiDrawIndirectCount &&
+                (generatedProperties.supportedIndirectCommandsShaderStagesPipelineBinding&stages)==stages &&
+                generatedProperties.maxIndirectPipelineCount>=32 && generatedProperties.maxIndirectCommandsTokenCount>=3 &&
+                generatedProperties.maxIndirectCommandsTokenOffset>=8 &&
+                generatedProperties.maxIndirectCommandsIndirectStride>=sizeof(GeneratedSequence);
+            if(nativeGeneratedCommands) {
+                generatedFeatures.dynamicGeneratedPipelineLayout=VK_FALSE;
+                addressFeatures.bufferDeviceAddressCaptureReplay=addressFeatures.bufferDeviceAddressMultiDevice=VK_FALSE;
+                maintenanceFeatures.pNext=const_cast<void*>(deviceCreate.pNext);deviceCreate.pNext=&generatedFeatures;
+                deviceExtensions.push_back(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
+                deviceExtensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+            }
+        }
+    }
     deviceCreate.pEnabledFeatures=&enabled;
     deviceCreate.enabledExtensionCount=static_cast<std::uint32_t>(deviceExtensions.size());
     deviceCreate.ppEnabledExtensionNames=deviceExtensions.data();
-    vkRequired(vkCreateDevice(physical,&deviceCreate,nullptr,&device),"vkCreateDevice");vkGetDeviceQueue(device,queueFamily,0,&queue);
+    auto createResult=vkCreateDevice(physical,&deviceCreate,nullptr,&device);
+    if(nativeGeneratedCommands && (createResult==VK_ERROR_EXTENSION_NOT_PRESENT || createResult==VK_ERROR_FEATURE_NOT_PRESENT)) {
+        // Older translation layers may enumerate a driver extension they
+        // cannot create. Keep the already supported renderer in that case.
+        nativeGeneratedCommands=false;deviceCreate.pNext=originalFeatureChain;
+        deviceExtensions.erase(std::remove_if(deviceExtensions.begin(),deviceExtensions.end(),[](const char* name) {
+            return std::strcmp(name,VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME)==0 ||
+                std::strcmp(name,VK_KHR_MAINTENANCE_5_EXTENSION_NAME)==0;}),deviceExtensions.end());
+        deviceCreate.enabledExtensionCount=static_cast<std::uint32_t>(deviceExtensions.size());
+        deviceCreate.ppEnabledExtensionNames=deviceExtensions.data();
+        platform::RecordSessionEvent("renderer.gpu_commands.fallback","Device creation rejected optional generated commands");
+        createResult=vkCreateDevice(physical,&deviceCreate,nullptr,&device);
+    }
+    vkRequired(createResult,"vkCreateDevice");vkGetDeviceQueue(device,queueFamily,0,&queue);
+    if(nativeGeneratedCommands) {
+        getBufferAddress=reinterpret_cast<PFN_vkGetBufferDeviceAddress>(vkGetDeviceProcAddr(device,"vkGetBufferDeviceAddress"));
+        createGeneratedLayout=reinterpret_cast<PFN_vkCreateIndirectCommandsLayoutEXT>(vkGetDeviceProcAddr(device,"vkCreateIndirectCommandsLayoutEXT"));
+        destroyGeneratedLayout=reinterpret_cast<PFN_vkDestroyIndirectCommandsLayoutEXT>(vkGetDeviceProcAddr(device,"vkDestroyIndirectCommandsLayoutEXT"));
+        createGeneratedSet=reinterpret_cast<PFN_vkCreateIndirectExecutionSetEXT>(vkGetDeviceProcAddr(device,"vkCreateIndirectExecutionSetEXT"));
+        destroyGeneratedSet=reinterpret_cast<PFN_vkDestroyIndirectExecutionSetEXT>(vkGetDeviceProcAddr(device,"vkDestroyIndirectExecutionSetEXT"));
+        updateGeneratedSet=reinterpret_cast<PFN_vkUpdateIndirectExecutionSetPipelineEXT>(vkGetDeviceProcAddr(device,"vkUpdateIndirectExecutionSetPipelineEXT"));
+        generatedMemoryRequirements=reinterpret_cast<PFN_vkGetGeneratedCommandsMemoryRequirementsEXT>(vkGetDeviceProcAddr(device,"vkGetGeneratedCommandsMemoryRequirementsEXT"));
+        executeGeneratedCommands=reinterpret_cast<PFN_vkCmdExecuteGeneratedCommandsEXT>(vkGetDeviceProcAddr(device,"vkCmdExecuteGeneratedCommandsEXT"));
+        preprocessGeneratedCommands=reinterpret_cast<PFN_vkCmdPreprocessGeneratedCommandsEXT>(vkGetDeviceProcAddr(device,"vkCmdPreprocessGeneratedCommandsEXT"));
+        if(!(getBufferAddress && createGeneratedLayout && destroyGeneratedLayout && createGeneratedSet && destroyGeneratedSet &&
+            updateGeneratedSet && generatedMemoryRequirements && executeGeneratedCommands && preprocessGeneratedCommands)) {
+            nativeGeneratedCommands=false;
+            platform::RecordSessionEvent("renderer.gpu_commands.fallback","Optional generated-command entry points are incomplete");
+        }
+    }
+    char generatedDetail[192]{};std::snprintf(generatedDetail,sizeof(generatedDetail),
+        "enabled=%u max_pipelines=%u max_sequences=%u count_token=%u",nativeGeneratedCommands?1u:0u,
+        generatedProperties.maxIndirectPipelineCount,generatedProperties.maxIndirectSequenceCount,
+        generatedProperties.deviceGeneratedCommandsMultiDrawIndirectCount);
+    platform::RecordSessionEvent("renderer.gpu_commands",generatedDetail);
     VkPipelineCacheCreateInfo cacheCreate{};cacheCreate.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-    vkRequired(vkCreatePipelineCache(device,&cacheCreate,nullptr,&pipelineCache),"vkCreatePipelineCache");
+    const auto cachedPipelineBytes=ReadPipelineCache(properties);
+    cacheCreate.initialDataSize=cachedPipelineBytes.size();cacheCreate.pInitialData=cachedPipelineBytes.data();
+    auto cacheResult=vkCreatePipelineCache(device,&cacheCreate,nullptr,&pipelineCache);
+    if(cacheResult!=VK_SUCCESS && !cachedPipelineBytes.empty()) {
+        cacheCreate.initialDataSize=0;cacheCreate.pInitialData=nullptr;
+        cacheResult=vkCreatePipelineCache(device,&cacheCreate,nullptr,&pipelineCache);
+    }
+    vkRequired(cacheResult,"vkCreatePipelineCache");
     if(timestampValidBits && timestampValidBits<=64 && properties.limits.timestampPeriod>0.0f) {
         VkQueryPoolCreateInfo queries{};queries.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         queries.queryType=VK_QUERY_TYPE_TIMESTAMP;queries.queryCount=2;
@@ -9690,10 +4633,6 @@ void EcstasyVulkanDevice::Storage::Initialize()
     vkRequired(vkAllocateCommandBuffers(device,&commandAllocation,&commands),"vkAllocateCommandBuffers");
     VkFenceCreateInfo fenceCreate{};fenceCreate.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;fenceCreate.flags=VK_FENCE_CREATE_SIGNALED_BIT;
     vkRequired(vkCreateFence(device,&fenceCreate,nullptr,&fence),"vkCreateFence");
-    VkSemaphoreCreateInfo semaphore{};semaphore.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (surface) {
-        vkRequired(vkCreateSemaphore(device,&semaphore,nullptr,&acquired),"vkCreateSemaphore(acquire)");
-    }
     VkAttachmentDescription attachments[2]{};
     attachments[0].format=VK_FORMAT_R8G8B8A8_UNORM;attachments[0].samples=VK_SAMPLE_COUNT_1_BIT;
     attachments[0].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;attachments[0].storeOp=VK_ATTACHMENT_STORE_OP_STORE;
@@ -9884,10 +4823,27 @@ void EcstasyVulkanDevice::Storage::Initialize()
     pipelineCreate.setLayoutCount=batchTextureLayout ? 3u:2u;
     pipelineCreate.pSetLayouts=layouts;pipelineCreate.pushConstantRangeCount=1;pipelineCreate.pPushConstantRanges=&push;
     vkRequired(vkCreatePipelineLayout(device,&pipelineCreate,nullptr,&pipelineLayout),"vkCreatePipelineLayout");
+    {
+        VkDescriptorSetLayoutBinding trackBindings[4]{};
+        for(std::uint32_t index=0;index<4;++index)trackBindings[index]={index,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+        VkDescriptorSetLayoutCreateInfo trackLayoutCreate{};trackLayoutCreate.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        trackLayoutCreate.bindingCount=4;trackLayoutCreate.pBindings=trackBindings;
+        vkRequired(vkCreateDescriptorSetLayout(device,&trackLayoutCreate,nullptr,&trackDescriptorLayout),"vkCreateDescriptorSetLayout(PC track)");
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,32768};
+        VkDescriptorPoolCreateInfo trackPoolCreate{};trackPoolCreate.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        trackPoolCreate.maxSets=8192;trackPoolCreate.poolSizeCount=1;trackPoolCreate.pPoolSizes=&size;
+        vkRequired(vkCreateDescriptorPool(device,&trackPoolCreate,nullptr,&trackDescriptorPool),"vkCreateDescriptorPool(PC track)");
+        push.size=sizeof(VkTrackDrawPush);Require(properties.limits.maxPushConstantsSize>=push.size,"Source track fog push exceeds physical device range");
+        pipelineCreate.setLayoutCount=1;pipelineCreate.pSetLayouts=&trackDescriptorLayout;
+        vkRequired(vkCreatePipelineLayout(device,&pipelineCreate,nullptr,&trackPipelineLayout),"vkCreatePipelineLayout(PC track)");
+    }
+
     auto shader=[&](const std::uint32_t* words,std::size_t bytes,VkShaderModule& result) {
         VkShaderModuleCreateInfo module{};module.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;module.codeSize=bytes;module.pCode=words;
         vkRequired(vkCreateShaderModule(device,&module,nullptr,&result),"vkCreateShaderModule");
     };
+    shader(vulkanTrackVertexSPIRV,sizeof(vulkanTrackVertexSPIRV),trackVertexShader);
+    shader(vulkanTrackFragmentSPIRV,sizeof(vulkanTrackFragmentSPIRV),trackFragmentShader);
     shader(vulkanVertexSPIRV,sizeof(vulkanVertexSPIRV),vertexShader);
     shader(vulkanParticleVertexSPIRV,sizeof(vulkanParticleVertexSPIRV),particleVertexShader);
     shader(vulkanFragmentSPIRV,sizeof(vulkanFragmentSPIRV),fragmentShader);
@@ -9900,7 +4856,17 @@ void EcstasyVulkanDevice::Storage::Initialize()
     std::snprintf(batchDetail,sizeof(batchDetail),"multi_draw=%u textures_per_table=%u",
         nativeMultiDraw?1u:0u,batchTextureCapacity);
     platform::RecordSessionEvent("renderer.material_batching",batchDetail);
+    bool windowOwner=false;
+#ifdef _WIN32
+    windowOwner=options.nativeWindow && options.presentationOnWindowThread &&
+        GetWindowThreadProcessId(static_cast<HWND>(options.nativeWindow),nullptr)==GetCurrentThreadId();
+#endif
+    queueDispatch=std::make_unique<VkNativeQueueDispatch>(device,queue,queueFamily,options.nativeWindow!=nullptr,presentFenceSync,windowOwner);
     CreateTargets();
+    char queueDetail[320]{};
+    std::snprintf(queueDetail,sizeof(queueDetail),"dedicated=%u full_wsi_owner=1 max_outstanding=2 accepted_present_counter=1 cached_present_gpu_submit=0 spsc_mailbox=%u present_fence_sync=%u retire_group=64 queue_on_window_thread=%u acquire_host_fences=1 acquire_policy=current_image_ready",
+        windowOwner?0u:1u,windowOwner?0u:1u,presentFenceSync?1u:0u,windowOwner?1u:0u);
+    platform::RecordSessionEvent("renderer.queue_owner",queueDetail);
 }
 
 void EcstasyVulkanDevice::Storage::CreateTargets()
@@ -9931,22 +4897,42 @@ void EcstasyVulkanDevice::Storage::CreateTargets()
         const VkCompositeAlphaFlagBitsKHR alphas[]={VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
             VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR};
         for(auto alpha:alphas)if(capabilities.supportedCompositeAlpha&alpha) {create.compositeAlpha=alpha;break;}
-        create.presentMode=VK_PRESENT_MODE_FIFO_KHR;create.clipped=VK_TRUE;
+        // Per-image content is retained across expose/occlusion. Do not allow
+        // WSI to discard hidden pixels which a later cached present needs.
+        create.presentMode=VK_PRESENT_MODE_FIFO_KHR;create.clipped=VK_FALSE;
         if(!options.vsync) {
             std::uint32_t modesCount{};
             vkRequired(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&modesCount,nullptr),"vkGetPhysicalDeviceSurfacePresentModesKHR");
             std::vector<VkPresentModeKHR> modes(modesCount);
             vkRequired(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&modesCount,modes.data()),"vkGetPhysicalDeviceSurfacePresentModesKHR");
-            if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_IMMEDIATE_KHR)!=modes.end())create.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
+            if(options.preferMailboxPresentation && std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_MAILBOX_KHR)!=modes.end())create.presentMode=VK_PRESENT_MODE_MAILBOX_KHR;
+            else if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_IMMEDIATE_KHR)!=modes.end())create.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
             else if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_MAILBOX_KHR)!=modes.end())create.presentMode=VK_PRESENT_MODE_MAILBOX_KHR;
             else throw std::runtime_error("This surface supports only synchronized FIFO presentation");
         }
+        std::uint32_t selectedMinimum=capabilities.minImageCount;
+        if(surfaceModeCapabilities) {
+            VkSurfacePresentModeEXT mode{};mode.sType=VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT;mode.presentMode=create.presentMode;
+            VkPhysicalDeviceSurfaceInfo2KHR info{};info.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+            info.surface=surface;info.pNext=&mode;
+            VkSurfaceCapabilities2KHR limits{};limits.sType=VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+            const auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                vkGetInstanceProcAddr(instance,"vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+            Require(query,"Surface-mode capability query is unavailable");
+            vkRequired(query(physical,&info,&limits),"vkGetPhysicalDeviceSurfaceCapabilities2KHR(present mode)");
+            selectedMinimum=std::max(selectedMinimum,limits.surfaceCapabilities.minImageCount);
+            images=selectedMinimum+1;
+            if(capabilities.maxImageCount)images=std::min(images,capabilities.maxImageCount);
+            if(limits.surfaceCapabilities.maxImageCount)images=std::min(images,limits.surfaceCapabilities.maxImageCount);
+            create.minImageCount=images;
+        }
         vkRequired(vkCreateSwapchainKHR(device,&create,nullptr,&swapchain),"vkCreateSwapchainKHR");swapFormat=selected.format;
+        nativePresentMode=create.presentMode;
+        char modeDetail[160]{};
+        std::snprintf(modeDetail,sizeof(modeDetail),"selected=%u vsync=%u prefer_mailbox=%u images_requested=%u mode_min_images=%u",static_cast<unsigned>(nativePresentMode),options.vsync?1u:0u,options.preferMailboxPresentation?1u:0u,images,selectedMinimum);
+        platform::RecordSessionEvent("renderer.present_mode",modeDetail);
         vkRequired(vkGetSwapchainImagesKHR(device,swapchain,&count,nullptr),"vkGetSwapchainImagesKHR");swapImages.resize(count);
         vkRequired(vkGetSwapchainImagesKHR(device,swapchain,&count,swapImages.data()),"vkGetSwapchainImagesKHR");
-        presentationSemaphores.resize(count);
-        VkSemaphoreCreateInfo semaphore{};semaphore.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        for(auto& handle:presentationSemaphores)vkRequired(vkCreateSemaphore(device,&semaphore,nullptr,&handle),"vkCreateSemaphore(presentation image)");
     }
     CreateImage(color,options.width,options.height,VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
@@ -9982,6 +4968,7 @@ void EcstasyVulkanDevice::Storage::CreateTargets()
         vkRequired(vkCreateFramebuffer(device,&framebufferCreate,nullptr,&replacement),"vkCreateFramebuffer(depth sampling colors)");
     }catch(...) {if(replacement)vkDestroyFramebuffer(device,replacement,nullptr);throw;}
     depthSamplingFramebuffer=replacement;
+    queueDispatch->ConfigurePresentation(swapchain,swapImages);
     hasFrame=false;
 }
 
@@ -10053,18 +5040,23 @@ void EcstasyVulkanDevice::Storage::CreateSampledTarget(std::int32_t id,std::uint
         // No stale image is copied into an authored TextureInfo resource.
         if(id==0 || id==14)CreateImage(target.previous,width,height,VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
-        if(id==14) {
-            // PAL106E9C sets the mapped environment target's framebuffer alpha
-            // bit, and PAL1086E8 expands that bit to unity for texture sampling.
-            // Give both sampled views opaque alpha while retaining the original RGB.
+        if(id>=8) {
+            // PAL106E24/106EF0 enable FBA for all six environment faces and
+            // the mapped image. UpdateGifTags106200..106260 submits that
+            // target+4C value to FBA_1/2; target+40 is instead ZBUF.ZMSK.
+            // Their PSMCT16 alpha bit is therefore always set. TEXA1086E8
+            // expands it to128 even where an opaque sky wrote source alpha0.
+            // Preserve that sampled alpha without changing attachment RGB.
             VkImageViewCreateInfo view{};view.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=VK_FORMAT_R8G8B8A8_UNORM;
             view.components.a=VK_COMPONENT_SWIZZLE_ONE;
             view.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
             view.image=target.color.image;
             vkRequired(vkCreateImageView(device,&view,nullptr,&target.reflectionSampleView),"vkCreateImageView(environment sample)");
-            view.image=target.previous.image;
-            vkRequired(vkCreateImageView(device,&view,nullptr,&target.previousReflectionSampleView),"vkCreateImageView(environment history sample)");
+            if(id==14) {
+                view.image=target.previous.image;
+                vkRequired(vkCreateImageView(device,&view,nullptr,&target.previousReflectionSampleView),"vkCreateImageView(environment history sample)");
+            }
         }
         VkSamplerCreateInfo sampler{};sampler.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         // UpdateGifTags105F4C/54/68/74: generated target mag1,min2,TFX0.
@@ -10562,7 +5554,8 @@ void EcstasyVulkanDevice::Storage::RenderSmaa()
     }
 }
 
-VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool samplingDepth)
+EcstasyVulkanDevice::Storage::PipelineState EcstasyVulkanDevice::Storage::DescribePipeline(
+    const VkDrawBatch& batch,bool samplingDepth) const
 {
     Require(!samplingDepth || (!batch.target && !batch.depth && !batch.depthWrite && !batch.postProcess),
         "Depth sampling pass cannot attach or modify its sampled source depth");
@@ -10570,11 +5563,21 @@ VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool 
     // Source state is already constant over a batch. Keep only the actual
     // material filter enum in the pipeline key: fog uses minification as a
     // per-frame palette-table offset, and the other image passes ignore it.
-    const std::int32_t materialMinification=batch.textureFunction<4 || batch.textureFunction==10 ? batch.minification:0;
+    const std::int32_t materialMinification=batch.textureFunction<4 || batch.textureFunction==10 || batch.textureFunction==12 || batch.textureFunction==13 || batch.textureFunction==14 || batch.textureFunction==15 ? batch.minification:0;
     const bool indexedTextures=batch.texturePage!=VkDrawBatch::NoTexturePage;
-    const auto key=std::make_tuple(batch.blend,batch.depth,batch.depthWrite,batch.postProcess,multisampled,samplingDepth,
+    PipelineState state;
+    state.multisampled=multisampled;state.indexedTextures=indexedTextures;state.materialMinification=materialMinification;
+    state.generated=batch.gpuGenerated;
+    std::uint32_t blendBits{};
+    if(state.generated)std::memcpy(&blendBits,&batch.blendConstant,sizeof(blendBits));
+    state.key=std::make_tuple(batch.blend|(batch.pcGlassMask?0x80000000u:0u),batch.depth,batch.depthWrite,batch.postProcess,multisampled,samplingDepth,
         batch.textureFunction,batch.alphaTest,materialMinification,batch.wireframe,batch.untextured,batch.clampTopLeft,
-        batch.showcaseEnvironmentBlend,batch.screenLinearColor,indexedTextures,batch.particleQuads);
+        batch.showcaseEnvironmentBlend,batch.screenLinearColor,indexedTextures,batch.particleQuads,state.generated,blendBits,
+        state.generated?batch.generatedRaster:std::uint16_t(0),batch.sourceDepthDirect);
+    return state;
+}
+VkPipeline EcstasyVulkanDevice::Storage::CachedPipeline(const PipelineKey& key)
+{
     // Adjacent draws often differ only in geometry or texture, neither
     // of which changes pipeline state.
     if(lastPipeline && lastPipelineKey==key)return lastPipeline;
@@ -10583,12 +5586,76 @@ VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool 
         lastPipelineKey=key;lastPipeline=found->second;
         return lastPipeline;
     }
+    return VK_NULL_HANDLE;
+}
+VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool samplingDepth)
+{
+    const auto state=DescribePipeline(batch,samplingDepth);
+    if(const auto found=CachedPipeline(state.key))return found;
+    const auto started=std::chrono::steady_clock::now();
+    const auto result=CreatePipeline(batch,samplingDepth,state);
+    try {pipelines.emplace(state.key,result);}catch(...) {vkDestroyPipeline(device,result,nullptr);throw;}
+    ++statistics.pipelineCreations;
+    statistics.pipelineBuildMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    statistics.pipelineCompilerThreads=std::max(1u,statistics.pipelineCompilerThreads);
+    lastPipelineKey=state.key;lastPipeline=result;return result;
+}
+void EcstasyVulkanDevice::Storage::PrepareTrackDescriptors(std::vector<VkDrawBatch>& batches)
+{
+    if(trackDescriptorGeneration!=batchTextureGeneration) {
+        vkRequired(vkResetDescriptorPool(device,trackDescriptorPool,0),"vkResetDescriptorPool(PC track)");
+        recordingGeneration.fetch_add(1,std::memory_order_relaxed);
+        trackDescriptors.clear();trackDescriptorGeneration=batchTextureGeneration;
+    }
+    for(auto& batch:batches)if(batch.pcTrack) {
+        std::array<std::uint64_t,8> key{};std::array<VkDescriptorImageInfo,4> images{};
+        for(std::size_t stage=0;stage<4;++stage) {
+            const auto& source=batch.pcTrack->samplers[stage];std::uint32_t bias{};std::memcpy(&bias,&source.lodBias,4);
+            const std::array<std::uint32_t,8> state{{source.addressU,source.addressV,source.minFilter,source.magFilter,
+                source.mipFilter,bias,source.anisotropy,source.border}};
+            auto sampler=trackSamplers.find(state);
+            if(sampler==trackSamplers.end()) {
+                VkSamplerCreateInfo create{};create.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                create.minFilter=create.magFilter=VK_FILTER_LINEAR;create.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR;
+                create.addressModeU=source.addressU==1?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                create.addressModeV=source.addressV==1?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                create.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;create.mipLodBias=source.lodBias;
+                create.minLod=0;create.maxLod=VK_LOD_CLAMP_NONE;create.maxAnisotropy=1;
+                VkSampler value{};vkRequired(vkCreateSampler(device,&create,nullptr,&value),"vkCreateSampler(PC track source)");
+                sampler=trackSamplers.emplace(state,value).first;
+            }
+            const auto& image=textures.at(batch.trackTextures[stage]);
+            images[stage]={sampler->second,image.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            std::memcpy(&key[stage*2],&images[stage].imageView,sizeof(images[stage].imageView));
+            std::memcpy(&key[stage*2+1],&images[stage].sampler,sizeof(images[stage].sampler));
+        }
+        auto found=trackDescriptors.find(key);
+        if(found==trackDescriptors.end()) {
+            VkDescriptorSet descriptor{};VkDescriptorSetAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            allocation.descriptorPool=trackDescriptorPool;allocation.descriptorSetCount=1;allocation.pSetLayouts=&trackDescriptorLayout;
+            vkRequired(vkAllocateDescriptorSets(device,&allocation,&descriptor),"vkAllocateDescriptorSets(PC track)");
+            VkWriteDescriptorSet writes[4]{};
+            for(std::uint32_t stage=0;stage<4;++stage) {
+                writes[stage].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[stage].dstSet=descriptor;writes[stage].dstBinding=stage;
+                writes[stage].descriptorCount=1;writes[stage].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;writes[stage].pImageInfo=&images[stage];
+            }
+            WriteDescriptors(4,writes);found=trackDescriptors.emplace(key,descriptor).first;
+        }
+        batch.trackDescriptor=found->second;
+    }
+}
+VkPipeline EcstasyVulkanDevice::Storage::CreatePipeline(const VkDrawBatch& batch,bool samplingDepth,
+    const PipelineState& state) const
+{
+    const auto multisampled=state.multisampled;
+    const auto indexedTextures=state.indexedTextures;
+    const auto materialMinification=state.materialMinification;
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module=batch.particleQuads ? particleVertexShader:indexedTextures ? batchVertexShader:vertexShader;
+    stages[0].module=batch.pcTrack?trackVertexShader:batch.particleQuads ? particleVertexShader:indexedTextures ? batchVertexShader:vertexShader;
     stages[0].pName="main";
     stages[1].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module=indexedTextures ? batchFragmentShader:
+    stages[1].module=batch.pcTrack?trackFragmentShader:indexedTextures ? batchFragmentShader:
         batch.screenLinearColor ? screenLinearFragmentShader:fragmentShader;
     stages[1].pName="main";
     const std::array<std::int32_t,6> materialState{{batch.textureFunction,batch.alphaTest,materialMinification,
@@ -10599,23 +5666,25 @@ VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool 
         {5,sizeof(std::int32_t)*5,sizeof(std::int32_t)}};
     const VkSpecializationInfo materialSpecialization{6,materialEntries,sizeof(materialState),materialState.data()};
     stages[1].pSpecializationInfo=&materialSpecialization;
-    VkVertexInputBindingDescription vertexBinding{0,sizeof(VkVertex),VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputBindingDescription vertexBindings[]={{0,sizeof(VkVertex),VK_VERTEX_INPUT_RATE_VERTEX},{1,sizeof(VkTrackUv),VK_VERTEX_INPUT_RATE_VERTEX}};
     VkVertexInputAttributeDescription attributes[]={{0,0,VK_FORMAT_R32G32B32A32_SFLOAT,offsetof(VkVertex,position)},
         {1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(VkVertex,uvq)},
         {2,0,VK_FORMAT_R32G32B32A32_SFLOAT,offsetof(VkVertex,color)},
         {3,0,VK_FORMAT_R32G32_SFLOAT,offsetof(VkVertex,lod)},
         {4,0,VK_FORMAT_R32_UINT,offsetof(VkVertex,glyphBoundsIndex)},
-        {5,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(VkVertex,normal)}};
+        {5,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(VkVertex,normal)},
+        {6,1,VK_FORMAT_R32G32_SFLOAT,0},{7,1,VK_FORMAT_R32G32_SFLOAT,8},{8,1,VK_FORMAT_R32G32_SFLOAT,16}};
     VkPipelineVertexInputStateCreateInfo vertexInput{};vertexInput.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     if(!batch.particleQuads) {
-        vertexInput.vertexBindingDescriptionCount=1;vertexInput.pVertexBindingDescriptions=&vertexBinding;
-        vertexInput.vertexAttributeDescriptionCount=6;vertexInput.pVertexAttributeDescriptions=attributes;
+        vertexInput.vertexBindingDescriptionCount=batch.pcTrack?2u:1u;vertexInput.pVertexBindingDescriptions=vertexBindings;
+        vertexInput.vertexAttributeDescriptionCount=batch.pcTrack?9u:6u;vertexInput.pVertexAttributeDescriptions=attributes;
     }
     VkPipelineInputAssemblyStateCreateInfo assembly{};assembly.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     assembly.topology=batch.particleQuads ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
         batch.wireframe ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo viewport{};viewport.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewport.viewportCount=1;viewport.scissorCount=1;
+    if(state.generated) {viewport.pViewports=&batch.viewport;viewport.pScissors=&batch.scissor;}
     VkPipelineRasterizationStateCreateInfo raster{};raster.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode=VK_POLYGON_MODE_FILL;
     raster.cullMode=VK_CULL_MODE_NONE;raster.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE;raster.lineWidth=1;
@@ -10624,7 +5693,22 @@ VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool 
     VkPipelineDepthStencilStateCreateInfo depthState{};depthState.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depthState.depthTestEnable=batch.depth ? VK_TRUE:VK_FALSE;depthState.depthWriteEnable=batch.depthWrite ? VK_TRUE:VK_FALSE;
     depthState.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+    if(batch.pcTrack) {
+        const VkCompareOp comparisons[]={VK_COMPARE_OP_ALWAYS,VK_COMPARE_OP_NEVER,VK_COMPARE_OP_LESS,VK_COMPARE_OP_EQUAL,
+            VK_COMPARE_OP_LESS_OR_EQUAL,VK_COMPARE_OP_GREATER,VK_COMPARE_OP_NOT_EQUAL,VK_COMPARE_OP_GREATER_OR_EQUAL,VK_COMPARE_OP_ALWAYS};
+        depthState.depthCompareOp=comparisons[(batch.alphaTest>>16)&15];
+        if(batch.pcTrack->cullEnable)raster.cullMode=batch.pcTrack->cullMode?VK_CULL_MODE_FRONT_BIT:VK_CULL_MODE_BACK_BIT;
+    }
+    if(batch.sourceDepthDirect)switch(depthState.depthCompareOp) {
+        case VK_COMPARE_OP_LESS:depthState.depthCompareOp=VK_COMPARE_OP_GREATER;break;
+        case VK_COMPARE_OP_LESS_OR_EQUAL:depthState.depthCompareOp=VK_COMPARE_OP_GREATER_OR_EQUAL;break;
+        case VK_COMPARE_OP_GREATER:depthState.depthCompareOp=VK_COMPARE_OP_LESS;break;
+        case VK_COMPARE_OP_GREATER_OR_EQUAL:depthState.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;break;
+        default:break;
+    }
+
     VkPipelineColorBlendAttachmentState blend{};blend.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
+    if(batch.pcGlassMask)blend.colorWriteMask=VK_COLOR_COMPONENT_A_BIT;
     // Exact algebraic reduction of the source ALPHA equation (A-B)*C+D.
     // Reject an unsupported equation rather than silently replacing it with
     // conventional transparency. All original Flailer equations are retained.
@@ -10665,847 +5749,31 @@ VkPipeline EcstasyVulkanDevice::Storage::Pipeline(const VkDrawBatch& batch,bool 
         blend.blendEnable=VK_TRUE;
     }
     blend.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;blend.dstAlphaBlendFactor=VK_BLEND_FACTOR_ZERO;blend.alphaBlendOp=VK_BLEND_OP_ADD;
+    if(batch.pcTrack) {
+        blend.srcAlphaBlendFactor=blend.srcColorBlendFactor;blend.dstAlphaBlendFactor=blend.dstColorBlendFactor;
+        blend.alphaBlendOp=blend.colorBlendOp;
+    }
     VkPipelineColorBlendStateCreateInfo blending{};blending.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blending.attachmentCount=1;blending.pAttachments=&blend;
+    std::fill(std::begin(blending.blendConstants),std::end(blending.blendConstants),batch.blendConstant);
     const VkDynamicState dynamicStates[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkPipelineDynamicStateCreateInfo dynamic{};dynamic.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount=3;dynamic.pDynamicStates=dynamicStates;
+    dynamic.dynamicStateCount=state.generated?0u:3u;dynamic.pDynamicStates=dynamicStates;
     VkGraphicsPipelineCreateInfo pipeline{};pipeline.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    VkPipelineCreateFlags2CreateInfoKHR generatedFlags{};generatedFlags.sType=VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
+    if(state.generated) {generatedFlags.flags=VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;pipeline.pNext=&generatedFlags;}
     pipeline.stageCount=2;pipeline.pStages=stages;pipeline.pVertexInputState=&vertexInput;pipeline.pInputAssemblyState=&assembly;
     pipeline.pViewportState=&viewport;pipeline.pRasterizationState=&raster;pipeline.pMultisampleState=&multisample;
     pipeline.pDepthStencilState=&depthState;pipeline.pColorBlendState=&blending;pipeline.pDynamicState=&dynamic;
-    pipeline.layout=pipelineLayout;pipeline.renderPass=samplingDepth ? depthSamplingRenderPass:batch.postProcess ? postProcessRenderPass:
+    pipeline.layout=batch.pcTrack?trackPipelineLayout:pipelineLayout;pipeline.renderPass=samplingDepth ? depthSamplingRenderPass:batch.postProcess ? postProcessRenderPass:
         multisampled ? multisampleRenderPass:renderPass;pipeline.subpass=0;
     VkPipeline result{};
-    vkRequired(vkCreateGraphicsPipelines(device,pipelineCache,1,&pipeline,nullptr,&result),"vkCreateGraphicsPipelines");
-    ++statistics.pipelineCreations;
-    try {pipelines.emplace(key,result);}catch (...) {vkDestroyPipeline(device,result,nullptr);throw;}
-    lastPipelineKey=key;lastPipeline=result;
+    const auto status=vkCreateGraphicsPipelines(device,pipelineCache,1,&pipeline,nullptr,&result);
+    if(status!=VK_SUCCESS) {
+        if(result)vkDestroyPipeline(device,result,nullptr);
+        vkRequired(status,"vkCreateGraphicsPipelines");
+    }
     return result;
-}
-
-namespace {
-void DecodeTextureUpload(VkDecodedTexture& upload)
-{
-    const auto& texture=*upload.key.source;
-    const auto* wire=texture.descriptor ? texture.descriptor->authoredRecord:nullptr;
-    Require(wire && texture.descriptor->authoredRecordSize>=164,"Vulkan mip upload lost its TextureInfo");
-    const auto levels=static_cast<std::uint32_t>(wire[0x6e])+1u;
-    Require(levels<=7 && wire[0x6f]<=1 && wire[0x70]<=5 && wire[0x71]<=3,
-        "TextureInfo contains unsupported original mip/filter fields");
-    const auto baseBytes=static_cast<std::size_t>(ReadU32(wire+0x44));
-    Require(baseBytes,"Original texture downloader has an empty base level");
-    upload.copies.reserve(levels);
-    for(std::uint32_t level=0;level<levels;++level) {
-        // FillVramWithTextures109C38/109EAC advances through the exact
-        // released mip tails. Never synthesize smaller images from level0.
-        const auto bytes=baseBytes>>(2u*level);
-        std::uint32_t levelWidth{},levelHeight{};
-        auto rgba=DecodeTextureMipRgba(texture,level,upload.sourceBytes,bytes,levelWidth,levelHeight,upload.key.repeatedPadding);
-        if(!level) {upload.width=levelWidth;upload.height=levelHeight;}
-        VkBufferImageCopy copy{};copy.bufferOffset=upload.pixels.size();
-        copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,level,0,1};copy.imageExtent={levelWidth,levelHeight,1};
-        upload.copies.push_back(copy);upload.pixels.insert(upload.pixels.end(),rgba.begin(),rgba.end());
-        upload.sourceBytes+=bytes;
-    }
-}
-}
-
-void EcstasyVulkanDevice::Storage::DecodeUploadsBeforeFence(const VkNativeFrameTextureReferences& frameTextures)
-{
-    std::size_t remaining=4u*1024u*1024u;
-    for(const auto& key:frameTextures.Get()) {
-        const auto found=textureIndices.find(key);
-        if(found!=textureIndices.end()) {
-            auto& resident=textures[found->second];
-            if(resident.validatedGather==gatherSerial)continue;
-            ++statistics.textureValidations;
-            if(resident.Matches(*key.source)) {resident.validatedGather=gatherSerial;continue;}
-        }
-        // The complete authored mip chain fits within six bytes per base
-        // texel after decoding. Bound the extra CPU storage on small GPUs.
-        const auto* wire=key.source->descriptor->authoredRecord;
-        const auto bytes=std::size_t{6}<<(unsigned(wire[0x48])+unsigned(wire[0x49]));
-        if(bytes>remaining)continue;
-        remaining-=bytes;
-        auto& upload=decodedBeforeFence.emplace_back();
-        upload.key=key;
-        if(decodedBeforeFence.size()==16)break;
-    }
-    RunNativeSceneJobs(decodedBeforeFence.size(),[&](std::size_t index) {
-        auto& upload=decodedBeforeFence[index];
-        try {DecodeTextureUpload(upload);}
-        catch(...) {upload.failure=std::current_exception();}
-    },2);
-}
-
-void EcstasyVulkanDevice::Storage::UploadTexture(const TextureInfo& texture,std::size_t index,bool repeatedPadding)
-{
-    Require(!nativeSubmissionPending,"Texture upload cannot replace an in-flight native image");
-    Require(index<textures.size() && textures.size()<=4096,"Frame exceeds the Vulkan descriptor allocation capacity");
-    const VkNativeTextureKey key{&texture,repeatedPadding};
-    auto ready=std::find_if(decodedBeforeFence.begin(),decodedBeforeFence.end(),
-        [&](const VkDecodedTexture& decoded){return decoded.key==key;});
-    VkDecodedTexture decoded;
-    if(ready==decodedBeforeFence.end()) {
-        decoded.key=key;
-        DecodeTextureUpload(decoded);
-    } else {
-        if(ready->failure)std::rethrow_exception(ready->failure);
-        decoded=std::move(*ready);
-        ready->key={};
-    }
-    auto& pixels=decoded.pixels;
-    auto& copies=decoded.copies;
-    const auto width=decoded.width,height=decoded.height,levels=static_cast<std::uint32_t>(copies.size());
-    const auto* wire=texture.descriptor->authoredRecord;
-    auto& target=textures[index];
-    // A decoded movie frame or changed CLUT is new content in the same
-    // image shape. The preceding fence completed before Gather; update its
-    // pixels in place instead of destroying image/memory/samplers and
-    // descriptor every frame. Descriptor changes still rebuild all state.
-    const bool reuse=target.uploadCompleted && target.image.image && target.width==width &&
-        target.height==height && target.levels==levels &&
-        std::memcmp(wire,target.sourceDescriptor.data(),target.sourceDescriptor.size())==0;
-    if(!reuse) {
-        Destroy(target);target.width=width;target.height=height;target.levels=levels;
-        CreateImage(target.image,width,height,VK_FORMAT_R8G8B8A8_UNORM,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT,levels);
-
-    }
-    target.source=&texture;target.repeatedPadding=repeatedPadding;target.uploadCompleted=false;
-    const auto upload=StageTexture(pixels);
-    for(auto& copy:copies)copy.bufferOffset+=upload.offset;
-    ++statistics.textureUploads;statistics.textureUploadBytes+=pixels.size();
-    Barrier(target.image.image,reuse ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,reuse ? VK_ACCESS_SHADER_READ_BIT:0,VK_ACCESS_TRANSFER_WRITE_BIT,
-        reuse ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_IMAGE_ASPECT_COLOR_BIT,levels);
-    vkCmdCopyBufferToImage(commands,upload.buffer,target.image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,levels,copies.data());
-    Barrier(target.image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_IMAGE_ASPECT_COLOR_BIT,levels);
-    if(!reuse) {
-    VkSamplerCreateInfo sampler{};sampler.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    // MMIN3 is nearest texel with linear mip interpolation, whereas MMIN4
-    // is bilinear texel with nearest mip. Bit0 alone is not the texel filter.
-    const auto minification=wire[0x70];
-    sampler.magFilter=sampler.minFilter=minification==1 || minification>=4 ? VK_FILTER_LINEAR:VK_FILTER_NEAREST;
-    sampler.mipmapMode=minification==3 || minification==5 ? VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    // PAL108CC0 constructs CLAMP from the inverses of descriptor4C bits0/1.
-    sampler.addressModeU=(wire[0x4c]&1u) ? VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampler.addressModeV=(wire[0x4c]&2u) ? VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;sampler.maxLod=static_cast<float>(levels-1u);
-    if(options.textureFilter!=EcstasyTextureFilter::Authored) {
-        sampler.magFilter=sampler.minFilter=VK_FILTER_LINEAR;
-        sampler.mipmapMode=options.textureFilter==EcstasyTextureFilter::Bilinear ?
-            VK_SAMPLER_MIPMAP_MODE_NEAREST:VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        if(options.textureFilter==EcstasyTextureFilter::Anisotropic && actualAnisotropy>1.0f) {
-            sampler.anisotropyEnable=VK_TRUE;sampler.maxAnisotropy=actualAnisotropy;
-        }
-    }
-    vkRequired(vkCreateSampler(device,&sampler,nullptr,&target.sampler),"vkCreateSampler");
-    sampler.magFilter=sampler.minFilter=wire[0x6f] ? VK_FILTER_LINEAR:VK_FILTER_NEAREST;
-    sampler.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;sampler.maxLod=0;sampler.anisotropyEnable=VK_FALSE;
-    vkRequired(vkCreateSampler(device,&sampler,nullptr,&target.magnifiedSampler),"vkCreateSampler(magnification)");
-    sampler.magFilter=sampler.minFilter=VK_FILTER_LINEAR;
-    vkRequired(vkCreateSampler(device,&sampler,nullptr,&target.uiSampler),"vkCreateSampler(PC UI)");
-    VkDescriptorSetAllocateInfo allocation{};allocation.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocation.descriptorPool=descriptorPool;allocation.descriptorSetCount=1;allocation.pSetLayouts=&descriptorLayout;
-    vkRequired(vkAllocateDescriptorSets(device,&allocation,&target.descriptor),"vkAllocateDescriptorSets");
-    const VkDescriptorImageInfo images[]={{target.sampler,target.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {target.magnifiedSampler,target.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {target.uiSampler,target.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet writes[3]{};
-    for(std::uint32_t i=0;i<3;++i) {
-        auto& write=writes[i];write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;write.dstSet=target.descriptor;
-        write.dstBinding=i;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo=images+i;
-    }
-    WriteDescriptors(3,writes);
-    }
-    // Only the bytes actually consumed by DecodeTextureMipRgba are retained.
-    // Include every authored mip; in-place changes to a tail must invalidate
-    // the cache even when its base remains byte-identical.
-    const auto psm=wire[0x4a];
-    target.sourcePixels.assign(texture.pixels.Data(),texture.pixels.Data()+decoded.sourceBytes);
-    target.sourcePaletteBytes=texture.paletteBytes;
-    if(psm==0x13 || psm==0x14)
-        target.sourcePalette.assign(texture.palette.Data(),texture.palette.Data()+static_cast<std::size_t>(texture.paletteBytes));
-    std::copy_n(wire,target.sourceDescriptor.size(),target.sourceDescriptor.begin());
-    target.CaptureOwners(texture);
-    target.lastReferencedFrame=completedFrameSerial;
-
-}
-
-void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
-    std::vector<VkVertex>& output,std::vector<std::uint32_t>& elementIndices,
-    std::vector<VkDrawBatch>& batches)
-{
-    // BeginGather also identifies validation performed during overlap
-    // preflight. The sealed frame cannot mutate between that check and here.
-    residentGeometry.Begin(gatherSerial);residentIndexCache.Begin(gatherSerial);
-    residentFrameVertices=0;residentFrameIndices=0;gatheredResidentIndexSpans.clear();
-    nativeStripJobs.clear();nativeWorkRanges.clear();nativeFrameShading.Clear();
-    const auto nativeWorkers=NativeSceneEffectiveHardwareConcurrency();
-    residentGeometry.ValidateSources(frame.Commands(),nativeWorkers);
-    const bool directSourcePreparation=nativeWorkers<=1;
-    std::size_t nativePendingWork=0;
-    // Cold raw uploads use the shared native pool after ordered state
-    // capture. Warm source validation above needs no vertex repacking.
-    // There is no private renderer thread pool and no CPU vertex shader.
-    if(!directSourcePreparation)nativeStripJobs.reserve(frame.Commands().size());
-
-    std::array<float,2> textureLod{},lastDepthRange{};
-    std::array<float,5> lastDepthProjection{};bool depthRangeValid=false;
-    std::uint32_t glyphBoundsIndex{};
-    auto appendValidated=[&](const VkVertex& vertex) {
-        Require(output.size()<std::numeric_limits<std::uint32_t>::max(),
-            "Vulkan frame vertex count exceeds32-bit index range");
-        const auto index=static_cast<std::uint32_t>(output.size());
-        output.push_back(vertex);output.back().lod=textureLod;output.back().glyphBoundsIndex=glyphBoundsIndex;
-        return index;
-    };
-    auto append=[&](const VkVertex& vertex) {
-        // Validate every component before publishing a vertex. Construct
-        // diagnostics only on failure; Require's std::string parameter
-        // otherwise allocates eleven temporary strings per emitted vertex.
-        for(auto value:vertex.position)if(!std::isfinite(value))throw std::runtime_error("Nonfinite original vertex position");
-        for(auto value:vertex.uvq)if(!std::isfinite(value))throw std::runtime_error("Nonfinite original texture coordinate");
-        for(auto value:vertex.color)if(!std::isfinite(value))throw std::runtime_error("Nonfinite original vertex color");
-        return appendValidated(vertex);
-    };
-    // A sealed frame borrows one stable texture identity/descriptor per
-    // source. Validate through the normal upload path on its first use for
-    // each clamp context; repeated strips then need no associative lookup.
-    // This scratch cache never crosses Gather, owns no resource and keeps
-    // separate clamp/repeat indices for authored NPOT textures. Indices stay
-    // valid when the texture vector grows; retirement happens before Gather.
-    struct FrameTextureResolution {
-        const TextureInfo* source{};
-        std::array<std::size_t,2> indices{};
-        std::uint8_t contexts{};
-    };
-    std::array<FrameTextureResolution,256> frameTextures{};
-    const auto resolveTexture=[&](const TextureInfo& texture,bool forcedClamp) {
-        const auto identity=reinterpret_cast<std::uintptr_t>(&texture);
-        const auto slot=((identity>>4)^(identity>>12)^(identity>>20))&(frameTextures.size()-1);
-        auto& resolved=frameTextures[slot];
-        const auto context=static_cast<std::size_t>(forcedClamp);
-        const auto mask=static_cast<std::uint8_t>(1u<<context);
-        if(resolved.source==&texture && (resolved.contexts&mask))return resolved.indices[context];
-        const auto key=NativeTextureKey(texture,forcedClamp);
-        auto found=textureIndices.find(key);
-        if(found==textureIndices.end()) {
-            const auto index=textures.size();textures.emplace_back();
-            found=textureIndices.emplace(key,index).first;
-            UploadTexture(texture,index,key.repeatedPadding);textures[index].validatedGather=gatherSerial;
-        } else if(textures[found->second].validatedGather!=gatherSerial) {
-            const auto index=found->second;
-            ++statistics.textureValidations;
-            if(!textures[index].Matches(texture))UploadTexture(texture,index,key.repeatedPadding);
-            textures[index].validatedGather=gatherSerial;
-        }
-        if(resolved.source!=&texture) {resolved.source=&texture;resolved.contexts=0;}
-        resolved.indices[context]=found->second;resolved.contexts|=mask;
-        return found->second;
-    };
-    struct FrameViewport {
-        const EcstasyRenderTarget* target{};
-        VkViewport viewport{},unclipped{};
-        VkRect2D scissor{};
-        std::array<double,2> clipScale{{1.0,1.0}},clipOffset{};
-    };
-    // View dimensions and display calibration are fixed for this Gather.
-    // Depth projection still depends on the material's projection selector.
-    std::array<std::array<FrameViewport,static_cast<std::size_t>(EcstasyUiPlacement::FitImage)+1>,
-        15> frameViewports{};
-    const auto resolveViewport=[&](const EcstasyRenderTarget& target,std::int32_t destination,
-        EcstasyUiPlacement placement,std::uint32_t outputWidth,std::uint32_t outputHeight,
-        const std::array<double,2>& translation) -> const FrameViewport& {
-        auto& raster=frameViewports[static_cast<std::size_t>(target.id)][static_cast<std::size_t>(placement)];
-        if(raster.target==&target)return raster;
-        raster=FrameViewport{};raster.target=&target;
-        const float width=static_cast<float>(target.width),height=static_cast<float>(target.height);
-        const float sx=destination ? static_cast<float>(outputWidth)/width :
-            static_cast<float>(options.width)/static_cast<float>(options.logicalWidth);
-        const float sy=destination ? static_cast<float>(outputHeight)/height :
-            static_cast<float>(options.height)/static_cast<float>(options.logicalHeight);
-        const auto fitted=ecstasyNativeUiViewport(placement,
-            {static_cast<float>(target.left),static_cast<float>(target.top),width,height});
-        raster.viewport={fitted[0]*sx,fitted[1]*sy,fitted[2]*sx,fitted[3]*sy,0.0f,1.0f};
-        raster.unclipped=raster.viewport;
-        if(translation[0]!=0.0 || translation[1]!=0.0) {
-            // Crop before converting to Vulkan integers. The homogeneous
-            // adjustment maps pixels to the same translated positions.
-            const double x=static_cast<double>(raster.viewport.x)+translation[0]*outputWidth;
-            const double y=static_cast<double>(raster.viewport.y)+translation[1]*outputHeight;
-            const double w=raster.viewport.width,h=raster.viewport.height;
-            const double left=std::clamp(x,0.0,static_cast<double>(outputWidth));
-            const double top=std::clamp(y,0.0,static_cast<double>(outputHeight));
-            const double right=std::clamp(x+w,0.0,static_cast<double>(outputWidth));
-            const double bottom=std::clamp(y+h,0.0,static_cast<double>(outputHeight));
-            if(right<=left || bottom<=top)return raster;
-            const double croppedWidth=right-left,croppedHeight=bottom-top;
-            raster.clipScale={{w/croppedWidth,h/croppedHeight}};
-            raster.clipOffset={{(2.0*(x-left)+w-croppedWidth)/croppedWidth,
-                (2.0*(y-top)+h-croppedHeight)/croppedHeight}};
-            raster.viewport={static_cast<float>(left),static_cast<float>(top),
-                static_cast<float>(croppedWidth),static_cast<float>(croppedHeight),0.0f,1.0f};
-            const auto l=static_cast<std::int32_t>(std::floor(left));
-            const auto t=static_cast<std::int32_t>(std::floor(top));
-            const auto r=static_cast<std::int32_t>(std::ceil(right));
-            const auto b=static_cast<std::int32_t>(std::ceil(bottom));
-            raster.scissor={{l,t},{static_cast<std::uint32_t>(r-l),static_cast<std::uint32_t>(b-t)}};
-        } else {
-            const auto& vp=raster.viewport;
-            const auto left=std::clamp(static_cast<std::int32_t>(vp.x),0,static_cast<std::int32_t>(outputWidth));
-            const auto top=std::clamp(static_cast<std::int32_t>(vp.y),0,static_cast<std::int32_t>(outputHeight));
-            const auto right=std::clamp(static_cast<std::int32_t>(vp.x+vp.width),left,static_cast<std::int32_t>(outputWidth));
-            const auto bottom=std::clamp(static_cast<std::int32_t>(vp.y+vp.height),top,static_cast<std::int32_t>(outputHeight));
-            raster.scissor={{left,top},{static_cast<std::uint32_t>(right-left),static_cast<std::uint32_t>(bottom-top)}};
-        }
-        return raster;
-    };
-    for (const auto& draw:frame.Commands()) {
-        if(draw.kind==EcstasyDrawKind::BlackAndWhitePass || draw.kind==EcstasyDrawKind::DestinationFilterPass) {
-            Require(draw.target && draw.target->id>=0 && draw.target->id<7 && draw.feedbackGroup,
-                "Colour feedback lost its original view or source-stage group");
-            const auto region=ecstasyNativeFeedbackRegion(*draw.target,options.width,options.height,
-                options.logicalWidth,options.logicalHeight,frame.DisplayTranslation());
-            if(!region.scissor[2] || !region.scissor[3])continue;
-            VkDrawBatch feedback;feedback.target=0;feedback.feedbackGroup=draw.feedbackGroup;
-            feedback.textureFunction=draw.kind==EcstasyDrawKind::BlackAndWhitePass ? 9:10;
-            feedback.blend=0x00000202u; // source overwrite; RGB equation is evaluated by the shader.
-            feedback.viewport={region.viewport[0],region.viewport[1],region.viewport[2],region.viewport[3],0,1};
-            feedback.scissor={{region.scissor[0],region.scissor[1]},
-                {static_cast<std::uint32_t>(region.scissor[2]),static_cast<std::uint32_t>(region.scissor[3])}};
-            std::array<float,4> tint{{1,1,1,1}};
-            std::array<float,2> sourceLod{};
-            if(feedback.textureFunction==10) {
-                Require(draw.texture && draw.screenFilter.textureFunction==0 &&
-                    draw.screenFilter.blend==std::array<std::uint8_t,4>{{1,0,2,1}},
-                    "Destination filter lost its released TFX/ALPHA inputs");
-                feedback.texture=resolveTexture(*draw.texture,false);
-                feedback.lodScale=static_cast<float>(draw.screenFilter.fixedAlpha)/128.0f;
-                const auto* wire=draw.texture->descriptor->authoredRecord;
-                feedback.minification=options.textureFilter==EcstasyTextureFilter::Authored ? wire[0x70]:-2;
-                std::int32_t mipK=ReadU16(wire+0x72)&0xfff;if(mipK&0x800)mipK-=0x1000;
-                sourceLod={{static_cast<float>(1u<<wire[0x71]),static_cast<float>(mipK)*0.0625f}};
-                for(std::size_t lane=0;lane<4;++lane)tint[lane]=static_cast<float>(draw.screenFilter.color[lane])/128.0f;
-            }
-            feedback.first=static_cast<std::uint32_t>(output.size());feedback.count=3;
-            const auto& uv=region.textureRectangle;
-            output.push_back({{{-1,-1,0,1}},{{uv[0],uv[1],1}},tint,sourceLod});
-            output.push_back({{{3,-1,0,1}},{{uv[0]+2*(uv[2]-uv[0]),uv[1],1}},tint,sourceLod});
-            output.push_back({{{-1,3,0,1}},{{uv[0],uv[1]+2*(uv[3]-uv[1]),1}},tint,sourceLod});
-            batches.push_back(feedback);continue;
-        }
-        if(draw.kind==EcstasyDrawKind::FogPass || draw.kind==EcstasyDrawKind::FocusMaskPass) {
-            Require(draw.depthPalette && draw.target && draw.target->id>=0 && draw.target->id<7 &&
-                draw.target->width>0 && draw.target->height>0,"Fog packet lost its source view/palette");
-            VkDrawBatch fog;fog.target=0;fog.textureFunction=draw.kind==EcstasyDrawKind::FogPass ? 5:6;
-            fog.depth=fog.depthWrite=false;
-            fog.blend=draw.depthPalette->blend;fog.blendConstant=draw.depthPalette->blendConstant;
-            fog.minification=static_cast<std::int32_t>(DepthPalette(*draw.depthPalette));
-            fog.lodScale=draw.target->format==0x31 ? 16777215.0f:65535.0f;
-            const double sx=static_cast<double>(options.width)/options.logicalWidth;
-            const double sy=static_cast<double>(options.height)/options.logicalHeight;
-            const auto translation=frame.DisplayTranslation();
-            const double x=draw.target->left*sx+translation[0]*options.width;
-            const double y=draw.target->top*sy+translation[1]*options.height;
-            const double left=std::clamp(x,0.0,static_cast<double>(options.width));
-            const double top=std::clamp(y,0.0,static_cast<double>(options.height));
-            const double right=std::clamp(x+draw.target->width*sx,0.0,static_cast<double>(options.width));
-            const double bottom=std::clamp(y+draw.target->height*sy,0.0,static_cast<double>(options.height));
-            if(right<=left || bottom<=top)continue;
-            fog.viewport={static_cast<float>(left),static_cast<float>(top),static_cast<float>(right-left),static_cast<float>(bottom-top),0,1};
-            const auto l=static_cast<std::int32_t>(std::floor(left)),t=static_cast<std::int32_t>(std::floor(top));
-            fog.scissor={{l,t},{static_cast<std::uint32_t>(std::ceil(right)-l),static_cast<std::uint32_t>(std::ceil(bottom)-t)}};
-            fog.first=static_cast<std::uint32_t>(output.size());fog.count=3;
-            output.push_back({{{-1,-1,0,1}},{{0,0,1}},{{1,1,1,1}}});
-            output.push_back({{{3,-1,0,1}},{{0,0,1}},{{1,1,1,1}}});
-            output.push_back({{{-1,3,0,1}},{{0,0,1}},{{1,1,1,1}}});
-            batches.push_back(fog);continue;
-        }
-        if(draw.kind==EcstasyDrawKind::DepthOfFieldPass) {
-            Require(draw.focus && draw.target && draw.target->id>=0 && draw.target->id<7 &&
-                frame.SourceDisplayExtent()[0] && frame.SourceDisplayExtent()[1],
-                "Depth of field lost its source display/settings");
-            const auto& focus=*draw.focus;
-            // Complete48-byte JitterOffsets PAL2DA750, independently
-            // matched to Beta2D1D20. Adjacent bytes belong to FogPalette.
-            static constexpr float jitter[6][2]={{0,0},{2,2},{2,0},{2,2},{0,2},{0,0}};
-            Require(focus.numPasses>=0 && focus.numPasses<=6,"Focus tap count exceeds its original JitterOffsets table");
-            const auto& extent=frame.SourceDisplayExtent();
-            VkDrawBatch composite;composite.target=0;composite.textureFunction=8;
-            composite.blend=draw.rasterState[0];composite.blendConstant=static_cast<float>(focus.compositeBlend[4])/128.0f;
-            composite.viewport={0,0,static_cast<float>(options.width),static_cast<float>(options.height),0,1};
-            composite.scissor={{0,0},{options.width,options.height}};
-            composite.focusFirst=static_cast<std::uint32_t>(output.size());
-            composite.focusPassCount=focus.numPasses;composite.focusBlend=static_cast<float>(focus.jitterBlend)/128.0f;
-            const auto triangle=[&](float u,float v) {
-                output.push_back({{{-1,-1,0,1}},{{u,v,1}},{{1,1,1,1}}});
-                output.push_back({{{3,-1,0,1}},{{u+2,v,1}},{{1,1,1,1}}});
-                output.push_back({{{-1,3,0,1}},{{u,v+2,1}},{{1,1,1,1}}});
-            };
-            for(std::int32_t index=0;index<focus.numPasses;++index)
-                // GS window centers are integers; texture centers n+.5.
-                // Half-size XY0/UV0 therefore samples source2*j, whereas
-                // a native full-rectangle draw samples2*j+1. Keep this
-                // one-source-pixel phase in the selected PC raster scale.
-                triangle((jitter[index][0]-1.0f)/extent[0],(jitter[index][1]-1.0f)/extent[1]);
-            composite.first=static_cast<std::uint32_t>(output.size());composite.count=3;
-            // Native source-pixel displacement; the default full rectangle
-            // has zero displacement. The earlier half-size tap phase is
-            // independent and remains part of the filter's sampling pattern.
-            Require(std::isfinite(focus.compositeOffsetPixels[0]) && std::isfinite(focus.compositeOffsetPixels[1]),
-                "Focus composite displacement is not finite");
-            triangle(focus.compositeOffsetPixels[0]/static_cast<float>(extent[0]),
-                focus.compositeOffsetPixels[1]/static_cast<float>(extent[1]));
-            batches.push_back(composite);continue;
-        }
-        glyphBoundsIndex=0;
-        if(draw.kind==EcstasyDrawKind::FlailerPolygon && draw.polygon) {
-            const auto& bounds=draw.polygon->glyphSamplingBounds;
-            if(bounds[2]>0.0f && bounds[3]>0.0f) {
-                Require(std::all_of(bounds.begin(),bounds.end(),[](float v){return std::isfinite(v);}) &&
-                    bounds[0]>0 && bounds[1]>0 && bounds[2]>=bounds[0] && bounds[3]>=bounds[1] &&
-                    bounds[2]<=1.0f && bounds[3]<=1.0f,"Glyph sampling bounds exceed their actual atlas cell");
-                Require(gatheredGlyphBounds.size()<std::numeric_limits<std::uint32_t>::max(),"Glyph sampling table exceeds native range");
-                glyphBoundsIndex=static_cast<std::uint32_t>(gatheredGlyphBounds.size());
-                gatheredGlyphBounds.push_back(bounds);
-            }
-        }
-        const bool targetSample=draw.sampledTarget!=nullptr;
-        const bool rearSample=draw.kind==EcstasyDrawKind::RenderTargetPolygon;
-        const bool remap=draw.kind==EcstasyDrawKind::RenderTargetStrip;
-        const bool reflection=draw.kind==EcstasyDrawKind::SolidReflectionStrip;
-        const bool specular=draw.kind==EcstasyDrawKind::SolidSpecularStrip;
-        const bool filter=draw.kind==EcstasyDrawKind::ScreenFilterPolygon;
-        const bool screenPolygon=draw.kind==EcstasyDrawKind::ScreenPolygon;
-        Require(draw.target && draw.target->id>=0 && draw.target->id<=14 && draw.target->width>0 && draw.target->height>0 &&
-            (targetSample ? !draw.texture:draw.texture!=nullptr),"Vulkan draw lost its actual image or render target");
-        const auto destination=draw.target->id>=7 ? draw.target->id:0;
-        const auto sampled=targetSample ? (draw.sampledTarget->id>=7 ? draw.sampledTarget->id:0):-1;
-        if(targetSample) {
-            const auto& owner=renderedTargets.at(sampled);
-            Require((draw.sampledPreviousFrame ? owner.previousDescriptor:owner.descriptor)!=VK_NULL_HANDLE,
-                "Vulkan target draw lost its current/previous image owner");
-            Require(draw.sampledPreviousFrame || sampled!=destination,
-                "A render target cannot sample its own current attachment");
-        }
-        const std::uint8_t* wire=nullptr;std::size_t textureIndex{};
-        if(!targetSample) {
-            textureIndex=resolveTexture(*draw.texture,NativeDrawClampsTexture(draw));wire=draw.texture->descriptor->authoredRecord;
-        }
-        const bool particle=draw.kind==EcstasyDrawKind::ParticleGroup;
-        const bool mirrorOverlay=draw.kind==EcstasyDrawKind::MirrorOverlayPolygon;
-        const bool ui=draw.kind==EcstasyDrawKind::FlailerPolygon || rearSample || mirrorOverlay || filter || remap || screenPolygon;
-        const bool layeredUi=ui && (draw.rasterState[2]&255u)!=0;
-        Require(elementIndices.size()<=std::numeric_limits<std::uint32_t>::max(),
-            "Vulkan frame index count exceeds32-bit draw range");
-        VkDrawBatch batch;batch.indexed=true;
-        batch.first=static_cast<std::uint32_t>(elementIndices.size());batch.texture=textureIndex;
-        // AttachMicroCode's TME/primitive controls feed the solid VU
-        // templates; UI and immediate particle packets have independent PRIM.
-        const bool solidPrimitive=draw.kind==EcstasyDrawKind::SolidStrip || reflection || specular;
-        // The showcase Gouraud color is linear in screen space. STQ still
-        // follows the shader's independent texture-coordinate interpolation.
-        batch.screenLinearColor=solidPrimitive && frame.ApplicationState()==3;
-        batch.wireframe=solidPrimitive && (draw.nativeRenderEggState&EcstasyRenderEggWireframe)!=0;
-        batch.untextured=solidPrimitive && (draw.nativeRenderEggState&EcstasyRenderEggTexturing)==0;
-        batch.showcaseEnvironmentBlend=reflection && draw.showcaseEnvironmentBlend && !batch.untextured;
-        // CreateTextureContext108F98 consumes the clamp override for the
-        // actual authored texture. Native image/history passes own samplers.
-        batch.clampTopLeft=NativeDrawClampsTexture(draw);
-        batch.target=destination;batch.sampledTarget=sampled;batch.sampledPreviousFrame=draw.sampledPreviousFrame;
-        batch.depth=(!ui || layeredUi || rearSample || mirrorOverlay || filter || screenPolygon);
-        batch.depthWrite=targetSample || filter ? draw.zWriteEnabled:
-            layeredUi ? draw.zWriteEnabled && wire[0x50]!=0:!ui && draw.zWriteEnabled && !draw.depthSorted;
-        if(reflection || specular || remap)batch.depthWrite=false;
-        batch.blend=draw.rasterState[0];batch.blendConstant=static_cast<float>(draw.rasterState[1]&255u)/128.0f;
-        batch.textureFunction=targetSample || reflection ? 0:wire[0x4e];
-        batch.alphaTest=rearSample ? ecstasyNativeMirrorCompositeAlphaTest() :
-            targetSample || reflection || specular || filter ? 0:draw.texture->requiresDepthSort ? 1:0;
-        batch.minification=targetSample ? 2:wire[0x70];
-        // UI coordinates are authored in640x480 and scaled by the PC
-        // output extent. Keep their atlas sampling linear at level0; the
-        // selectable world filter must not pixelate fonts or movie panels.
-        if(draw.kind==EcstasyDrawKind::FlailerPolygon)batch.minification=-1;
-        else if(options.textureFilter!=EcstasyTextureFilter::Authored)batch.minification=-2;
-        batch.lodScale=targetSample ? 1.0f:static_cast<float>(1u<<wire[0x71]);
-        textureLod[0]=draw.textureQScale;
-        std::int32_t mipK=targetSample ? 0:ReadU16(wire+0x72)&0xfff;
-        if(mipK&0x800)mipK-=0x1000;
-        if(draw.kind==EcstasyDrawKind::SolidStrip) {
-            Require(draw.strip,"Mip-mapped model lost its original strip");
-            // CalcAutoK10C0F0 retains16 bits, but SetMipMapK11C328 gets
-            // lbu+3C and VU01E8..0220 copies that unsigned byte into TEX1 K.
-            mipK=static_cast<std::uint8_t>(draw.strip->autoK);
-        } else if(draw.kind==EcstasyDrawKind::WorldPolygon || draw.kind==EcstasyDrawKind::WorldStrip) {
-            // Immediate polygon110040 and strip110564 headers replicate
-            // zero into this same K lane before the common VU program.
-            mipK=0;
-        }
-        textureLod[1]=static_cast<float>(mipK)*0.0625f;
-        if(draw.kind==EcstasyDrawKind::SolidStrip || draw.kind==EcstasyDrawKind::WorldStrip ||
-            draw.kind==EcstasyDrawKind::WorldPolygon || particle || mirrorOverlay || screenPolygon) {
-            // Particle direct packets carry PRIM0x54 (ABE1) and pass through
-            // the very same AttachSolid/Alpha texture contexts. Their own
-            // packet does not override ALPHA, TEST or ZBUF.
-            // Final AttachMicroCode10AD78 enables PRIM.ABE for these packets.
-            // CreateTextureContext108CC0 writes ALPHA from descriptor76/77;
-            // descriptor4D only controls ordering, including unsorted shadows.
-            const auto alpha=wire[0x76];
-            if(!screenPolygon || !(draw.rasterState[1]&0x00ff0000u)) {
-                batch.blend=(alpha&3u)|(((alpha>>2)&3u)<<8)|
-                    (((alpha>>4)&3u)<<16)|(((alpha>>6)&3u)<<24);
-                batch.blendConstant=static_cast<float>(wire[0x77])/128.0f;
-            }
-            // Final AttachSolidPolys10BC00..10BC38 and AttachAlphaPolys10BA24..10BA4C
-            // choose context bit0 from descriptor4F OR runtime74, independently
-            // of the sorting lane4D. Contexts0/2 carry TEST GREATER with AREF48;
-            // contexts1/3 carry GEQUAL0 (PAL105AC0 UpdateGifTags). Alpha is
-            // expressed in the same128-unit GS range by this native shader.
-            const bool fullAlpha=(wire[0x4f]!=0) || draw.texture->drawFlag4Enabled;
-            batch.alphaTest=fullAlpha || draw.target->id==14 ? 0:2;
-            // The same source context bit1 is descriptor50 gated by the
-            // captured original Z-write state, not by depth sorting.
-            batch.depthWrite=draw.zWriteEnabled && wire[0x50]!=0;
-        }
-        Require(batch.textureFunction>=0 && batch.textureFunction<=3,"Invalid authored GS texture function");
-        // Source targets are authored in the original display coordinates;
-        // viewport scaling maps them to the selected native output resolution.
-        const float displayWidth=static_cast<float>(draw.target->width);
-        const float displayHeight=static_cast<float>(draw.target->height);
-        const auto outputWidth=destination ? renderedTargets.at(destination).width:options.width;
-        const auto outputHeight=destination ? renderedTargets.at(destination).height:options.height;
-        auto placement=EcstasyUiPlacement::OriginalCanvas;
-        if (rearSample) placement=EcstasyUiPlacement::CenteredCanvas;
-        else if (draw.kind==EcstasyDrawKind::FlailerPolygon && (draw.rasterState[1]&0x01000000u))
-            placement=draw.uiPlacement;
-        if (placement==EcstasyUiPlacement::HudLeftDuringRace)
-            placement=frame.ApplicationState()==6 ? EcstasyUiPlacement::HudLeft : EcstasyUiPlacement::OriginalCanvas;
-        if (draw.kind==EcstasyDrawKind::FlailerPolygon && placement==EcstasyUiPlacement::OriginalCanvas &&
-            !frame.InGamePresentation())
-            placement=EcstasyUiPlacement::CenteredCanvas;
-        // Display calibration translates the composited display, including
-        // the mirror overlay, but does not shift the offscreen image.
-        const auto translation=destination ? std::array<double,2>{}:frame.DisplayTranslation();
-        const auto& raster=resolveViewport(*draw.target,destination,placement,outputWidth,outputHeight,translation);
-        batch.viewport=raster.viewport;batch.scissor=raster.scissor;
-        const auto& clipScale=raster.clipScale;
-        const auto& clipOffset=raster.clipOffset;
-        float canvasWidth=640.0f,canvasHeight=480.0f;
-        std::array<float,2> imageScale{{1.0f,1.0f}};
-        if(placement==EcstasyUiPlacement::FitImage) {
-            Require(draw.polygon,"Movie has no authored presentation rectangle");
-            // The movie strip starts at (0,0) and retains the authored display
-            // dimensions, which account for the anamorphic source texture.
-            const auto& corner=draw.polygon->vertices[2];
-            canvasWidth=corner.position[0];canvasHeight=corner.position[1];
-            if(canvasWidth<=0.0f || canvasHeight<=0.0f)continue;
-            const float aspect=displayWidth*canvasHeight/(displayHeight*canvasWidth);
-            imageScale={{std::min(1.0f,1.0f/aspect),std::min(1.0f,aspect)}};
-        } else if(placement==EcstasyUiPlacement::CoverCanvas) {
-            const float aspect=displayWidth*canvasHeight/(displayHeight*canvasWidth);
-            imageScale={{std::max(1.0f,1.0f/aspect),std::max(1.0f,aspect)}};
-        }
-        const double maximumDepth=draw.target->format==0x31 ? 16777215.0:65535.0;
-        if(!ui && !particle) {
-            const auto* projection=draw.clipToScreen.data();
-            const std::array<float,5> key{{projection[10],projection[11],projection[14],projection[15],
-                static_cast<float>(draw.target->format)}};
-            if(!depthRangeValid || key!=lastDepthProjection) {
-                lastDepthRange=ecstasyNativeDepthRange(projection,draw.target->format);
-                lastDepthProjection=key;depthRangeValid=true;
-            }
-            batch.viewport.minDepth=lastDepthRange[0];batch.viewport.maxDepth=lastDepthRange[1];
-        }
-        if(rearSample) {
-            // B24: the camera image is sampled into the authored PAL
-            // 160..352 x 20..84 quadrilateral. Constrain Vulkan raster
-            // to those pixel centres after the native viewport mapping,
-            // avoiding a visible camera strip beyond the mirror's edge.
-            // The original mask, textured overlay, UV and view remain live.
-            const auto& extent=frame.SourceDisplayExtent();
-            const auto mirror=ecstasyNativeMirrorScissor(
-                raster.unclipped.x,raster.unclipped.y,
-                raster.unclipped.width,raster.unclipped.height,
-                extent[0],extent[1],outputWidth,outputHeight,
-                translation[0]*outputWidth,translation[1]*outputHeight);
-            const auto x0=std::max(batch.scissor.offset.x,mirror.left);
-            const auto y0=std::max(batch.scissor.offset.y,mirror.top);
-            const auto x1=std::min(batch.scissor.offset.x+
-                static_cast<std::int32_t>(batch.scissor.extent.width),mirror.right);
-            const auto y1=std::min(batch.scissor.offset.y+
-                static_cast<std::int32_t>(batch.scissor.extent.height),mirror.bottom);
-            batch.scissor={{x0,y0},{static_cast<std::uint32_t>(std::max(x0,x1)-x0),
-                static_cast<std::uint32_t>(std::max(y0,y1)-y0)}};
-        }
-        // The final draw submission already rejects a zero-area scissor.
-        // Do it before transforming/lighting every vertex and building an
-        // index buffer: no pixel can be emitted, and target/texture ownership
-        // has already been processed exactly as in the existing path.
-        if (!batch.scissor.extent.width || !batch.scissor.extent.height) continue;
-        auto position=[&](const float input[3]) {
-            std::array<float,4> result{};
-            if(ui) {
-                // ScaleCoordinates is byte97. Flailer authored coordinates
-                // use its640x480 design space; the target decides pixel size.
-                const bool scaled=(draw.rasterState[1]&0x01000000u)!=0;
-                const auto& sourceExtent=frame.SourceDisplayExtent();
-                const float width=rearSample ? static_cast<float>(sourceExtent[0]):scaled ? canvasWidth:displayWidth;
-                const float height=rearSample ? static_cast<float>(sourceExtent[1]):scaled ? canvasHeight:displayHeight;
-                float projectedDepth=0.0f;
-                if(layeredUi || rearSample || mirrorOverlay || filter || screenPolygon) {
-                    // Final ePoly::Render10FC74..10FCE4: byte98 selects the
-                    // logical layer table2C9E70. Background20..24 uses its
-                    // small direct GS Z; all foreground layers use MaxZ-table.
-                    // Keeping every UI primitive at z=0 with depth disabled
-                    // incorrectly covered the preceding opaque frontend car.
-                    static constexpr float layerDepths[29]={10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,
-                        5,6,7,8,5,4,3,2,1,1,2,3,4};
-                    Require(draw.view && draw.view->matricesCalculated,
-                        "Polygon source depth lacks its calculated view");
-                    float sourceDepth=input[2];
-                    if(layeredUi) {
-                        const auto layer=convertFloatToInt32(input[2]);
-                        Require(layer>=0 && layer<29,"Flailer logical depth has no authored layer");
-                        const float maximum=draw.target->format==0x31 ? 16777215.0f:65535.0f;
-                        sourceDepth=layer>=20 && layer<=24 ? layerDepths[layer]:maximum-layerDepths[layer];
-                    }
-                    // Byte98==0 (RVM/Sun/filters) uses direct Z. Preserve all
-                    // original layer distinctions in the same reversed GS-Z
-                    // interval as world/particles, including polygons ahead
-                    // of the world's near plane. Clamping them to that plane
-                    // makes priority0 movie panels disappear behind layer10.
-                    projectedDepth=static_cast<float>(1.0-static_cast<double>(sourceDepth)/maximumDepth);
-                }
-                const float x=filter ? input[0]-static_cast<float>(draw.target->left):input[0];
-                const float y=filter ? input[1]-static_cast<float>(draw.target->top):input[1];
-                result={(x*2.0f/width-1.0f)*imageScale[0],
-                    (y*2.0f/height-1.0f)*imageScale[1],projectedDepth,1.0f};
-            } else {
-                eMulVector3(result.data(),draw.localToClip.data(),input);
-                // Original perspective clip Z is[-W,+W]; Vulkan is[0,W].
-                result[2]=(result[2]+result[3])*0.5f;
-            }
-            if(translation[0]!=0.0 || translation[1]!=0.0) {
-                result[0]=static_cast<float>(result[0]*clipScale[0]+result[3]*clipOffset[0]);
-                result[1]=static_cast<float>(result[1]*clipScale[1]+result[3]*clipOffset[1]);
-            }
-            return result;
-        };
-        if(draw.kind==EcstasyDrawKind::SolidStrip || reflection || specular) {
-            batch.nativeGpuPosition=true;
-            Require(std::isfinite(draw.textureQScale),"Native solid texture Q scale is nonfinite");
-            batch.nativeTextureQScale=draw.textureQScale;
-            batch.nativeLocalToClip=draw.localToClip;
-            Require(std::all_of(batch.nativeLocalToClip.begin(),batch.nativeLocalToClip.end(),
-                [](float v){return std::isfinite(v);}),"Native solid projection matrix is nonfinite");
-            batch.nativeClipMapping={{static_cast<float>(clipScale[0]),static_cast<float>(clipScale[1]),
-                static_cast<float>(clipOffset[0]),static_cast<float>(clipOffset[1])}};
-            Require(draw.strip!=nullptr,"Vulkan solid draw has no actual strip");const auto& strip=*draw.strip;
-            const auto count=strip.positions.size();Require(strip.textureCoordinates.size()==count && strip.colors.size()==count,
-                "Original strip vertex/color/UV extents differ");
-            Require(count<=48,"Vulkan strip exceeds the original packet vertex extent");
-            const bool lit=(draw.drawFlags&0xc0u)!=0;
-            if(lit || reflection)Require(draw.lightContext && draw.lightMaterial && strip.normals.size()==count,
-                "Lit strip lacks its source context, material or signed normal payload");
-            float scroll[2]{};
-            const auto* textureRecord=draw.orderingTexture ? draw.orderingTexture->descriptor->authoredRecord:
-                draw.texture ? draw.texture->descriptor->authoredRecord:nullptr;
-            const auto scrollMode=textureRecord && !reflection ? static_cast<std::int8_t>(textureRecord[0x79]):0;
-            if(scrollMode) {
-                // CreateTextureContext108D80..108E4C writes S,T,T,S to its
-                //+70 vector; UNPACK at10913C places it atVU30F. The ordinary
-                //strip program0E08/0F40 adds it before perspective division.
-                const bool override=textureAnimationScrollSpeed[0]!=0.0f || textureAnimationScrollSpeed[1]!=0.0f;
-                for(std::size_t axis=0;axis<2;++axis) {
-                    const auto rate=override ? textureAnimationScrollSpeed[axis]/
-                        static_cast<float>(static_cast<std::int16_t>(ReadU16(textureRecord+0x24+axis*2))):
-                        real(textureRecord+0x7c+axis*4);
-                    scroll[axis]=TextureInfo::GetScroll(frame.TextureTime(),rate,
-                        override ? textureAnimationScrollMode:scrollMode,
-                        override ? textureAnimationScrollInterval:real(textureRecord+0x84));
-                }
-            }
-            // A resident hit already owns validated first-use topology.
-            // The public source snapshot is still checked once per Gather.
-            VkSolidStripJob job;job.draw=&draw;
-            job.scroll={{scroll[0],scroll[1]}};job.lod=textureLod;
-            job.glyphBoundsIndex=glyphBoundsIndex;job.reflection=reflection;job.targetSample=targetSample;
-            job.lineTopology=batch.wireframe;
-            batch.nativeShadingIndex=nativeFrameShading.Capture(job,gatheredGlyphBounds);
-            bool prepare=false;auto* resident=residentGeometry.Acquire(job,prepare);
-            VkSolidTopology topology;
-            if(!resident) {
-                topology=DecodeNativeSolidTopology(strip,job.lineTopology);
-                job.count=topology.count;job.sourceOrder=topology.sourceOrder;
-            }
-            std::uint32_t firstVertex;
-            if(resident) {
-                firstVertex=resident->slot*static_cast<std::uint32_t>(VkResidentGeometryCache::VerticesPerSlot);
-                batch.residentGeometry=true;job.destination=0;job.residentOutput=resident->shadow.data();
-                residentFrameVertices+=job.count;
-                Require(residentFrameIndices+resident->indexCount<=std::numeric_limits<std::uint32_t>::max(),
-                    "Native resident frame index count exceeds32-bit draw range");
-                Require(gatheredResidentIndexSpans.size()<std::numeric_limits<std::uint32_t>::max(),
-                    "Native resident index span count exceeds32-bit range");
-                batch.first=static_cast<std::uint32_t>(residentFrameIndices);batch.count=resident->indexCount;
-                batch.nativeSpanFirst=static_cast<std::uint32_t>(gatheredResidentIndexSpans.size());batch.nativeSpanCount=1;
-                gatheredResidentIndexSpans.push_back(resident);residentFrameIndices+=resident->indexCount;
-            } else {
-                Require(output.size()+job.count<std::numeric_limits<std::uint32_t>::max(),
-                    "Vulkan frame vertex count exceeds32-bit index range");
-                firstVertex=static_cast<std::uint32_t>(output.size());job.destination=firstVertex;
-                output.resize(output.size()+job.count);prepare=true;
-            }
-            if(!resident)for(std::size_t index=0;index<topology.indexCount;++index)
-                elementIndices.push_back(firstVertex+topology.indices[index]);
-
-            job.workUnits=prepare ? NativePendingVertexWork(job):0;
-            if(job.workUnits) {
-                if(directSourcePreparation)
-                    PrepareNativeSolidStripVertices(job,job.residentOutput ? job.residentOutput:output.data());
-                else {nativePendingWork+=job.workUnits;nativeStripJobs.push_back(job);}
-            }
-        } else if(particle) {
-            Require(draw.particleGroup,"Particle draw lost its contiguous group");
-            constexpr auto recordSize=VkDrawBatch::ParticleRecordSize;
-            const auto tableLimit=std::min<std::size_t>(UINT32_MAX,
-                properties.limits.maxStorageBufferRange/sizeof(gatheredGlyphBounds[0]));
-            const auto availableRecords=gatheredGlyphBounds.size()<tableLimit ?
-                (tableLimit-gatheredGlyphBounds.size())/recordSize:0u;
-            const auto quadCount=draw.particleGroup->size();
-            if(options.streamTransformBatching && quadCount<=availableRecords) {
-                // Each quad is one native instance. Its four corners, depth,
-                // UVs and color are the exact values used by the indexed path.
-                batch.indexed=false;batch.particleQuads=true;
-                batch.first=static_cast<std::uint32_t>(gatheredGlyphBounds.size());
-                batch.count=static_cast<std::uint32_t>(quadCount);
-                for(const auto& quad:*draw.particleGroup) {
-                    for(std::size_t corner=0;corner<4;++corner) {
-                        const auto& xy=quad.clipXY[corner];
-                        const auto& uv=quad.uv[corner];
-                        float x=xy[0],y=xy[1];
-                        if(translation[0]!=0.0 || translation[1]!=0.0) {
-                            x=static_cast<float>(x*clipScale[0]+clipOffset[0]);
-                            y=static_cast<float>(y*clipScale[1]+clipOffset[1]);
-                        }
-                        if(!(std::isfinite(x) && std::isfinite(y) &&
-                            std::isfinite(uv[0]) && std::isfinite(uv[1])))
-                            throw std::runtime_error("Nonfinite projected particle corner");
-                        gatheredGlyphBounds.push_back({x,y,uv[0],uv[1]});
-                    }
-                    const auto particleColor=vulkanColor(quad.color,draw.alphaScale);
-                    if(!std::isfinite(quad.depth) || !std::isfinite(particleColor[3]))
-                        throw std::runtime_error("Nonfinite projected particle depth or alpha");
-                    gatheredGlyphBounds.push_back({quad.depth,textureLod[0],textureLod[1],0.0f});
-                    gatheredGlyphBounds.push_back(particleColor);
-                }
-            } else for(const auto& quad:*draw.particleGroup) {
-                const auto firstVertex=output.size();
-                const auto particleColor=vulkanColor(quad.color,draw.alphaScale);
-                for(std::size_t corner=0;corner<4;++corner) {
-                    std::array<float,4> point{{quad.clipXY[corner][0],quad.clipXY[corner][1],quad.depth,1.0f}};
-                    if(translation[0]!=0.0 || translation[1]!=0.0) {
-                        point[0]=static_cast<float>(point[0]*clipScale[0]+clipOffset[0]);
-                        point[1]=static_cast<float>(point[1]*clipScale[1]+clipOffset[1]);
-                    }
-                    append({point,{{quad.uv[corner][0],quad.uv[corner][1],1.0f}},particleColor});
-                }
-                for(const auto corner:{0u,1u,2u,1u,3u,2u})
-                    elementIndices.push_back(static_cast<std::uint32_t>(firstVertex+corner));
-            }
-            statistics.particles+=draw.particleGroup->size();
-        } else if(draw.kind==EcstasyDrawKind::WorldStrip || remap) {
-            Require(draw.worldStrip,"Vulkan world strip has no retained vertices");
-            const auto& strip=*draw.worldStrip;
-            const auto firstVertex=output.size();
-            if(strip.size()>=3)for(const auto& source:strip) {
-                auto vertexColor=vulkanColor(source.color,draw.alphaScale);
-                if(targetSample)vertexColor[3]*=128.0f/255.0f;
-                append({position(source.position.data()),source.textureCoordinate,vertexColor});
-            }
-            for(std::size_t triangle=2;triangle<strip.size();++triangle) {
-                const std::size_t triangleIndices[]={triangle-2+(triangle&1u),triangle-1-(triangle&1u),triangle};
-                for(auto index:triangleIndices)elementIndices.push_back(static_cast<std::uint32_t>(firstVertex+index));
-            }
-        } else {
-            Require(draw.polygon!=nullptr,"Vulkan polygon draw has no actual polygon");
-            // ePoly stores perimeter vertices; native triangles retain the
-            // source's0,1,3,2 packet strip winding without a crossed diagonal.
-            const std::size_t polygonIndices[]={0,1,3,1,2,3};
-            std::array<std::uint32_t,4> decoded{};unsigned decodedMask{};
-            for(auto index:polygonIndices) {
-                if(decodedMask&(1u<<index)) {elementIndices.push_back(decoded[index]);continue;}
-                const auto& source=draw.polygon->vertices[index];
-                auto vertexColor=vulkanColor(source.color,draw.alphaScale);
-                // Uploaded GS textures store alpha in raw8-bit units; the
-                // native color attachment already stores the shader's logical
-                // alpha. Undo only that upload-specific alpha conversion when
-                // sampling this GPU target through the common TFX0 shader.
-                if(targetSample)vertexColor[3]*=128.0f/255.0f;
-                auto projected=position(source.position.data());
-                auto sampledUV=source.textureCoordinate;
-                if(rearSample)sampledUV[0]=ecstasyNativeMirrorMaskedSampleU(sampledUV[0]);
-                if(filter && draw.sampledPreviousFrame && destination==0) {
-                    // The previous image already contains the translated
-                    // display. Sampling at current fragment pixel centres
-                    // keeps the history aligned up to the split boundary.
-                    sampledUV[0]=(batch.viewport.x+(projected[0]+1.0f)*0.5f*batch.viewport.width)/outputWidth;
-                    sampledUV[1]=(batch.viewport.y+(projected[1]+1.0f)*0.5f*batch.viewport.height)/outputHeight;
-                }
-                decoded[index]=append({projected,sampledUV,vertexColor});
-                decodedMask|=1u<<index;elementIndices.push_back(decoded[index]);
-            }
-        }
-        Require(elementIndices.size()<=std::numeric_limits<std::uint32_t>::max(),"Vulkan frame index count exceeds32-bit draw range");
-        if(!batch.residentGeometry && !batch.particleQuads)
-            batch.count=static_cast<std::uint32_t>(elementIndices.size())-batch.first;
-        if(batch.count && batch.scissor.extent.width && batch.scissor.extent.height) {
-            // A Vulkan draw is only a transport boundary. Concatenate adjacent
-            // triangles when every consumed GPU state value agrees. Original
-            // packet order, texture versions, alpha/depth, and target changes
-            // are untouched; no sorting or transparency approximation occurs.
-            if(!batches.empty() && batch.Continues(batches.back())) {
-                batches.back().count+=batch.count;batches.back().nativeSpanCount+=batch.nativeSpanCount;
-            } else batches.push_back(batch);
-        }
-    }
-    if(!directSourcePreparation) {
-        const auto prepareJob=[&](std::size_t jobIndex) {
-            const auto& job=nativeStripJobs[jobIndex];
-            PrepareNativeSolidStripVertices(job,job.residentOutput ? job.residentOutput:output.data());
-        };
-        if(nativePendingWork<8192 || nativeStripJobs.size()<64) {
-            for(std::size_t index=0;index<nativeStripJobs.size();++index)prepareJob(index);
-        } else {
-            // Chunk by actual cold vertices and available processors. The
-            // shared pool drains all disjoint writes, including failures,
-            // before resident publication or unwinding borrowed frame input.
-            const auto shares=static_cast<std::size_t>(nativeWorkers)*4;
-            const auto budget=std::clamp<std::size_t>(nativePendingWork/shares+(nativePendingWork%shares!=0),512,8192);
-            std::size_t first=0,work=0;
-            for(std::size_t index=0;index<nativeStripJobs.size();++index) {
-                work+=nativeStripJobs[index].workUnits;
-                if(work>=budget) {nativeWorkRanges.push_back({first,index+1});first=index+1;work=0;}
-            }
-            if(first<nativeStripJobs.size())nativeWorkRanges.push_back({first,nativeStripJobs.size()});
-            const auto workers=static_cast<unsigned>(std::min<std::size_t>(nativeWorkers,nativeWorkRanges.size()));
-            RunNativeSceneJobs(nativeWorkRanges.size(),[&](std::size_t rangeIndex) {
-                const auto& range=nativeWorkRanges[rangeIndex];
-                for(auto index=range.first;index<range.last;++index)prepareJob(index);
-            },1,workers);
-        }
-    }
-    residentGeometry.CompletePreparation();
-    ResolveNativeResidentIndices(residentGeometry,residentIndexCache,gatheredResidentIndexSpans,
-        elementIndices,batches,gatheredFixedIndexSlots,gatherSerial);
-
 }
 
 void EcstasyVulkanDevice::Storage::RecordDepthTransfers(const std::vector<EcstasyDepthTransfer>& requests,
@@ -11602,7 +5870,8 @@ void EcstasyVulkanDevice::Storage::PublishDepthTransfers()
                 const float sampleDepth=source[static_cast<std::size_t>(sampleY)*
                     static_cast<std::size_t>(copy.width)+static_cast<std::size_t>(sampleX)];
                 if(!std::isfinite(sampleDepth) || sampleDepth<0.0f || sampleDepth>1.0f) {valid=false;continue;}
-                value=static_cast<std::uint32_t>(std::llround((1.0-static_cast<double>(sampleDepth))*request.maximumDepth));
+                const double sourceZ=request.sourceDepthDirect?sampleDepth:1.0-static_cast<double>(sampleDepth);
+                value=static_cast<std::uint32_t>(std::llround(sourceZ*request.maximumDepth));
             }
             completedTile.values[static_cast<std::size_t>(y)*static_cast<std::size_t>(request.width)+
                 static_cast<std::size_t>(x)]=value;
@@ -11612,299 +5881,6 @@ void EcstasyVulkanDevice::Storage::PublishDepthTransfers()
         *request.destination=completedTile;
     }
     depthReadbacks.clear();
-}
-
-EcstasyNativeMirrorPresentation EcstasyVulkanDevice::Storage::MirrorPresentation(const EcstasyFrame& frame) const
-{
-    const bool needed=std::any_of(frame.Commands().begin(),frame.Commands().end(),
-        [](const EcstasyDrawCommand& draw) {
-            return (draw.target && draw.target->id==7) ||
-                (draw.sampledTarget && draw.sampledTarget->id==7);
-        });
-    if(!needed)return {};
-    const auto sourceExtent=frame.SourceDisplayExtent();
-    return ecstasyNativeMirrorPresentation(options.width,options.height,
-        static_cast<std::uint32_t>(sourceExtent[0]),static_cast<std::uint32_t>(sourceExtent[1]),
-        options.width,options.height,properties.limits.maxImageDimension2D);
-}
-
-bool EcstasyVulkanDevice::Storage::CanGatherBeforeCompletion(const EcstasyFrame& frame,
-    const EcstasyNativeMirrorPresentation& mirror,const VkNativeFrameTextureReferences& frameTextures)
-{
-    // Gather touches no native allocation or mapped GPU bytes when every
-    // image already matches the sealed source and all sampled extents exist.
-    // Texture replacement and target creation remain after the prior fence.
-    const auto targetReady=[&](std::int32_t id,std::uint32_t width,std::uint32_t height) {
-        const auto found=renderedTargets.find(id);
-        return found!=renderedTargets.end() && found->second.width==width && found->second.height==height;
-    };
-    if(!targetReady(0,options.width,options.height))return false;
-    std::array<const EcstasyRenderTarget*,15> readyTargets{};
-    std::array<unsigned,15> readyDescriptors{};
-    for(const auto& draw:frame.Commands()) {
-        if(!draw.target)return false;
-        for(const auto* target:{draw.target,draw.sampledTarget})if(target && target->id>=7) {
-            if(static_cast<std::size_t>(target->id)>=readyTargets.size())return false;
-            auto& ready=readyTargets[static_cast<std::size_t>(target->id)];
-            if(ready==target)continue;
-            if(!targetReady(target->id,target->id==7 ? mirror.rasterWidth:static_cast<std::uint32_t>(target->width),
-                target->id==7 ? mirror.rasterHeight:static_cast<std::uint32_t>(target->height)))return false;
-            ready=target;
-        }
-        if(draw.sampledTarget) {
-            const auto id=draw.sampledTarget->id>=7 ? draw.sampledTarget->id:0;
-            auto& ready=readyDescriptors[static_cast<std::size_t>(id)];
-            const unsigned context=draw.sampledPreviousFrame ? 2u:1u;
-            if(ready&context)continue;
-            const auto found=renderedTargets.find(id);
-            if(found==renderedTargets.end() ||
-                (draw.sampledPreviousFrame ? found->second.previousDescriptor:found->second.descriptor)==VK_NULL_HANDLE)return false;
-            ready|=context;
-        }
-    }
-    const auto& referenced=frameTextures.Get();
-    if(referenced.size()>4096 || textures.size()>4096)return false;
-    for(const auto& key:referenced) {
-        const auto found=textureIndices.find(key);
-        if(found==textureIndices.end())return false;
-        auto& texture=textures[found->second];
-        ++statistics.textureValidations;
-        if(!texture.Matches(*key.source))return false;
-        texture.validatedGather=gatherSerial;
-    }
-    return true;
-}
-
-void EcstasyVulkanDevice::Storage::RemapGatheredTextures(std::vector<VkDrawBatch>& batches) const
-{
-    // Fence-gated retirement may compact the texture vector after CPU
-    // preparation. Batches store indices, so repair them by their exact old
-    // image/context key. Target/fog/focus passes do not consume this index.
-    for(auto& batch:batches) {
-        if(batch.sampledTarget>=0 ||
-            !((batch.textureFunction>=0 && batch.textureFunction<=3) || batch.textureFunction==10))continue;
-        Require(batch.texture<gatheredTextureKeys.size(),"Prepared draw lost its cached texture key");
-        const auto found=textureIndices.find(gatheredTextureKeys[batch.texture]);
-        Require(found!=textureIndices.end(),"Texture retirement removed a referenced prepared image");
-        batch.texture=found->second;
-    }
-}
-
-std::uint32_t EcstasyVulkanDevice::Storage::AddBatchTexture(std::uint32_t page,std::size_t texture)
-{
-    auto& slot=batchTextureSlots[texture];
-    if(slot.page==page)return slot.first;
-    auto& images=texturePages[page].images;
-    if(images.size()==batchTextureCapacity*3u)return VkDrawBatch::NoTexturePage;
-    const auto& source=textures[texture];
-    constexpr auto layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    slot={page,static_cast<std::uint32_t>(images.size())};
-    images.push_back({source.sampler,source.image.view,layout});
-    images.push_back({source.magnifiedSampler,source.image.view,layout});
-    images.push_back({source.uiSampler,source.image.view,layout});
-    return slot.first;
-}
-
-void EcstasyVulkanDevice::Storage::UploadBatchTextures()
-{
-    Require(!nativeSubmissionPending,"Material descriptor update requires completed GPU draws");
-    for(auto& page:texturePages) {
-        if(!page.used)continue;
-        const auto same=[](const VkDescriptorImageInfo& left,const VkDescriptorImageInfo& right) {
-            return left.sampler==right.sampler && left.imageView==right.imageView && left.imageLayout==right.imageLayout;
-        };
-        if(page.textureGeneration==batchTextureGeneration && page.images.size()==page.uploadedImages.size() &&
-            std::equal(page.images.begin(),page.images.end(),page.uploadedImages.begin(),same))continue;
-        if(!page.pool) {
-            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,batchTextureCapacity*3u};
-            VkDescriptorPoolCreateInfo pool{};pool.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            pool.maxSets=1;pool.poolSizeCount=1;pool.pPoolSizes=&size;
-            vkRequired(vkCreateDescriptorPool(device,&pool,nullptr,&page.pool),"vkCreateDescriptorPool(batch textures)");
-        }
-        if(!page.descriptor) {
-            VkDescriptorSetAllocateInfo allocate{};allocate.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            allocate.descriptorPool=page.pool;allocate.descriptorSetCount=1;allocate.pSetLayouts=&batchTextureLayout;
-            vkRequired(vkAllocateDescriptorSets(device,&allocate,&page.descriptor),"vkAllocateDescriptorSets(batch textures)");
-        }
-        VkWriteDescriptorSet write{};write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet=page.descriptor;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.descriptorCount=static_cast<std::uint32_t>(page.images.size());write.pImageInfo=page.images.data();
-        WriteDescriptors(1,&write);
-        page.uploadedImages=page.images;
-        page.textureGeneration=batchTextureGeneration;
-    }
-}
-
-bool EcstasyVulkanDevice::Storage::PlanDraws()
-{
-    const auto& destinations=preparedFrame.destinations;
-    for(auto& list:targetDraws)list.clear();
-    for(auto& list:targetDependencies)list.clear();
-    targetDepthCanBeDiscarded.fill(true);
-    targetNativeDraws.fill(0);
-    for(auto& batch:gatheredBatches) {
-        Require(batch.target>=0 && batch.target<static_cast<std::int32_t>(targetDraws.size()),
-            "Vulkan draw has an invalid target owner");
-        const auto target=static_cast<std::size_t>(batch.target);
-        targetDraws[target].push_back(&batch);
-        if(!nativeMultiDraw)++targetNativeDraws[target];
-        if(batch.feedbackGroup || batch.textureFunction==5 || batch.textureFunction==6 || batch.textureFunction==8)
-            targetDepthCanBeDiscarded[target]=false;
-        if(batch.sampledTarget>=0 && !batch.sampledPreviousFrame &&
-            destinations.count(batch.sampledTarget)) {
-            auto& dependencies=targetDependencies[static_cast<std::size_t>(batch.target)];
-            if(std::find(dependencies.begin(),dependencies.end(),batch.sampledTarget)==dependencies.end())
-                dependencies.push_back(batch.sampledTarget);
-        }
-    }
-    bool hasIndirectDraws=false;
-    for(auto& page:texturePages) {page.used=false;page.images.clear();}
-    if(batchTextureCapacity)batchTextureSlots.assign(textures.size(),TextureSlot{});
-    if(nativeMultiDraw) {
-        // The frame SSBO supplies per-subdraw data without touching resident
-        // geometry. Reuse the previous exact transform in constant time.
-        const auto maxTableEntries=std::min<std::size_t>(UINT32_MAX,
-            properties.limits.maxStorageBufferRange/sizeof(gatheredGlyphBounds[0]));
-        std::array<std::uint32_t,23> lastTransformKey{};
-        std::uint32_t lastTransformIndex=UINT32_MAX;
-        const auto captureTransform=[&](const VkDrawBatch& batch,std::uint32_t textureIndex) {
-            std::array<std::uint32_t,23> key{};
-            std::memcpy(key.data(),batch.nativeLocalToClip.data(),sizeof(batch.nativeLocalToClip));
-            std::memcpy(key.data()+16,batch.nativeClipMapping.data(),sizeof(batch.nativeClipMapping));
-            std::memcpy(key.data()+20,&batch.nativeTextureQScale,sizeof(float));
-            key[21]=batch.nativeShadingIndex;
-            key[22]=textureIndex;
-            if(lastTransformIndex!=UINT32_MAX && key==lastTransformKey)return lastTransformIndex;
-            const auto first=static_cast<std::uint32_t>(gatheredGlyphBounds.size());
-            for(std::size_t column=0;column<4;++column) {
-                std::array<float,4> value{};
-                std::copy_n(batch.nativeLocalToClip.data()+column*4,4,value.data());
-                gatheredGlyphBounds.push_back(value);
-            }
-            gatheredGlyphBounds.push_back(batch.nativeClipMapping);
-            std::array<float,4> parameters{{batch.nativeTextureQScale,0,0,0}};
-            std::memcpy(&parameters[1],&batch.nativeShadingIndex,sizeof(batch.nativeShadingIndex));
-            std::memcpy(&parameters[2],&textureIndex,sizeof(textureIndex));
-            gatheredGlyphBounds.push_back(parameters);
-            lastTransformKey=key;lastTransformIndex=first;return first;
-        };
-        std::uint32_t activeTexturePage=0;
-        for(std::size_t target=0;target<targetDraws.size();++target) {
-            auto& packets=targetDraws[target];
-            auto& drawCount=targetNativeDraws[target];
-            for(std::size_t first=0;first<packets.size();) {
-                const auto& candidate=*packets[first];
-                std::size_t end=first+1;
-                if(!candidate.indexed || !candidate.depth || candidate.postProcess ||
-                    candidate.feedbackGroup || candidate.textureFunction>=4) {
-                    ++drawCount;
-                    first=end;
-                    continue;
-                }
-
-                // Keep blend, depth, pipeline, buffers, viewport and relative
-                // order exact. Only ordinary textures can vary within a run.
-                const bool canIndexTextures=batchTextureCapacity && candidate.nativeGpuPosition &&
-                    candidate.sampledTarget<0 && !candidate.screenLinearColor && !candidate.untextured;
-                // A table draw needs another pipeline variant and a table
-                // binding. Use it only when a run eliminates several original
-                // draws. Short mixed runs keep the already resident path.
-                constexpr std::size_t minimumTextureChanges=3;
-                std::size_t textureChanges=0,firstTextureChange=0;
-                auto previousTexture=candidate.texture;
-                const auto transformsRemaining=gatheredGlyphBounds.size()<maxTableEntries ?
-                    (maxTableEntries-gatheredGlyphBounds.size())/6:0u;
-                const auto scanEnd=candidate.nativeGpuPosition ?
-                    first+std::min(packets.size()-first,std::max<std::size_t>(1,transformsRemaining)):packets.size();
-                while(end<scanEnd && packets[end]->SameDrawState(candidate,canIndexTextures)) {
-                    const auto texture=packets[end]->texture;
-                    if(texture!=previousTexture) {
-                        if(textureChanges==0)firstTextureChange=end;
-                        ++textureChanges;previousTexture=texture;
-                    }
-                    ++end;
-                }
-                bool mixedTextures=textureChanges>=minimumTextureChanges;
-                if(mixedTextures) {
-                    if(texturePages.empty())texturePages.emplace_back();
-                    if(AddBatchTexture(activeTexturePage,candidate.texture)==VkDrawBatch::NoTexturePage) {
-                        ++activeTexturePage;
-                        if(texturePages.size()==activeTexturePage)texturePages.emplace_back();
-                        (void)AddBatchTexture(activeTexturePage,candidate.texture);
-                    }
-                    textureChanges=0;previousTexture=candidate.texture;
-                    auto index=first+1;
-                    for(;index<end;++index) {
-                        const auto texture=packets[index]->texture;
-                        if(AddBatchTexture(activeTexturePage,texture)==VkDrawBatch::NoTexturePage)break;
-                        if(texture!=previousTexture) {
-                            ++textureChanges;previousTexture=texture;
-                        }
-                    }
-                    mixedTextures=textureChanges>=minimumTextureChanges;
-                    end=index;
-                }
-                if(!mixedTextures && firstTextureChange)
-                    end=std::min(end,firstTextureChange);
-
-                if(end>first+1) {
-                    hasIndirectDraws=true;
-                    if(mixedTextures)texturePages[activeTexturePage].used=true;
-                    for(std::size_t index=first;index<end;++index) {
-                        auto& batch=*packets[index];
-                        std::uint32_t textureIndex=0;
-                        if(mixedTextures) {
-                            batch.texturePage=activeTexturePage;
-                            textureIndex=batchTextureSlots[batch.texture].first;
-                        }
-                        if(batch.nativeGpuPosition)batch.nativeTransformIndex=captureTransform(batch,textureIndex);
-                        batch.nativeIndirectCount=static_cast<std::uint32_t>(end-index);
-                    }
-                }
-                const auto count=end-first;
-                const auto limit=properties.limits.maxDrawIndirectCount;
-                drawCount+=count/limit+(count%limit!=0);
-                first=end;
-            }
-        }
-    }
-    if(hasIndirectDraws) {
-        auto& indirectOffsets=preparedFrame.indirectOffsets;
-        nativeDrawCommands.clear();nativeDrawCommands.reserve(gatheredBatches.size());
-        for(std::size_t targetIndex=0;targetIndex<targetDraws.size();++targetIndex) {
-            indirectOffsets[targetIndex]=static_cast<VkDeviceSize>(nativeDrawCommands.size())*sizeof(VkDrawIndexedIndirectCommand);
-            for(const auto* packet:targetDraws[targetIndex])
-                nativeDrawCommands.push_back({packet->count,1,packet->first,0,packet->nativeTransformIndex});
-        }
-    }
-    return hasIndirectDraws;
-}
-
-void EcstasyVulkanDevice::Storage::PrepareDrawPipelines(const VkFogDepthPlan& mainFogPlan)
-{
-    // Pipeline handles own no per-frame descriptors or mapped buffers.
-    // Select them while the preceding submission can still be in use.
-    for(const auto id:preparedFrame.destinations) {
-        const auto index=static_cast<std::size_t>(id);
-        const auto& packets=targetDraws[index];
-        auto& prepared=preparedTargetPipelines[index];
-        prepared.clear();
-        prepared.reserve(packets.size());
-        bool previousSamplesDepth=false;
-        for(std::size_t packet=0;packet<packets.size();++packet) {
-            const auto& batch=*packets[packet];
-            const bool samplesDepth=id==0 && mainFogPlan.present && mainFogPlan.direct &&
-                packet>=mainFogPlan.first && packet<=mainFogPlan.last;
-            const auto pipeline=packet && packets[packet-1]->nativeIndirectCount>1 &&
-                samplesDepth==previousSamplesDepth ? prepared.back():Pipeline(batch,samplesDepth);
-            prepared.push_back(pipeline);
-            previousSamplesDepth=samplesDepth;
-            if(batch.textureFunction==8) {
-                VkDrawBatch tap;tap.target=-1;tap.blend=0x01020200u;tap.depth=tap.depthWrite=false;
-                tap.textureFunction=7;tap.postProcess=true;(void)Pipeline(tap);
-            }
-        }
-    }
 }
 
 void EcstasyVulkanDevice::Storage::BeginRecordedCommands()
@@ -11917,88 +5893,76 @@ void EcstasyVulkanDevice::Storage::BeginRecordedCommands()
     }
 }
 
-void EcstasyVulkanDevice::Storage::RecordPresentTransfer(std::uint32_t swapIndex)
+bool EcstasyVulkanDevice::Storage::RenderPreparedImage()
 {
-    if(swapchain) {
-        Barrier(swapImages[swapIndex],VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkImageBlit blit{};blit.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};blit.dstSubresource=blit.srcSubresource;
-        blit.srcOffsets[1]={static_cast<std::int32_t>(options.width),static_cast<std::int32_t>(options.height),1};
-        const double presentationScale=std::min(static_cast<double>(presentationExtent.width)/options.logicalWidth,
-            static_cast<double>(presentationExtent.height)/options.logicalHeight);
-        const auto presentWidth=std::min(presentationExtent.width,static_cast<std::uint32_t>(std::lround(options.logicalWidth*presentationScale)));
-        const auto presentHeight=std::min(presentationExtent.height,static_cast<std::uint32_t>(std::lround(options.logicalHeight*presentationScale)));
-        const auto presentLeft=static_cast<std::int32_t>((presentationExtent.width-presentWidth)/2);
-        const auto presentTop=static_cast<std::int32_t>((presentationExtent.height-presentHeight)/2);
-        blit.dstOffsets[0]={presentLeft,presentTop,0};
-        blit.dstOffsets[1]={presentLeft+static_cast<std::int32_t>(presentWidth),presentTop+static_cast<std::int32_t>(presentHeight),1};
-        if(presentWidth!=presentationExtent.width || presentHeight!=presentationExtent.height) {
-            const VkClearColorValue black{{0,0,0,1}};
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-            vkCmdClearColorImage(commands,swapImages[swapIndex],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&range);
-            // The image-wide clear and the centered blit overlap. Preserve
-            // their write order even when the driver executes transfers in
-            // parallel; the completed black borders remain outside the blit.
-            Barrier(swapImages[swapIndex],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        }
-        vkCmdBlitImage(commands,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,swapImages[swapIndex],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,
-            sharpScaling || (presentWidth==options.width && presentHeight==options.height) ? VK_FILTER_NEAREST:VK_FILTER_LINEAR);
-        Barrier(swapImages[swapIndex],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    }
+    if(!CanRenderPrepared())return false;
+    const auto started=std::chrono::steady_clock::now();
+    const auto previous=statistics;
+    statistics={};statistics.gpuMilliseconds=previous.gpuMilliseconds;
+    statistics.completedGpuFrame=previous.completedGpuFrame;statistics.gpuTimeAvailable=previous.gpuTimeAvailable;
+    statistics.availableCpuThreads=previous.availableCpuThreads;statistics.nativeBatchBytes=sizeof(VkDrawBatch);
+    statistics.presentationTarget=swapchain!=VK_NULL_HANDLE;statistics.reusedPreparation=true;
+    const auto serial=++nextSubmission;
+    statistics.queueWaitMilliseconds=queueDispatch->Enqueue({VK_NULL_HANDLE,VK_NULL_HANDLE,serial,PresentationSource()});
+    statistics.submittedFrame=serial;
+    statistics.recordSubmitMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    CollectQueueResults();return true;
 }
 
-void EcstasyVulkanDevice::Storage::SubmitRecordedCommands(std::uint32_t swapIndex)
+void EcstasyVulkanDevice::Storage::SubmitRecordedCommands()
 {
     if(timestampQueries)vkCmdWriteTimestamp(commands,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestampQueries,1);
     vkRequired(vkEndCommandBuffer(commands),"vkEndCommandBuffer");
-    VkSubmitInfo submission{};submission.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;submission.commandBufferCount=1;submission.pCommandBuffers=&commands;
-    const VkPipelineStageFlags waitStage=VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if(swapchain) {
-        submission.waitSemaphoreCount=1;submission.pWaitSemaphores=&acquired;submission.pWaitDstStageMask=&waitStage;
-        submission.signalSemaphoreCount=1;submission.pSignalSemaphores=&presentationSemaphores[swapIndex];
-    }
     vkRequired(vkResetFences(device,1,&fence),"vkResetFences");
-    vkRequired(vkQueueSubmit(queue,1,&submission,fence),"vkQueueSubmit");
-    statistics.submittedFrame=++nextSubmission;
-    nativeSubmissionPending=true;
-    if(timestampQueries)querySubmission=statistics.submittedFrame;
+    if(++presentationGeneration==0) {presentationGeneration=1;queueDispatch->InvalidateImages();}
+    const auto serial=++nextSubmission;
+    statistics.queueWaitMilliseconds+=queueDispatch->Enqueue({commands,fence,serial,PresentationSource()});
+    sceneSubmission=serial;statistics.submittedFrame=serial;nativeSubmissionPending=true;
+    if(timestampQueries)querySubmission=serial;
 }
 
-void EcstasyVulkanDevice::Storage::PresentSwapchainImage(std::uint32_t swapIndex)
+void EcstasyVulkanDevice::Storage::CollectQueueResults()
 {
-    if(swapchain) {
-        VkPresentInfoKHR present{};present.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        present.waitSemaphoreCount=1;present.pWaitSemaphores=&presentationSemaphores[swapIndex];
-        present.swapchainCount=1;present.pSwapchains=&swapchain;present.pImageIndices=&swapIndex;
-        VkResult result;
-        const auto presentBegin=std::chrono::steady_clock::now();
-        result=vkQueuePresentKHR(queue,&present);
-        statistics.presentMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-presentBegin).count();
-        statistics.presentAccepted=result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR;
-
-        if(result!=VK_SUCCESS && result!=VK_SUBOPTIMAL_KHR && result!=VK_ERROR_OUT_OF_DATE_KHR)
-            vkRequired(result,"vkQueuePresentKHR");
-        // This is queue submission, not proof of a vertical interval.
-        // Source-clock cadence is published from measured native QPC time.
-        if(result==VK_SUBOPTIMAL_KHR || result==VK_ERROR_OUT_OF_DATE_KHR) {
-            vkRequired(vkDeviceWaitIdle(device),"vkDeviceWaitIdle(swapchain)");CloseTargets();CreateTargets();
-        }
+    const auto result=queueDispatch->Snapshot();VkNativeQueueDispatch::Check(result);
+    statistics.asynchronousPresentation=true;statistics.acceptedPresentCount=result.accepted;
+    statistics.presentationFenceSync=presentFenceSync;
+    statistics.drawDataStaged=stagedDrawData;
+    statistics.drawDataDeviceLocal=(drawDataMemoryFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
+    statistics.pcieLinkGeneration=pcieLink.generation;statistics.pcieLinkWidth=pcieLink.width;
+    statistics.queueOnWindowThread=queueDispatch->OnWindowThread();
+    statistics.nativePresentMode=static_cast<std::uint32_t>(nativePresentMode);
+    statistics.queueCompletedJobs=result.jobs-queueStatistics.jobs;
+    statistics.queueSubmitMilliseconds=static_cast<double>(result.submitNanoseconds-queueStatistics.submitNanoseconds)*1.0e-6;
+    statistics.presentMilliseconds=static_cast<double>(result.presentNanoseconds-queueStatistics.presentNanoseconds)*1.0e-6;
+    statistics.acquireMilliseconds=static_cast<double>(result.acquireNanoseconds-queueStatistics.acquireNanoseconds)*1.0e-6;
+    statistics.acquireHostWaitMilliseconds=static_cast<double>(result.acquireWaitNanoseconds-queueStatistics.acquireWaitNanoseconds)*1.0e-6;
+    statistics.presentRecycleWaitMilliseconds=static_cast<double>(result.recycleWaitNanoseconds-queueStatistics.recycleWaitNanoseconds)*1.0e-6;
+    statistics.presentationBlits=result.blits-queueStatistics.blits;
+    statistics.presentationImageReuses=result.reuses-queueStatistics.reuses;
+    statistics.presentationRetireBatches=result.retireBatches-queueStatistics.retireBatches;
+    queueStatistics=result;
+    if(result.recreateAt>handledRecreate) {
+        handledRecreate=result.recreateAt;queueNeedsRecreation=true;
     }
 }
 
 bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
 {
+    RefreshQueueState();
+    if(queueNeedsRecreation) {
+        DrainQueue();
+        vkRequired(vkDeviceWaitIdle(device),"vkDeviceWaitIdle(async swapchain recreate)");CloseTargets();CreateTargets();
+        queueNeedsRecreation=false;
+        if(!frame)return false;
+    }
     const bool reuse=frame==nullptr;
-    if(reuse) {
-        if(!CanRenderPrepared())return false;
-    } else {
+    if(reuse)return RenderPreparedImage();
+    else {
         Require(frame->State()==EcstasyFrame::Phase::Ready,"Vulkan accepts only a sealed original frame");
         CapturePreparedInputs(*frame);
     }
     using Clock=std::chrono::steady_clock;
+    textureCopies.clear();textureCopyRegions.clear();textureUploadBarriers.clear();
     const auto renderBegin=Clock::now();
     const auto milliseconds=[](Clock::duration duration) {return std::chrono::duration<double,std::milli>(duration).count();};
     const auto lastGpu=statistics.gpuMilliseconds;
@@ -12008,8 +5972,14 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     statistics.gpuTimeAvailable=lastGpuAvailable;
     statistics.presentationTarget=swapchain!=VK_NULL_HANDLE;
     statistics.availableCpuThreads=NativeSceneEffectiveHardwareConcurrency();
+    statistics.deviceGeneratedCommands=nativeGeneratedCommands;
+    retainFrameDrawCommands=options.retainDrawCommands && options.parallelCommandRecording &&
+        nativeMultiDraw && statistics.availableCpuThreads>1;
+    statistics.nativeBatchBytes=sizeof(VkDrawBatch);
     statistics.reusedPreparation=reuse;
-    decodedBeforeFence.clear();
+    statistics.drawDataStaged=stagedDrawData;
+    statistics.drawDataDeviceLocal=(drawDataMemoryFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
+    ClearDecodedUploads();
     if(!reuse)BeginGather();
 
     auto& data=gatheredVertices;auto& elementIndices=gatheredIndices;auto& batches=gatheredBatches;
@@ -12030,25 +6000,34 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     };
     auto mirrorPixels=frame ? MirrorPresentation(*frame):EcstasyNativeMirrorPresentation{};
     bool prepared=false;
+    if(nativeSubmissionPending)queueDispatch->EnsureSubmitted(sceneSubmission);
     const auto previousStatus=nativeSubmissionPending ? vkGetFenceStatus(device,fence):VK_SUCCESS;
     if(previousStatus!=VK_NOT_READY)vkRequired(previousStatus,"vkGetFenceStatus(previous native submission)");
     else if(frame) {
         if(CanGatherBeforeCompletion(*frame,mirrorPixels,*frameTextures)) {
             gatheredTextureKeys.clear();gatheredTextureKeys.reserve(textures.size());
             for(const auto& texture:textures)gatheredTextureKeys.push_back({texture.source,texture.repeatedPadding});
-            prepare();prepared=true;
+            prepare();prepared=true;statistics.gatheredBeforeFence=true;
         } else {
             const auto begin=Clock::now();
             DecodeUploadsBeforeFence(*frameTextures);
             statistics.gatherMilliseconds+=milliseconds(Clock::now()-begin);
         }
     }
+    // A completed/no previous submission used to decode every first-use
+    // texture serially inside Gather. Prepare the same bounded immutable
+    // inputs through the shared CPU pool on cold scenes too. GPU image
+    // creation/upload and descriptor publication keep their original order.
+    if(frame && !prepared && decodedBeforeFence.empty() && previousStatus==VK_SUCCESS) {
+        const auto begin=Clock::now();
+        DecodeUploadsBeforeFence(*frameTextures);
+        statistics.gatherMilliseconds+=milliseconds(Clock::now()-begin);
+    }
     bool completedSubmission=false;
     if(nativeSubmissionPending) {
         if(previousStatus==VK_NOT_READY) {
             const auto waitBegin=Clock::now();
-            vkRequired(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX),
-                "vkWaitForFences(previous native submission)");
+            WaitSceneFence(fence,"vkWaitForFences(previous native submission)");
             statistics.fenceWaitMilliseconds=milliseconds(Clock::now()-waitBegin);
         }
         PublishGpuTime();
@@ -12056,41 +6035,25 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         ++completedFrameSerial;
         completedSubmission=true;
     }
-    std::uint32_t swapIndex{};
-    if(swapchain) {
-
-        auto acquiredResult=vkAcquireNextImageKHR(device,swapchain,UINT64_MAX,acquired,VK_NULL_HANDLE,&swapIndex);
-        if(acquiredResult==VK_ERROR_OUT_OF_DATE_KHR) {
-            vkRequired(vkDeviceWaitIdle(device),"vkDeviceWaitIdle(recreate)");CloseTargets();CreateTargets();
-            // Surface recreation can also change the native render extent.
-            // Rebuild through the same Gather after its new targets exist.
-            if(reuse)return false; // No image was acquired or frame submitted.
-            prepared=false;mirrorPixels=MirrorPresentation(*frame);
-            acquiredResult=vkAcquireNextImageKHR(device,swapchain,UINT64_MAX,acquired,VK_NULL_HANDLE,&swapIndex);
-        }
-        if(acquiredResult!=VK_SUBOPTIMAL_KHR)vkRequired(acquiredResult,"vkAcquireNextImageKHR");
-    }
-    // Acquiring an obsolete swapchain can retire its depth target. Preserve
-    // that cancellation before publishing samples from the completed image.
+    // Target recreation above retires its depth requests before any completed
+    // source samples can be published into a replacement target.
     if(completedSubmission)PublishDepthTransfers();
     // The previous GPU submission is complete, so its mapped/staging memory
     // and command buffer can now be reused without an in-flight hazard.
     ClearFrameAllocations();
     vkRequired(vkResetCommandBuffer(commands,0),"vkResetCommandBuffer");
-    if(reuse) {
-        BeginRecordedCommands();
-        RecordPresentTransfer(swapIndex);
-        SubmitRecordedCommands(swapIndex);
-        statistics.recordSubmitMilliseconds=std::max(0.0,milliseconds(Clock::now()-renderBegin)-
-            statistics.fenceWaitMilliseconds);
-        PresentSwapchainImage(swapIndex);
-        return true;
-    }
     ResetRecordingLanes();
     if(frame) {
+        const auto previousTextureCount=textures.size();
         const bool texturesReindexed=RetireUnusedTextures(*frameTextures);
-        if(prepared && texturesReindexed)RemapGatheredTextures(batches);
+        statistics.textureRetirements=previousTextureCount-textures.size();
+        if(prepared && texturesReindexed) {
+            RemapGatheredTextures(batches);statistics.preparedTextureRemap=true;
+        }
         preparedFrame.textureKeys=frameTextures->Get().size();
+        const auto begin=Clock::now();
+        PrepareDecodedImages();
+        statistics.gatherMilliseconds+=milliseconds(Clock::now()-begin);
     }
     // With no source mutation, every cached native descriptor remains live.
     // Retirement runs at the next genuine source capture, after its fence;
@@ -12142,8 +6105,10 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     // and captured draw values are rebuilt for each changed source state.
     // Display passes still run for unchanged presentations.
     if(!prepared)prepare();
+    FlushTextureCopies();
     if(batchTextureCapacity)UploadBatchTextures();
-    decodedBeforeFence.clear();
+    PrepareTrackDescriptors(batches);
+    ClearDecodedUploads();
     // Prepare feedback descriptors before recording any draw that needs them.
     for(const auto& batch:batches)if(batch.feedbackGroup) {
         const auto* source=batch.textureFunction==10 ? &textures.at(batch.texture):nullptr;
@@ -12196,7 +6161,7 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             const auto offset=static_cast<VkDeviceSize>(slot)*VkResidentGeometryCache::SlotBytes;
             const auto bytes=static_cast<VkDeviceSize>(entry.count)*sizeof(VkVertex);
             auto* mapped=static_cast<std::byte*>(staged ? residentStaging.mapped:residentVertices.mapped);
-            std::memcpy(mapped+static_cast<std::size_t>(offset),entry.shadow.data(),static_cast<std::size_t>(bytes));
+            std::memcpy(mapped+static_cast<std::size_t>(offset),entry.payload->shadow.data(),static_cast<std::size_t>(bytes));
             residentCopies.push_back({offset,offset,bytes});residentPendingUploads.push_back(slot);
             residentUploadBytes+=bytes;
         }
@@ -12232,7 +6197,7 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         for(const auto slot:gatheredFixedIndexSlots) {
             const auto& entry=residentGeometry.Entry(slot);
             if(entry.indicesUploaded)continue;
-            upload(slot*VkResidentGeometryCache::IndicesPerSlot,entry.indices.data(),entry.indexCount);
+            upload(slot*VkResidentGeometryCache::IndicesPerSlot,entry.payload->indices.data(),entry.indexCount);
             residentFixedIndexPendingUploads.push_back(slot);
         }
         for(auto* entry:residentIndexCache.Active()) {
@@ -12244,6 +6209,40 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             vkCmdCopyBuffer(commands,residentIndexStaging.buffer,residentIndices.buffer,
                 static_cast<std::uint32_t>(residentIndexCopies.size()),residentIndexCopies.data());
     }
+    if(!gatheredTrackUv.empty()) {
+        const auto bytes=static_cast<VkDeviceSize>(gatheredTrackUv.size()*sizeof(VkTrackUv));
+        if(trackUvBuffer.size<bytes) {
+            Destroy(trackUvBuffer);CreateBuffer(trackUvBuffer,(bytes+65535)&~VkDeviceSize(65535),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,hostFlags,true);
+        }
+        std::memcpy(trackUvBuffer.mapped,gatheredTrackUv.data(),static_cast<std::size_t>(bytes));
+    }
+    residentTrackUvPendingUploads.clear();residentTrackUvCopies.clear();
+    VkDeviceSize residentTrackUvUploadBytes=0;
+    for(const auto slot:residentGeometry.Active()) {
+        const auto& entry=residentGeometry.Entry(slot);
+        if(!entry.source->pcTrack)continue;
+        Require(entry.prepared && entry.payload->trackUv,"Resident source track lost its extra UV owner");
+        const auto capacity=static_cast<VkDeviceSize>(residentGeometry.Capacity()*
+            VkResidentGeometryCache::VerticesPerSlot*sizeof(VkTrackUv));
+        if(residentTrackUv.size<capacity ||
+            (staged ? residentTrackUvStaging.size<capacity || !residentTrackUvStaging.mapped:!residentTrackUv.mapped)) {
+            Destroy(residentTrackUv);Destroy(residentTrackUvStaging);residentGeometry.InvalidateTrackUvUploads();
+            CreateBuffer(residentTrackUv,capacity,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|
+                (staged ? VK_BUFFER_USAGE_TRANSFER_DST_BIT:0),
+                staged ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:directFlags,!staged);
+            if(staged)CreateBuffer(residentTrackUvStaging,capacity,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,hostFlags,true);
+        }
+        if(entry.trackUvUploaded)continue;
+        const auto offset=static_cast<VkDeviceSize>(slot)*VkResidentGeometryCache::VerticesPerSlot*sizeof(VkTrackUv);
+        const auto bytes=static_cast<VkDeviceSize>(entry.count)*sizeof(VkTrackUv);
+        auto* mapped=static_cast<std::byte*>(staged ? residentTrackUvStaging.mapped:residentTrackUv.mapped);
+        std::memcpy(mapped+static_cast<std::size_t>(offset),entry.payload->trackUv->data(),static_cast<std::size_t>(bytes));
+        residentTrackUvCopies.push_back({offset,offset,bytes});residentTrackUvPendingUploads.push_back(slot);
+        residentTrackUvUploadBytes+=bytes;
+    }
+    if(staged && !residentTrackUvCopies.empty())
+        vkCmdCopyBuffer(commands,residentTrackUvStaging.buffer,residentTrackUv.buffer,
+            static_cast<std::uint32_t>(residentTrackUvCopies.size()),residentTrackUvCopies.data());
     const bool grewVertices=vertices.size<vertexBytes;
     if(grewVertices) {
         const auto capacity=std::max(vertexBytes,vertices.size+vertices.size/2);
@@ -12285,8 +6284,8 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             vkCmdCopyBuffer(commands,indexStaging.buffer,indices.buffer,1,&copy);
         }
     }
-    if(staged && (uploadVertices || uploadIndices || residentUploadBytes || residentIndexUploadBytes)) {
-        VkBufferMemoryBarrier barriers[4]{};
+    if(staged && (uploadVertices || uploadIndices || residentUploadBytes || residentIndexUploadBytes || residentTrackUvUploadBytes)) {
+        VkBufferMemoryBarrier barriers[5]{};
         std::uint32_t count{};
         const auto addBarrier=[&](VkBuffer buffer,VkDeviceSize bytes,VkAccessFlags access) {
             auto& barrier=barriers[count++];barrier.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -12299,41 +6298,41 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         if(uploadIndices)addBarrier(indices.buffer,indexBytes,VK_ACCESS_INDEX_READ_BIT);
         if(residentUploadBytes)addBarrier(residentVertices.buffer,residentVertices.size,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
         if(residentIndexUploadBytes)addBarrier(residentIndices.buffer,residentIndices.size,VK_ACCESS_INDEX_READ_BIT);
+        if(residentTrackUvUploadBytes)addBarrier(residentTrackUv.buffer,residentTrackUv.size,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
         vkCmdPipelineBarrier(commands,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
             0,0,nullptr,count,barriers,0,nullptr);
     }
     const auto glyphBytes=static_cast<VkDeviceSize>(gatheredGlyphBounds.size()*sizeof(gatheredGlyphBounds[0]));
+    statistics.residentVertexUploadBytes=residentUploadBytes+residentTrackUvUploadBytes;
+    statistics.transientVertexUploadBytes=vertexDataBytes;
+    statistics.transientIndexUploadBytes=elementIndices.size()*sizeof(std::uint32_t);
     Require(glyphBytes<=properties.limits.maxStorageBufferRange,
         "Native frame shading/transform/glyph data exceeds the physical device storage-buffer range");
-    const bool grewGlyphTable=glyphBounds.size<glyphBytes;
+    bool grewGlyphTable=false;
+    if(glyphBounds.size<glyphBytes || gatheredGlyphBounds.size()>1)
+        grewGlyphTable=UploadDrawData(glyphBounds,frameDataStaging,gatheredGlyphBounds.data(),glyphBytes,
+            properties.limits.maxStorageBufferRange,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,"frame-data",&frameUploadCache);
     if(grewGlyphTable) {
-        Destroy(glyphBounds);CreateBuffer(glyphBounds,(glyphBytes+4095)&~VkDeviceSize(4095),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,hostFlags,true);
         const VkDescriptorBufferInfo info{glyphBounds.buffer,0,glyphBounds.size};
         VkWriteDescriptorSet write{};write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;write.dstSet=frameDescriptor;
         write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&info;
         WriteDescriptors(1,&write);
     }
-    if(grewGlyphTable || (gatheredGlyphBounds.size()>1)) {
-        std::memcpy(glyphBounds.mapped,gatheredGlyphBounds.data(),static_cast<std::size_t>(glyphBytes));
-    }
     vkCmdBindDescriptorSets(commands,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelineLayout,1,1,&frameDescriptor,0,nullptr);
 
-    VkClearValue clear[2]{};clear[0].color.float32[3]=1;clear[1].depthStencil.depth=1;
+    VkClearValue clear[2]{};clear[0].color.float32[3]=1;clear[1].depthStencil.depth=frame->SourceDepthDirect()?0.0f:1.0f;
     // The CPU draw plan was built from the final index spans during Gather.
     // Only the mapped GPU upload requires the completed previous fence.
     auto& indirectOffsets=preparedFrame.indirectOffsets;
     if(hasIndirectDraws) {
         const auto bytes=static_cast<VkDeviceSize>(nativeDrawCommands.size())*sizeof(VkDrawIndexedIndirectCommand);
-        if(bytes>indirectCommands.size) {
-            VkNativeBuffer replacement;
-            try {CreateBuffer(replacement,(bytes+65535u)&~VkDeviceSize(65535u),
-                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,hostFlags,true);}
-            catch(...) {Destroy(replacement);throw;}
-            Destroy(indirectCommands);indirectCommands=replacement;
-        }
-        if(bytes)std::memcpy(indirectCommands.mapped,nativeDrawCommands.data(),static_cast<std::size_t>(bytes));
+        if(bytes)UploadDrawData(indirectCommands,indirectStaging,nativeDrawCommands.data(),bytes,
+            std::numeric_limits<VkDeviceSize>::max(),VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_ACCESS_INDIRECT_COMMAND_READ_BIT|(nativeGeneratedCommands?VK_ACCESS_COMMAND_PREPROCESS_READ_BIT_EXT:0),
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|(nativeGeneratedCommands?VK_PIPELINE_STAGE_COMMAND_PREPROCESS_BIT_EXT:0),"indirect",&indirectUploadCache);
     }
+    BuildGeneratedCommands();
     // Complete resource creation and any recording invalidation BEFORE the
     // first secondary is linked into this primary. A later lane reset would
     // also invalidate the primary that already references those buffers.
@@ -12348,49 +6347,67 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         const auto fogPlan=id==0 ? mainFogPlan:VkFogDepthPlan{};
         const auto& preparedPipelines=preparedTargetPipelines[static_cast<std::size_t>(id)];
         Require(preparedPipelines.size()==packets.size(),"Prepared pipeline selection lost its native packet range");
-        const auto recordRange=[&](VkCommandBuffer recordCommands,
+        const auto recordRange=[&](auto& recorder,
             std::size_t firstPacket,std::size_t lastPacket)->std::uint64_t {
-            VkBuffer activeVertexBuffer=VK_NULL_HANDLE,activeIndexBuffer=VK_NULL_HANDLE;
+            VkBuffer activeVertexBuffer=VK_NULL_HANDLE,activeIndexBuffer=VK_NULL_HANDLE,activeTrackUvBuffer=VK_NULL_HANDLE;
             VkPipeline activePipeline{};VkDescriptorSet activeDescriptor{},activeMaterialTable{};
             const VkDrawBatch* previous{};
             VkNativeDrawPush previousPush{};
             std::uint64_t drawsRecorded{};
             // Secondary command buffers inherit no draw state. Bind every
             // required set and dynamic state locally, including frame data.
-            vkCmdBindDescriptorSets(recordCommands,VK_PIPELINE_BIND_POINT_GRAPHICS,
-                pipelineLayout,1,1,&frameDescriptor,0,nullptr);
+            recorder.Descriptor(pipelineLayout,1,frameDescriptor);
             for(std::size_t packetIndex=firstPacket;packetIndex<lastPacket;++packetIndex) {
                 const auto& batch=*packets[packetIndex];
+                if(batch.sourceViewportClear) {
+                    // A true attachment operation, including in retained
+                    // secondaries. Its exact rectangle is in the command key;
+                    // it owns no pipeline, texture, vertex or resident slot.
+                    recorder.SourceViewportClear(batch.scissor,frame->SourceDepthDirect()?0.0f:1.0f);
+                    continue;
+                }
                 if(!batch.particleQuads) {
                     const auto vertexBuffer=batch.residentGeometry ? residentVertices.buffer:vertices.buffer;
                     Require(vertexBuffer!=VK_NULL_HANDLE,"Vulkan draw lost its selected vertex storage");
                     if(vertexBuffer!=activeVertexBuffer) {
-                        const VkDeviceSize offset=0;vkCmdBindVertexBuffers(recordCommands,0,1,&vertexBuffer,&offset);
+                        recorder.Vertex(vertexBuffer);
                         activeVertexBuffer=vertexBuffer;
                     }
                 }
+                if(batch.pcTrack) {
+                    const auto extraBuffer=batch.residentGeometry ? residentTrackUv.buffer:trackUvBuffer.buffer;
+                    Require(extraBuffer!=VK_NULL_HANDLE,"Source track draw lost its selected extra UV storage");
+                    if(extraBuffer!=activeTrackUvBuffer) {recorder.VertexExtra(extraBuffer);activeTrackUvBuffer=extraBuffer;}
+                }
                 const auto pipeline=preparedPipelines[packetIndex];
                 if(pipeline!=activePipeline) {
-                    vkCmdBindPipeline(recordCommands,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+                    recorder.Pipeline(pipeline);
                     activePipeline=pipeline;
                 }
                 if(!previous || std::memcmp(&previous->viewport,&batch.viewport,sizeof(batch.viewport))) {
-                    vkCmdSetViewport(recordCommands,0,1,&batch.viewport);
+                    recorder.Viewport(batch.viewport);
                 }
                 if(!previous || std::memcmp(&previous->scissor,&batch.scissor,sizeof(batch.scissor))) {
-                    vkCmdSetScissor(recordCommands,0,1,&batch.scissor);
+                    recorder.Scissor(batch.scissor);
                 }
                 if(!previous || previous->blendConstant!=batch.blendConstant) {
-                    const float constants[]={batch.blendConstant,batch.blendConstant,batch.blendConstant,batch.blendConstant};
-                    vkCmdSetBlendConstants(recordCommands,constants);
+                    recorder.Blend(batch.blendConstant);
                 }
+                if(previous && previous->pcTrack && !batch.pcTrack) {
+                    // The dedicated set0 layout invalidates higher legacy sets.
+                    // Restore frame data and force material-table rebinding when
+                    // a native car/effect follows imported track geometry.
+                    recorder.Descriptor(pipelineLayout,1,frameDescriptor);
+                    activeDescriptor=VK_NULL_HANDLE;activeMaterialTable=VK_NULL_HANDLE;
+                }
+                const auto drawLayout=batch.pcTrack?trackPipelineLayout:pipelineLayout;
                 VkDescriptorSet descriptor{};
-                if(batch.texturePage!=VkDrawBatch::NoTexturePage) {
+                if(batch.pcTrack)descriptor=batch.trackDescriptor;
+                else if(batch.texturePage!=VkDrawBatch::NoTexturePage) {
                     const auto table=texturePages[batch.texturePage].descriptor;
                     Require(table,"Indexed material draw has no uploaded texture table");
                     if(table!=activeMaterialTable) {
-                        vkCmdBindDescriptorSets(recordCommands,VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            pipelineLayout,2,1,&table,0,nullptr);
+                        recorder.Descriptor(pipelineLayout,2,table);
                         activeMaterialTable=table;
                     }
                 } else if(batch.textureFunction==9)descriptor=renderedTargets.at(id).feedbackDescriptor;
@@ -12404,33 +6421,41 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
                     descriptor=batch.sampledPreviousFrame ? source.previousDescriptor:source.descriptor;
                 }
                 if(descriptor && descriptor!=activeDescriptor) {
-                    vkCmdBindDescriptorSets(recordCommands,VK_PIPELINE_BIND_POINT_GRAPHICS,pipelineLayout,0,1,&descriptor,0,nullptr);
+                    recorder.Descriptor(drawLayout,0,descriptor);
                     activeDescriptor=descriptor;
                 }
                 VkNativeDrawPush push{};
                 push.function=batch.textureFunction;push.test=batch.alphaTest;
                 push.scale=batch.lodScale;push.minification=batch.minification;
                 if(batch.particleQuads)push.shadingIndex=batch.first;
-                else if(batch.nativeGpuPosition) {
-                    if(batch.nativeIndirectCount)push.nativePositionMode=2;
+                else if(batch.nativeGpuPosition || batch.pcTrack) {
+                    if(batch.nativeIndirectCount) {
+                        push.nativePositionMode=options.compactInstanceRecords ? 3:2;
+                        if(batch.nativeGpuPosition&8)push.nativePositionMode|=8;
+                    }
                     else {
-                        push.localToClip=batch.nativeLocalToClip;
+                        push.localToClip=*batch.nativeLocalToClip;
                         push.clipMapping=batch.nativeClipMapping;
                         push.nativePositionMode=1;
                         push.textureQScale=batch.nativeTextureQScale;
                         push.shadingIndex=batch.nativeShadingIndex;
+                        push.lodBias=batch.nativeLodBias;
                     }
+                    if(options.streamLodBias)push.nativePositionMode|=4;
                 }
-                if(!previous || std::memcmp(&previousPush,&push,sizeof(push))) {
-                    vkCmdPushConstants(recordCommands,pipelineLayout,VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_VERTEX_BIT,
-                        0,sizeof(push),&push);
-                    previousPush=push;
+                if(batch.pcTrack) {
+                    // Dedicated track shaders use these otherwise unused first
+                    // eight push bytes for the source time-dependent UV offset.
+                    std::memcpy(&push.function,batch.trackScroll.data(),sizeof(batch.trackScroll));
+                    recorder.PushTrack(trackPipelineLayout,VkTrackDrawPush{push,batch.trackFog});previousPush=push;
+                } else if(!previous || previous->pcTrack || std::memcmp(&previousPush,&push,sizeof(push))) {
+                    recorder.Push(drawLayout,push);previousPush=push;
                 }
                 if(batch.indexed) {
                     const auto indexBuffer=batch.residentIndices ? residentIndices.buffer:indices.buffer;
                     Require(indexBuffer!=VK_NULL_HANDLE,"Vulkan draw lost its selected index storage");
                     if(indexBuffer!=activeIndexBuffer) {
-                        vkCmdBindIndexBuffer(recordCommands,indexBuffer,0,VK_INDEX_TYPE_UINT32);activeIndexBuffer=indexBuffer;
+                        recorder.Index(indexBuffer);activeIndexBuffer=indexBuffer;
 
                     }
                     // The capture pass already found the exact-state run.
@@ -12439,17 +6464,17 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
                     const auto groupCount=batch.nativeIndirectCount ? static_cast<std::uint32_t>(
                         std::min<std::size_t>({batch.nativeIndirectCount,
                             properties.limits.maxDrawIndirectCount,lastPacket-packetIndex})):1u;
-                    if(groupCount>1) {
+                    if(groupCount>1 || (retainFrameDrawCommands && batch.nativeIndirectCount)) {
                         const auto offset=indirectOffsets[static_cast<std::size_t>(id)]+
                             static_cast<VkDeviceSize>(packetIndex)*sizeof(VkDrawIndexedIndirectCommand);
                         Require(offset+VkDeviceSize(groupCount)*sizeof(VkDrawIndexedIndirectCommand)<=indirectCommands.size,
                             "Native indirect draw exceeds its captured command buffer");
-                        vkCmdDrawIndexedIndirect(recordCommands,indirectCommands.buffer,offset,groupCount,sizeof(VkDrawIndexedIndirectCommand));
+                        recorder.Indirect(indirectCommands.buffer,offset,groupCount);
                         packetIndex+=groupCount-1;
-                    } else vkCmdDrawIndexed(recordCommands,batch.count,1,batch.first,0,
+                    } else recorder.Indexed(batch.count,batch.first,
                         batch.nativeIndirectCount ? batch.nativeTransformIndex:0);
-                } else if(batch.particleQuads)vkCmdDraw(recordCommands,4,batch.count,0,0);
-                else vkCmdDraw(recordCommands,batch.count,1,batch.first,0);
+                } else if(batch.particleQuads)recorder.Draw(4,batch.count,0);
+                else recorder.Draw(batch.count,1,batch.first);
                 ++drawsRecorded;
                 previous=packets[packetIndex];
             }
@@ -12458,7 +6483,8 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         // Decide from actual Vulkan draws after batching. Busy mirror and
         // reflection faces can have hundreds of source packets but only a
         // few native calls; workers would add a join and duplicate binds.
-        const bool secondary=options.parallelCommandRecording && statistics.availableCpuThreads>1 &&
+        const bool secondary=generatedRanges[static_cast<std::size_t>(id)].empty() &&
+            options.parallelCommandRecording && statistics.availableCpuThreads>1 &&
             targetNativeDraws[static_cast<std::size_t>(id)]>=128;
         const auto contents=secondary ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS:VK_SUBPASS_CONTENTS_INLINE;
         VkRenderPassBeginInfo pass{};pass.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -12483,20 +6509,34 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         };
         const auto recordSegment=[&](std::size_t firstPacket,std::size_t lastPacket) {
             if(!secondary) {
-                executedDrawCommands+=recordRange(commands,firstPacket,lastPacket);
+                auto at=firstPacket;
+                for(const auto& generated:generatedRanges[static_cast<std::size_t>(id)]) {
+                    if(generated.first<firstPacket || generated.last>lastPacket)continue;
+                    if(at<generated.first) {
+                        VkDirectDrawRecorder recorder{commands};executedDrawCommands+=recordRange(recorder,at,generated.first);
+                    }
+                    RecordGeneratedCommands(static_cast<std::size_t>(id),generated);
+                    executedDrawCommands+=generated.count;at=generated.last;
+                }
+                if(at<lastPacket) {
+                    VkDirectDrawRecorder recorder{commands};executedDrawCommands+=recordRange(recorder,at,lastPacket);
+                }
                 recordingThreads.insert(std::this_thread::get_id());
                 return;
             }
             const auto packetCount=lastPacket-firstPacket;
-            const auto nominalChunks=std::min<std::size_t>(statistics.availableCpuThreads,
-                1+(packetCount-1)/64);
+            const bool retainCommands=retainFrameDrawCommands;
+            constexpr std::size_t packetsPerChunk=512;
+            const auto nominalChunks=retainCommands ? 1+(packetCount-1)/packetsPerChunk:
+                std::min<std::size_t>(statistics.availableCpuThreads,1+(packetCount-1)/64);
             // A secondary command buffer is a hard draw boundary. Partition
             // at the end of an existing indirect run so workers don't turn
             // one Vulkan draw back into several separate calls.
             std::vector<std::size_t> boundaries{firstPacket};
             boundaries.reserve(nominalChunks+1);
             for(std::size_t index=1;index<nominalChunks;++index) {
-                const auto split=firstPacket+packetCount*index/nominalChunks;
+                const auto split=firstPacket+(retainCommands ? packetsPerChunk*index:
+                    packetCount*index/nominalChunks);
                 const auto remaining=packets[split-1]->nativeIndirectCount;
                 const auto boundary=remaining>1 ?
                     std::min(lastPacket,split-1+remaining):split;
@@ -12504,29 +6544,53 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             }
             boundaries.push_back(lastPacket);
             const auto chunks=boundaries.size()-1;
-            auto buffers=AcquireRecordingBuffers(chunks);
+            auto slots=AcquireRecordingBuffers(chunks);
+            std::vector<VkCommandBuffer> buffers;buffers.reserve(chunks);
+            for(const auto* slot:slots)buffers.push_back(slot->buffer);
             std::vector<std::uint64_t> drawCounts(chunks);
             std::vector<std::thread::id> threads(chunks);
+            std::vector<std::uint8_t> reused(chunks);
+            const auto generation=recordingGeneration.load(std::memory_order_relaxed);
             VkCommandBufferInheritanceInfo inheritance{};
             inheritance.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
             inheritance.renderPass=pass.renderPass;inheritance.subpass=0;
             inheritance.framebuffer=pass.framebuffer;
             RunNativeSceneJobs(chunks,[&](std::size_t chunk) {
-                VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                begin.flags=VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT|VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                begin.pInheritanceInfo=&inheritance;
-                vkRequired(vkBeginCommandBuffer(buffers[chunk],&begin),"vkBeginCommandBuffer(recording)");
-                drawCounts[chunk]=recordRange(buffers[chunk],boundaries[chunk],boundaries[chunk+1]);
-                threads[chunk]=std::this_thread::get_id();
-                vkRequired(vkEndCommandBuffer(buffers[chunk]),"vkEndCommandBuffer(recording)");
+                auto& slot=*slots[chunk];
+                slot.scratch.words.clear();slot.scratch.overflow=false;
+                const bool candidate=retainCommands && slot.valid && slot.generation==generation &&
+                    slot.pass==inheritance.renderPass && slot.framebuffer==inheritance.framebuffer;
+                slot.valid=false;
+                if(retainCommands) {
+                    VkCaptureDrawRecorder recorder{{slot.buffer},slot.scratch,candidate?&slot.retained:nullptr,inheritance};
+                    drawCounts[chunk]=recordRange(recorder,boundaries[chunk],boundaries[chunk+1]);
+                    reused[chunk]=recorder.Finish();
+                } else {
+                    vkRequired(vkResetCommandBuffer(slot.buffer,0),"vkResetCommandBuffer(recording)");
+                    VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    begin.flags=VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;begin.pInheritanceInfo=&inheritance;
+                    vkRequired(vkBeginCommandBuffer(slot.buffer,&begin),"vkBeginCommandBuffer(recording)");
+                    VkDirectDrawRecorder recorder{slot.buffer};
+                    drawCounts[chunk]=recordRange(recorder,boundaries[chunk],boundaries[chunk+1]);
+                    vkRequired(vkEndCommandBuffer(slot.buffer),"vkEndCommandBuffer(recording)");
+                }
+                if(!reused[chunk])threads[chunk]=std::this_thread::get_id();
+                if(retainCommands && !slot.scratch.overflow) {
+                    slot.retained.words.swap(slot.scratch.words);
+                    slot.generation=generation;slot.pass=inheritance.renderPass;
+                    slot.framebuffer=inheritance.framebuffer;slot.valid=true;
+                } else slot.retained.words.clear();
             },2);
             // Completion is synchronous even on an exception: no borrowed
             // packet, descriptor or inheritance data can outlive this scope.
             vkCmdExecuteCommands(commands,static_cast<std::uint32_t>(buffers.size()),buffers.data());
             for(std::size_t index=0;index<chunks;++index) {
-                executedDrawCommands+=drawCounts[index];recordingThreads.insert(threads[index]);
+                executedDrawCommands+=drawCounts[index];
+                if(reused[index])++statistics.reusedCommandBuffers;
+                else recordingThreads.insert(threads[index]);
             }
-            statistics.commandRecordingChunks+=static_cast<std::uint32_t>(chunks);
+            statistics.commandRecordingChunks+=static_cast<std::uint32_t>(chunks-
+                std::count(reused.begin(),reused.end(),std::uint8_t(1)));
         };
         const auto boundary=[&](std::size_t index) {
             const auto& batch=*packets[index];
@@ -12614,9 +6678,8 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         vkCmdDraw(commands,antialiasing.count,1,antialiasing.first,0);vkCmdEndRenderPass(commands);
 
     }
-    RecordPresentTransfer(swapIndex);
     if(advanceTemporalImages)RecordDepthTransfers(nextDepthTransfers,preparedFrame.displayTranslation);
-    SubmitRecordedCommands(swapIndex);
+    SubmitRecordedCommands();
     statistics.drawBatches=executedDrawCommands;
     statistics.commandRecordingThreads=static_cast<std::uint32_t>(recordingThreads.size());
     statistics.recordSubmitMilliseconds=std::max(0.0,milliseconds(Clock::now()-renderBegin)-
@@ -12636,31 +6699,40 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
                 triangles+=batch.particleQuads ? 2ull*batch.count:batch.count/3u;
             }
         }
-        char detail[1024]{};
+        char detail[1280]{};
         std::snprintf(detail,sizeof(detail),
             "gather=%llu extent=%ux%u samples=%u commands=%zu scene_batches=(%zu,%zu,%zu) "
             "scene_triangles=(%llu,%llu,%llu) line_indices=%llu "
-            "transient_vertex_bytes=%llu transient_index_bytes=%llu resident_vertex_upload_bytes=%llu "
+            "transient_vertex_bytes=%llu transient_index_bytes=%llu resident_vertex_upload_bytes=%llu resident_track_uv_upload_bytes=%llu "
             "resident_index_upload_bytes=%llu resident_vertex_slots=%zu texture_keys=%zu resident_textures=%zu pipelines=%zu "
-            "available_cpus=%u recording_threads=%u recording_chunks=%u native_draw_calls=%llu resident_validation_jobs=%zu",
+            "available_cpus=%u recording_threads=%u recording_chunks=%u cached_command_buffers=%u native_draw_calls=%llu resident_validation_jobs=%zu "
+            "draw_data_staged=%u draw_data_local=%u draw_data_upload_bytes=%llu draw_data_growths=%llu draw_data_allocation_bytes=%llu "
+            "pipeline_build_ms=%.3f pipeline_compiler_threads=%u texture_sampler_states=%zu "
+            "present_accepted_total=%llu scene_present_total=%llu present_deferred_total=%llu",
             static_cast<unsigned long long>(gatherSerial),options.width,options.height,static_cast<unsigned>(samples),
             preparedFrame.sourceCommands,mainBatches,mirrorBatches,otherBatches,
             static_cast<unsigned long long>(mainTriangles),static_cast<unsigned long long>(mirrorTriangles),
             static_cast<unsigned long long>(otherTriangles),static_cast<unsigned long long>(lineIndices),
             static_cast<unsigned long long>(vertexDataBytes),static_cast<unsigned long long>(indexBytes),
-            static_cast<unsigned long long>(residentUploadBytes),static_cast<unsigned long long>(residentIndexUploadBytes),
+            static_cast<unsigned long long>(residentUploadBytes),static_cast<unsigned long long>(residentTrackUvUploadBytes),static_cast<unsigned long long>(residentIndexUploadBytes),
             residentGeometry.Active().size(),preparedFrame.textureKeys,textures.size(),pipelines.size(),
-            statistics.availableCpuThreads,statistics.commandRecordingThreads,statistics.commandRecordingChunks,
-            static_cast<unsigned long long>(statistics.drawBatches),residentGeometry.PreparedValidationCount());
+            statistics.availableCpuThreads,statistics.commandRecordingThreads,statistics.commandRecordingChunks,statistics.reusedCommandBuffers,
+            static_cast<unsigned long long>(statistics.drawBatches),residentGeometry.PreparedValidationCount(),
+            stagedDrawData?1u:0u,statistics.drawDataDeviceLocal?1u:0u,static_cast<unsigned long long>(statistics.drawDataUploadBytes),
+            static_cast<unsigned long long>(statistics.drawDataBufferGrowths),static_cast<unsigned long long>(statistics.drawDataAllocationBytes),
+            statistics.pipelineBuildMilliseconds,statistics.pipelineCompilerThreads,textureSamplers.size(),
+            static_cast<unsigned long long>(queueStatistics.accepted),static_cast<unsigned long long>(queueStatistics.scenePresents),
+            static_cast<unsigned long long>(queueStatistics.deferredPresents));
         platform::RecordSessionEvent("renderer.work",detail);
     }
     residentGeometry.PublishUploads(residentPendingUploads);
+    for(const auto slot:residentTrackUvPendingUploads)residentGeometry.Entry(slot).trackUvUploaded=true;
     residentIndexCache.PublishUploads(residentIndexPendingUploads);
     for(const auto slot:residentFixedIndexPendingUploads)residentGeometry.Entry(slot).indicesUploaded=true;
     frame->MarkSubmitted();
     // The source frame no longer owns any pixels referenced by Vulkan: all
     // vertex/index data and texture uploads have been captured into native
-    // Vulkan storage before QueueSubmit. Releasing source strips here allows
+    // Vulkan storage before enqueueing the native submit. Releasing strips allows
     // World/Frontend to prepare the next frame while this GPU frame runs.
     // Actual *GPU* buffer/texture retirement is still fence-gated above.
     frame->Complete();
@@ -12673,12 +6745,24 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     // A Gather/recording failure leaves new entries invalid for a retry.
     for(auto& texture:textures)texture.uploadCompleted=true;
 
-    PresentSwapchainImage(swapIndex);
+    // Bound retained CPU keys across all passes/lanes. Executable Vulkan
+    // buffers own their recorded values; releasing a comparison key cannot
+    // affect this submission. The next use simply records that slot again.
+    std::size_t retainedWords=0;
+    for(auto& lane:recordingLanes)for(auto& slot:lane.buffers) {
+        const auto words=slot.retained.words.capacity()+slot.scratch.words.capacity();
+        if(retainedWords+words<=8u*1024u*1024u/sizeof(std::uint64_t))retainedWords+=words;
+        else {slot.valid=false;slot.retained=VkDrawProgram{};slot.scratch=VkDrawProgram{};}
+    }
+    CollectQueueResults();
     return true;
 }
 
 EcstasyVulkanColorReadback EcstasyVulkanDevice::Storage::ReadColorTarget(std::int32_t targetId)
 {
+    // This diagnostic temporarily uses the queue directly after its sole
+    // asynchronous owner has drained. No producer can enqueue concurrently.
+    DrainQueue();
     Require(hasFrame && (targetId==0 || (targetId>=7 && targetId<=14)),
         "Colour readback requires a completed native render target");
     const auto found=renderedTargets.find(targetId);
@@ -12784,7 +6868,9 @@ void EcstasyVulkanDevice::InvalidatePrepared() noexcept
 void EcstasyVulkanDevice::CollectCompletedSunDepth()
 {
     auto& s=*storage_;
+    s.RefreshQueueState();
     if(s.depthReadbacks.empty() || !s.nativeSubmissionPending)return;
+    if(!s.queueDispatch->WasSubmitted(s.sceneSubmission))return;
     const auto status=vkGetFenceStatus(s.device,s.fence);
     if(status==VK_NOT_READY)return;
     vkRequired(status,"vkGetFenceStatus(sun depth)");
@@ -12794,14 +6880,16 @@ void EcstasyVulkanDevice::Resize(std::uint32_t width,std::uint32_t height)
 {
     Require(width && height,"Cannot resize a Vulkan target to zero");auto& s=*storage_;
     if(width==s.options.width && height==s.options.height)return;
-    vkRequired(vkDeviceWaitIdle(s.device),"vkDeviceWaitIdle(resize)");s.CloseTargets();
+    s.DrainQueue();
+    vkRequired(vkDeviceWaitIdle(s.device),"vkDeviceWaitIdle(resize)");s.CloseTargets();s.queueNeedsRecreation=false;
     s.options.width=width;s.options.height=height;s.CreateTargets();
 }
 void EcstasyVulkanDevice::ConfigurePresentation(bool vsync)
 {
     auto& s=*storage_;if(s.options.vsync==vsync)return;
+    s.DrainQueue();
     vkRequired(vkDeviceWaitIdle(s.device),"vkDeviceWaitIdle(presentation settings)");
-    s.CloseTargets();s.options.vsync=vsync;s.CreateTargets();
+    s.CloseTargets();s.queueNeedsRecreation=false;s.options.vsync=vsync;s.CreateTargets();
 }
 void EcstasyVulkanDevice::SetLogicalSize(std::uint32_t width,std::uint32_t height)
 {
@@ -12810,9 +6898,9 @@ void EcstasyVulkanDevice::SetLogicalSize(std::uint32_t width,std::uint32_t heigh
         storage_->InvalidatePrepared();
     storage_->options.logicalWidth=width;storage_->options.logicalHeight=height;
 }
-void EcstasyVulkanDevice::SetSharpScaling(bool sharp) noexcept
+void EcstasyVulkanDevice::SetPresentationActive(bool active) noexcept
 {
-    storage_->sharpScaling=sharp;
+    if(storage_->queueDispatch)storage_->queueDispatch->SetPresentationActive(active);
 }
 std::uint32_t EcstasyVulkanDevice::Width() const noexcept{return storage_->options.width;}
 std::uint32_t EcstasyVulkanDevice::Height() const noexcept{return storage_->options.height;}

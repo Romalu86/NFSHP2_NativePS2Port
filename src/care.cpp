@@ -18,6 +18,7 @@
 #include "indep/inc/Player.hpp"
 #include "indep/inc/Timer.hpp"
 #include "indep/inc/Track.hpp"
+#include "indep/inc/HeliSheet.hpp"
 #include "indep/inc/TerrainType.hpp"
 #include "indep/inc/FlailerChunks.hpp"
 #include "indep/inc/CameraCoordinator.hpp"
@@ -58,8 +59,12 @@ struct CarAppearance {
     hp2::CarUsedTextureInfo used;
     std::array<EditorMarkerReplacement,2> genericReplacements{};
     std::array<EditorMarkerReplacement,12> bodyReplacements{};
+    std::array<EditorMarkerReplacement,1> pcDamageReplacements{};
+    std::array<std::uint32_t,6> pcWindowMaterialKeys{};
+    std::array<std::uint32_t,8> pcSelectedGlassMaterialKeys{};
     std::array<EditorMarkerReplacement,1> dashboardReplacements{};
     std::array<EditorMarkerReplacement,3> tireReplacements{};
+    std::array<EditorMarkerReplacement,4> pcWheelReplacements{};
     std::array<EditorMarkerModel,26> models{};
     std::array<CarPartCuller,14> cullers{};
     std::vector<CarLightFlare> flares;
@@ -71,6 +76,11 @@ struct CarAppearance {
     const EditorMarkerLightMaterial* lightMaterial{};
     std::uint32_t brokenLightMask{},randomPhase{};
     float origin[4]{},minimum[4]{},maximum[4]{};
+    // Per-instance imported visual state, never a shared material/definition.
+    // The logical application update advances it even when this car is hidden.
+    float sourceSurfaceBrightness{};
+    std::int32_t sourceSurfaceFrame{};
+    bool sourceSurfaceBound{};
     bool visualOwned{};
     ~CarAppearance() {for (auto& model:models)editorMarkerModelDispose(&model);}
     WorldParticleSystem* particles = nullptr;
@@ -79,6 +89,41 @@ struct CarAppearance {
     hp2::CarEffectsResources* effectResources{};
     std::array<std::vector<hp2::CarEffectPosition*>,28> effectPositions;
 };
+
+void carRenderAdvanceSurfaceLighting(Car* car,std::int32_t worldFrames)
+{
+    if(!car || !car->appearance)return;
+    auto& render=*car->appearance;
+    auto* movement=car->Movement();
+    auto* terrain=movement && movement->bindings.environment ? movement->bindings.environment->contact.terrain:nullptr;
+    if(!terrain || !terrain->topology || !terrain->topology->importedGroundCount ||
+        !terrain->topology->importedGround[0].hasBrightness) {
+        render.sourceSurfaceBound=false;return;
+    }
+    if(render.sourceSurfaceBound && worldFrames==render.sourceSurfaceFrame)return;
+    const auto* state=movement->bindings.state;
+    hp2::Require(state,"Imported car lighting has no physical position owner");
+    const auto* ground=terrainSurfaceImportedGround(terrain,state->position);
+    // Original body_surface_brightness returns128 when its body has no
+    // current surface, otherwise the average of all four source bytes.
+    const auto packed=ground?ground->brightness:0x80808080u;
+    const auto sum=(packed&255u)+((packed>>8)&255u)+((packed>>16)&255u)+(packed>>24);
+    const float target=static_cast<float>(sum)*.25f*0.0039215688593685627f;
+    if(!render.sourceSurfaceBound || worldFrames<render.sourceSurfaceFrame)
+        render.sourceSurfaceBrightness=target;
+    else {
+        // Source smooth_renderable_damage changes10/255 per update. The
+        // native boundary is one logical tick, not a draw or frame delta;
+        // extra views/uncapped presentation and skipped frame numbers do
+        // not multiply the step. Rewind starts from the restored surface.
+        constexpr float step=0.039215687662363052f;
+        if(render.sourceSurfaceBrightness<target)
+            render.sourceSurfaceBrightness=std::min(target,render.sourceSurfaceBrightness+step);
+        else if(target<render.sourceSurfaceBrightness)
+            render.sourceSurfaceBrightness=std::max(target,render.sourceSurfaceBrightness-step);
+    }
+    render.sourceSurfaceFrame=worldFrames;render.sourceSurfaceBound=true;
+}
 
 std::size_t carRenderNativeDetailLod(const EditorMarkerModel* models,
     std::int32_t originalPixels) noexcept
@@ -94,6 +139,55 @@ std::size_t carRenderNativeDetailLod(const EditorMarkerModel* models,
 }
 
 namespace {
+struct CarWheelCaptureBinding {
+    EditorMarkerSolidGeometry* geometry{};
+    // The separate PC steering solid uses the native twelve-entry body
+    // replacement owner, while tyre/blur solids use their four-entry owner.
+    std::array<std::pair<std::size_t,const EditorMarkerTexture*>,12> textures{};
+    std::size_t textureCount{},paintIndex{};
+    const EditorMarkerLightMaterial* previousPaint{};
+    bool paintBound{};
+    CarWheelCaptureBinding(CarAppearance& render,EditorMarkerModel& model) {
+        if(!render.definition->pcVehicle || !model.solid)return;
+        geometry=model.solid->geometry;
+        hp2::Require(geometry && model.replacementCount>=0 &&
+            model.replacementCount<=static_cast<std::int32_t>(textures.size()) &&
+            (!model.replacementCount || model.replacement) && model.detailLevel>=0 && model.detailLevel<16,
+            "PC wheel capture lost its native replacement owner");
+        for(std::int32_t i=0;i<model.replacementCount;++i) {
+            const auto index=model.replacement[i].textureIndices[model.detailLevel];
+            if(index<0)continue;
+            hp2::Require(static_cast<std::size_t>(index)<geometry->textures.size(),
+                "PC wheel texture binding is outside its solid");
+            textures[textureCount++]={static_cast<std::size_t>(index),geometry->textures[index].texture};
+        }
+        for(std::size_t i=0;i<geometry->lightMaterialKeys.size();++i)
+            if(geometry->lightMaterialKeys[i]==0xd6d6080au) {
+                const auto* skin=render.info->FindSkin(render.selection->modelCode,render.selection->skinNumber,true);
+                hp2::Require(skin && i<geometry->lightMaterials.size(),"PC wheel lost its selected source paint");
+                const auto* paint=render.textures->FindLightMaterial(skin->lightMaterialKey);
+                hp2::Require(paint && paint->key==skin->lightMaterialKey,"PC wheel paint has no geometry material owner");
+                paintIndex=i;previousPaint=geometry->lightMaterials[i];paintBound=true;
+                geometry->lightMaterials[i]=paint;
+                break;
+            }
+    }
+    ~CarWheelCaptureBinding() {
+        if(!geometry)return;
+        for(std::size_t i=0;i<textureCount;++i)geometry->textures[textures[i].first].texture=textures[i].second;
+        if(paintBound)geometry->lightMaterials[paintIndex]=previousPaint;
+    }
+};
+void carAppearanceSteeringMatrix(const CarAppearance& render,const Car* car,float local[16])
+{
+    eIdentity(local);
+    const auto* movement=car?static_cast<const CarMovement*>(car->movement):nullptr;
+    if(render.definition->pcVehicle && car && car->visual)
+        motionMatrixRotateX(local,local,hp2::DriverSteeringWheelAngle(*car->visual));
+    else if(movement && movement->bindings.controls)
+        motionMatrixRotateX(local,local,static_cast<std::uint16_t>(0u-movement->bindings.controls->steeringAngle));
+    eMulMatrix(local,local,render.models[23].solid->positionMatrix);
+}
 void carAppearanceSelectBodyGeometry(CarAppearance& render);
 void carAppearanceApplySelection(CarAppearance* appearance, CarAppearanceSelection* selection)
 {
@@ -111,6 +205,26 @@ void carAppearanceApplySelection(CarAppearance* appearance, CarAppearanceSelecti
     appearance->bodyReplacements[1].replacementKey = skins[1];
     appearance->tireReplacements[0].originalKey = defaults[0];
     appearance->tireReplacements[0].replacementKey = skins[0];
+    for(std::size_t index=0;index<2;++index) {
+        appearance->pcWheelReplacements[index].originalKey=defaults[index];
+        appearance->pcWheelReplacements[index].replacementKey=skins[index];
+    }
+    if(appearance->definition && appearance->definition->pcVehicle) {
+        auto& damage=appearance->pcDamageReplacements[0];
+        damage.originalKey=hashString((appearance->definition->baseName+"_DMSK1").c_str());
+        const auto key=hashString((appearance->definition->baseName+"_DMSK"+std::to_string(selection->skinNumber)).c_str());
+        damage.replacementKey=appearance->textures->ResolveTexture(key,true)?key:skins[0];
+        const auto* skin=appearance->info->FindSkin(selection->modelCode,selection->skinNumber,true);
+        hp2::Require(skin,"PC glass selection lost its actual skin record");
+        for(unsigned index=0;index<appearance->pcSelectedGlassMaterialKeys.size();++index) {
+            const auto suffix=index==0?std::string("_GLASS"):index==1?std::string("_GLASSADD"):
+                "_WM"+std::to_string(index-2);
+            const auto original=appearance->definition->baseName+suffix;
+            const auto selected=hashString((original+"_S"+std::to_string(skin->skinNumber)).c_str());
+            const auto* material=appearance->textures->FindLightMaterial(selected);
+            appearance->pcSelectedGlassMaterialKeys[index]=material && material->key==selected?selected:hashString(original.c_str());
+        }
+    }
 }
 
 void carAppearanceUpdateTextureInfo(CarAppearance* appearance, EditorMarkerReplacement* replacement)
@@ -124,6 +238,11 @@ void carAppearanceUpdateSkinTextures(CarAppearance* appearance)
     for (auto& replacement : appearance->genericReplacements) carAppearanceUpdateTextureInfo(appearance, &replacement);
     for (std::size_t index=0;index<2;++index) carAppearanceUpdateTextureInfo(appearance,&appearance->bodyReplacements[index]);
     carAppearanceUpdateTextureInfo(appearance,&appearance->tireReplacements[0]);
+    if(appearance->definition && appearance->definition->pcVehicle) {
+        carAppearanceUpdateTextureInfo(appearance,&appearance->pcDamageReplacements[0]);
+        for(std::size_t index=0;index<2;++index)
+            carAppearanceUpdateTextureInfo(appearance,&appearance->pcWheelReplacements[index]);
+    }
 }
 }
 
@@ -226,8 +345,15 @@ void appendCarMarker(CarAppearance& appearance,uint32_t key,const std::array<flo
 
 namespace hp2 {
 struct CarEffectsResources::Storage {
-    std::array<CarEffectPosition,Capacity> positions{};
-    std::array<bool,Capacity> occupied{};
+    struct PositionChunk {
+        std::array<CarEffectPosition,Capacity> positions{};
+        std::array<bool,Capacity> occupied{};
+        std::size_t used{};
+    };
+    // Imported vehicle marker sets can exceed the console's one350-slot
+    // pool. Chunks grow only while binding cars; published slot addresses
+    // remain stable until their World-owned CarEffectsResources is released.
+    std::vector<std::unique_ptr<PositionChunk>> chunks;
     std::array<std::uint32_t,26> keys{};
     std::array<float,16> identity{};
     std::array<std::uint32_t,12> material{};
@@ -257,20 +383,26 @@ const std::array<float,16>& CarEffectsResources::Identity() const noexcept {retu
 const std::array<std::uint32_t,12>& CarEffectsResources::MaterialWords() const noexcept {return storage_->material;}
 CarEffectPosition* CarEffectsResources::AcquirePosition(const std::array<float,3>& position)
 {
-    Require(storage_->used<Capacity,"CarEmitterPositionSlotPool exhausted its350 source slots");
-    for(std::size_t i=0;i<Capacity;++i)if(!storage_->occupied[i]) {
-        storage_->occupied[i]=true;++storage_->used;
-        storage_->positions[i].value=position;return &storage_->positions[i];
+    Storage::PositionChunk* available=nullptr;
+    for(const auto& chunk:storage_->chunks)if(chunk->used<Capacity) {available=chunk.get();break;}
+    if(!available) {
+        auto chunk=std::make_unique<Storage::PositionChunk>();available=chunk.get();
+        storage_->chunks.push_back(std::move(chunk));
+    }
+    for(std::size_t i=0;i<Capacity;++i)if(!available->occupied[i]) {
+        available->occupied[i]=true;++available->used;++storage_->used;
+        available->positions[i].value=position;return &available->positions[i];
     }
     throw std::logic_error("CarEmitterPositionSlotPool occupancy is corrupt");
 }
 void CarEffectsResources::ReleasePosition(CarEffectPosition* position) noexcept
 {
     if(!position)return;
-    for(std::size_t i=0;i<Capacity;++i)if(position==&storage_->positions[i]) {
-        assert(storage_->occupied[i]);
-        storage_->occupied[i]=false;--storage_->used;return;
-    }
+    for(const auto& chunk:storage_->chunks)
+        for(std::size_t i=0;i<Capacity;++i)if(position==&chunk->positions[i]) {
+            assert(chunk->occupied[i]);
+            chunk->occupied[i]=false;--chunk->used;--storage_->used;return;
+        }
     assert(false && "Position belongs to another CarEffects owner");
 }
 }
@@ -335,9 +467,14 @@ CarEffectResult carAppearanceBindEffects(Car* car,const EditorMarkerModel* body,
         appearance.terrain = terrain;
         appearance.particles = particles;
         return CAR_EFFECT_OK;
-    } catch (...) {
+    } catch (const std::exception& error) {
+        const auto model=car->appearance->selection->modelCode;
+        const auto positions=resources->UsedPositions();
         carAppearanceReleaseEffects(car);
-        return CAR_EFFECT_INVALID_BINDING;
+        throw std::runtime_error("Car effect binding failed; model="+std::to_string(model)+
+            "; active positions="+std::to_string(positions)+"; "+error.what());
+    } catch (...) {
+        carAppearanceReleaseEffects(car);throw;
     }
 }
 
@@ -507,8 +644,18 @@ void updateCarRenderReplacementTextures(CarAppearance& render,Car* car,bool reco
     const auto* damage=carRenderDamage(car);
     const std::uint32_t levels=damage ? damage->levels : 0;
     constexpr std::uint32_t windows[4]={0x834b8017u,0x0a155545u,0x0a155546u,0x0a155547u};
-    for (std::uint32_t item=0;item<6;++item)
-        render.bodyReplacements[item+2].replacementKey=windows[carDamageItemLevel(levels,item+8)];
+    for (std::uint32_t item=0;item<6;++item) {
+        const auto level=carDamageItemLevel(levels,item+8);
+        auto& replacement=render.bodyReplacements[item+2];
+        replacement.replacementKey=windows[level];
+        if(render.definition && render.definition->pcVehicle) {
+            if(!level) {
+                const auto key=hashString((render.definition->baseName+"_W"+std::to_string(item)+"C"+
+                    std::to_string(render.selection->skinNumber)).c_str());
+                if(render.textures->ResolveTexture(key,true))replacement.replacementKey=key;
+            }
+        }
+    }
     render.brokenLightMask=0;
     for (std::uint32_t light=0;light<4;++light) {
         auto& replacement=render.bodyReplacements[light+8];
@@ -671,7 +818,10 @@ void carAppearanceSelectBodyGeometry(CarAppearance& render)
                 current[i].StampNativeVertexRevision();
             }
         }
-        if(lod>=2 && definition.bodyCategory!=2)
+        // Retail C/D use a separate diffuse atlas. Converted PC body solids
+        // retain the source diffuse key at every LOD; their SKINnB texture
+        // carries the additive reflection state and cannot replace it.
+        if(lod>=2 && definition.bodyCategory!=2 && !definition.pcVehicle)
             (void)editorMarkerModelRenameTexture(&render.models[lod],render.used.defaultSkinKeys[0],render.used.defaultSkinKeys[1]);
         auto* table=lod<3 ? render.bodyReplacements.data():render.genericReplacements.data();
         const auto count=lod<3 ? render.bodyReplacements.size():render.genericReplacements.size();
@@ -707,9 +857,37 @@ void carRenderConstruct(Car* car,CarAppearanceSelection& ride,CarAppearance& ren
     render.tireReplacements[1].replacementKey=render.used.tireKey;
     render.tireReplacements[2].originalKey=render.used.defaultTireBlurKey;
     render.tireReplacements[2].replacementKey=render.used.tireBlurKey;
+    render.pcWheelReplacements[2]=render.tireReplacements[1];
+    render.pcWheelReplacements[3]=render.tireReplacements[2];
     render.dashboardReplacements[0].originalKey=render.used.defaultDashboardKey;
     render.dashboardReplacements[0].replacementKey=render.used.dashboardKey;
     render.lightMaterial=binding.resources->FindLightMaterial(skin->lightMaterialKey);
+    hp2::Require(!definition.pcVehicle || (render.lightMaterial && render.lightMaterial->key==skin->lightMaterialKey),
+        "PC car paint material has no exact physical geometry owner");
+    if(definition.pcVehicle) {
+        const auto mark=[&](std::uint32_t key,std::uint8_t method) {
+            if(auto* material=const_cast<EditorMarkerLightMaterial*>(binding.resources->FindLightMaterial(key));material && material->key==key) {
+                material->nativePcPaint=method;
+                if(material->inGameVariant)const_cast<EditorMarkerLightMaterial*>(material->inGameVariant.get())->nativePcPaint=method;
+            }
+        };
+        for(std::int32_t paint=0;paint<binding.cars->AvailableSkinCount(selection.modelCode);++paint) {
+            const auto number=binding.cars->AvailableSkinNumber(selection.modelCode,paint,false);
+            if(const auto* color=binding.cars->FindSkin(selection.modelCode,number,false))mark(color->lightMaterialKey,1);
+            for(unsigned index=0;index<8;++index) {
+                const auto suffix=index==0?std::string("_GLASS"):index==1?std::string("_GLASSADD"):
+                    "_WM"+std::to_string(index-2);
+                mark(hashString((definition.baseName+suffix+"_S"+std::to_string(number)).c_str()),index==1?4:3);
+            }
+        }
+        mark(hashString((definition.baseName+"_RUBBER").c_str()),2);
+        mark(hashString((definition.baseName+"_GLASS").c_str()),3);
+        mark(hashString((definition.baseName+"_GLASSADD").c_str()),4);
+        for(unsigned part=0;part<6;++part) {
+            render.pcWindowMaterialKeys[part]=hashString((definition.baseName+"_WM"+std::to_string(part)).c_str());
+            mark(render.pcWindowMaterialKeys[part],3);
+        }
+    }
     const auto initialize=[&](std::size_t slot,const std::string& name) {
         editorMarkerModelInitialize(&render.models[slot],&resources,hashString(name.c_str()));
     };
@@ -735,9 +913,11 @@ void carRenderConstruct(Car* car,CarAppearanceSelection& ride,CarAppearance& ren
     for (std::size_t lod=0;lod<3;++lod)if (!render.models[5+lod*2].solid) {
         editorMarkerModelDispose(&render.models[5+lod*2]);initialize(5+lod*2,frontNames[lod]);
     }
-    for (std::size_t side=0;side<2;++side)for (std::size_t lod=0;lod<3;++lod)
-        attach(4+lod*2+side,render.tireReplacements,static_cast<std::int32_t>(side*3+lod));
-    for (std::size_t side=0;side<2;++side)for (std::size_t lod=0;lod<3;++lod)material(4+lod*2+side);
+    for (std::size_t side=0;side<2;++side)for (std::size_t lod=0;lod<3;++lod) {
+        const auto slot=4+lod*2+side,detail=side*3+lod;
+        if(definition.pcVehicle)attach(slot,render.pcWheelReplacements,static_cast<std::int32_t>(detail));
+        else {attach(slot,render.tireReplacements,static_cast<std::int32_t>(detail));material(slot);}
+    }
     const char* paired[8]={"_BRAKE_FRONT","_BRAKE_REAR","_WIPER_LEFT","_WIPER_RIGHT",
         "_SIDE_MIRROR_LEFT","_SIDE_MIRROR_RIGHT","_LICENSE_PLATE_FRONT","_LICENSE_PLATE_REAR"};
     for (std::size_t pair=0;pair<4;++pair) {
@@ -756,12 +936,16 @@ void carRenderConstruct(Car* car,CarAppearanceSelection& ride,CarAppearance& ren
     std::string scuffs=carModelName(definition,"_SCUFFS");
     if (selection.variant)scuffs+=std::to_string(selection.variant);
     initialize(20,scuffs);
+    if(definition.pcVehicle)attach(20,render.pcDamageReplacements,0);
     initialize(21,carModelName(definition,"_DASH"));
     initialize(23,carModelName(definition,"_DASH_WHEEL"));
     initialize(22,carModelName(definition,"_DASH_WINDOW"));
     initialize(24,carModelName(definition,"_SPEED_NEEDLE"));
     initialize(25,carModelName(definition,"_TACH_NEEDLE"));
-    attach(21,render.dashboardReplacements,0);attach(23,render.dashboardReplacements,1);
+    attach(21,render.dashboardReplacements,0);
+    // Body LODs own slots 0..2 in the shared replacement table. The
+    // separate PC steering solid must keep its own texture-index mapping.
+    if(definition.pcVehicle)attach(23,render.bodyReplacements,3);else attach(23,render.dashboardReplacements,1);
     material(21);material(23);material(22);
     initialize(10,carModelName(definition,"_WHEEL_BLUR"));
     initialize(11,carModelName(definition,"_WHEEL_BLUR"));
@@ -769,7 +953,8 @@ void carRenderConstruct(Car* car,CarAppearanceSelection& ride,CarAppearance& ren
         editorMarkerModelDispose(&render.models[10+side]);
         initialize(10+side,carModelName(definition,side ? "_WHEEL_BLUR_R":"_WHEEL_BLUR_F"));
     }
-    attach(10,render.tireReplacements,6);attach(11,render.tireReplacements,7);
+    if(definition.pcVehicle) {attach(10,render.pcWheelReplacements,6);attach(11,render.pcWheelReplacements,7);}
+    else {attach(10,render.tireReplacements,6);attach(11,render.tireReplacements,7);}
     const bool frontend=*binding.applicationState==3;
     const auto shadow=carModelName(definition,frontend ? "_SHADOWFE":"_SHADOWIG");
     render.shadowTexture=binding.resources->ResolveTexture(hashString(shadow.c_str()),false);
@@ -950,11 +1135,12 @@ std::size_t renderCarLightFlares(CarAppearance& render,Car* car,const CarCinemat
 }
 
 using CarShadowPoint=std::array<float,4>;
-// Collision hulls are validated at <=64 vertices; smoothing emits exactly
-// three points per retained hull corner. Keep these short-lived work arrays
-// on the native stack instead of four heap allocations per car/view/frame.
+// Native addon collision hulls can exceed the original64 input vertices.
+// Capacity is a PC storage adaptation only: retain the original hull and
+// three-point smoothing algorithms without per-car/frame heap allocation.
+constexpr std::size_t CarShadowInputCapacity=256;
 template<std::size_t Capacity> struct CarShadowPoints {
-    std::array<CarShadowPoint,Capacity> values{};
+    std::array<CarShadowPoint,Capacity> values;
     std::size_t count{};
     std::size_t size() const noexcept {return count;}
     bool empty() const noexcept {return count==0;}
@@ -1036,23 +1222,23 @@ std::size_t carShadowMakeChain(const CarShadowPoint** points,std::size_t count,
     }
     return last;
 }
-CarShadowPoints<64> carShadowHull(const CarShadowPoints<64>& points)
+template<std::size_t Capacity> CarShadowPoints<Capacity> carShadowHull(const CarShadowPoints<Capacity>& points)
 {
-    hp2::Require(points.size()>=2 && points.size()<=64,"Car shadow hull exceeds its original64-vertex input");
-    std::array<const CarShadowPoint*,65> pointers{};
+    hp2::Require(points.size()>=2 && points.size()<=Capacity,"Car shadow hull exceeds its validated native input");
+    std::array<const CarShadowPoint*,Capacity+1> pointers;
     for(std::size_t i=0;i<points.size();++i)pointers[i]=&points[i];
     const auto lower=carShadowMakeChain(pointers.data(),points.size(),carShadowCompareLower);
     pointers[points.size()]=pointers[0];
     const auto count=lower+carShadowMakeChain(pointers.data()+lower,points.size()-lower+1,carShadowCompareUpper);
-    CarShadowPoints<64> result;
+    CarShadowPoints<Capacity> result;
     for(std::size_t i=0;i<count;++i)result.push_back(*pointers[i]);
     return result;
 }
-CarShadowPoints<192> carShadowSmooth(const CarShadowPoints<64>& hull)
+template<std::size_t Capacity> CarShadowPoints<Capacity*3> carShadowSmooth(const CarShadowPoints<Capacity>& hull)
 {
     // PAL120C00 emits three points per retained corner, using0.333 rather
     // than an exact one-third. All work storage is local to this render call.
-    CarShadowPoints<192> result;
+    CarShadowPoints<Capacity*3> result;
     if(hull.empty())return result;
     constexpr float third=0.3330000042915344f;
     CarShadowPoint previous{};
@@ -1071,7 +1257,359 @@ CarShadowPoints<192> carShadowSmooth(const CarShadowPoints<64>& hull)
     return result;
 }
 
-using CarShadowTerrain=hp2::ScopedTerrainSurface;
+class CarShadowTerrain {
+    hp2::ScopedTerrainSurface terrain_;
+    std::optional<hp2::AerialSourceRenderAdmission> admission_;
+public:
+    explicit CarShadowTerrain(const TerrainSurface* source):terrain_(source){}
+    TerrainSurface* Get(){return terrain_.Get();}
+    const hp2::AerialSourceRenderAdmission* Admission(const hp2::EcstasyFrame& frame,const CarCinematicScreen& view) {
+        const auto* terrain=Get();
+        if(!terrain || !terrain->topology->importedGroundCount || terrain->topology->nativePreparedInputVersion<58 || !terrain->topology->importedRenderNavigation)return nullptr;
+        if(!admission_)admission_.emplace(frame,view.id);
+        return &*admission_;
+    }
+};
+
+void carShadowBodyCeiling(Car* car,const TerrainSurface* terrain,const float transform[16],
+    const float normal[4],float plane[4],bool pcVehicle)
+{
+    // Native57: the render origin is not the top of the physical body.
+    // Suspension compression can put it below the supporting plane during
+    // landing. Bound receivers by the actual oriented collision hull instead
+    // of cutting every shadow at that moving origin; no lift is introduced.
+    if(!car || !terrain || (!terrain->topology->importedGroundCount && !pcVehicle) || normal[2]<=0 ||
+        (terrain->topology->nativePreparedInputVersion<57 && !(pcVehicle && !terrain->topology->importedGroundCount)))return;
+    const auto* movement=car->Movement();const auto* collision=movement && movement->bindings.ownerMotion?movement->bindings.ownerMotion->collision:nullptr;
+    const auto* geometry=collision && collision->shape?collision->shape->geometry:nullptr;
+    hp2::Require(geometry && geometry->vertices && geometry->vertexCount>0,"Shadow ceiling has no actual collision hull owner");
+    float maximum=-std::numeric_limits<float>::max();
+    for(std::int32_t vertex=0;vertex<geometry->vertexCount;++vertex) {
+        float point[4];eMulVector3(point,transform,geometry->vertices[vertex].vector);
+        maximum=std::max(maximum,(normal[0]*point[0]+normal[1]*point[1])+normal[2]*point[2]);
+    }
+    plane[3]=maximum;
+}
+
+float carShadowElevation(TerrainSurface* terrain,const float point[4],float* normal=nullptr,bool* found=nullptr)
+{
+    // Imported receivers borrow the physical car's occurrence/layer. A
+    // shadow edge is not a new vehicle and must not switch that owner to a
+    // nearby overlapping road. Stock terrain keeps its original query.
+    if(!terrain->topology->importedGroundCount)
+        return terrainSurfaceElevation(terrain,point,nullptr,normal,found);
+    const auto physicalLayer=terrain->importedGroundLayer;
+    const float height=terrain->topology->importedBoundaryOrderCount && terrain->importedBoundaryOrdinal>=0 ?
+        terrainSurfaceElevationInWindow(terrain,point,nullptr,normal,found):
+        terrainSurfaceElevation(terrain,point,nullptr,normal,found);
+    // InWindow pins the stream occurrence, not the layer: an edge miss
+    // clears the query's layer and an unlayered receiver selects zero.
+    // Neither may change the car-owned layer for later hull/contact points.
+    terrain->importedGroundLayer=physicalLayer;
+    if(terrain->lastGround && !terrainImportedLayerAllows(terrain,terrain->lastGround))
+        terrain->lastGround=nullptr;
+    return height;
+}
+
+void carShadowConformImportedPoint(TerrainSurface* terrain,CarShadowPoint& point,float lift)
+{
+    if(!terrain->topology->importedGroundCount)return;
+    bool found=false;const auto height=carShadowElevation(terrain,point.data(),nullptr,&found);
+    if(found)point[2]=height+lift;
+}
+
+struct CarShadowReceiverWork {
+    const hp2::AerialSourceRenderAdmission* admission{};
+    using Vertex=hp2::frontend::FlailerPolyVertex;
+    std::vector<const TerrainPolygon*> polygons;
+    std::vector<std::vector<hp2::AerialSourceRenderFace>> visualFaces;
+    std::vector<Vertex> input,output,batch,physicalInput,coverage,coverageOutput,outside;
+    std::vector<std::vector<Vertex>> uncovered,remainder;
+};
+
+void carShadowClipVisualHalfPlane(std::vector<CarShadowReceiverWork::Vertex>& input,
+    std::vector<CarShadowReceiverWork::Vertex>& output,const float* a,const float* b,bool keepInside)
+{
+    if(input.empty())return;
+    const auto side=[&](const auto& v){return (b[0]-a[0])*(v.position[1]-a[1])-(b[1]-a[1])*(v.position[0]-a[0]);};
+    output.clear();auto previous=input.back();float previousSide=side(previous);
+    bool previousInside=keepInside?previousSide>=0:previousSide<=0;
+    for(const auto& current:input) {
+        const float currentSide=side(current);const bool inside=keepInside?currentSide>=0:currentSide<=0;
+        if(inside!=previousInside) {
+            const float fraction=previousSide/(previousSide-currentSide);auto at=previous;
+            for(int k=0;k<4;++k)at.position[k]=previous.position[k]+fraction*(current.position[k]-previous.position[k]);
+            for(int k=0;k<3;++k)at.textureCoordinate[k]=previous.textureCoordinate[k]+fraction*(current.textureCoordinate[k]-previous.textureCoordinate[k]);
+            hp2::Require(previous.color==current.color,"Visual shadow clip lost its uniform authored colour");
+            output.push_back(at);
+        }
+        if(inside)output.push_back(current);
+        previous=current;previousSide=currentSide;previousInside=inside;
+    }
+    input.swap(output);
+}
+
+template<class Plane> void carShadowClipBelowBody(std::vector<CarShadowReceiverWork::Vertex>& input,
+    std::vector<CarShadowReceiverWork::Vertex>& output,const Plane& receiver,const float bodyPlane[4])
+{
+    if(input.empty())return;
+    const auto side=[&](const auto& v) {
+        const double x=v.position[0],y=v.position[1];
+        const double ceiling=(bodyPlane[3]-bodyPlane[0]*x-bodyPlane[1]*y)/bodyPlane[2];
+        const double height=(receiver[3]-receiver[0]*x-receiver[1]*y)/receiver[2];
+        return ceiling-height;
+    };
+    output.clear();auto previous=input.back();double previousSide=side(previous);
+    bool previousInside=previousSide>=0;
+    for(const auto& current:input) {
+        const double currentSide=side(current);const bool inside=currentSide>=0;
+        if(inside!=previousInside) {
+            const float fraction=static_cast<float>(previousSide/(previousSide-currentSide));auto at=previous;
+            for(int k=0;k<4;++k)at.position[k]=previous.position[k]+fraction*(current.position[k]-previous.position[k]);
+            for(int k=0;k<3;++k)at.textureCoordinate[k]=previous.textureCoordinate[k]+fraction*(current.textureCoordinate[k]-previous.textureCoordinate[k]);
+            hp2::Require(previous.color==current.color,"Body-plane shadow clip lost its uniform authored colour");
+            output.push_back(at);
+        }
+        if(inside)output.push_back(current);
+        previous=current;previousSide=currentSide;previousInside=inside;
+    }
+    input.swap(output);
+}
+
+std::size_t carShadowRenderReceiverStrip(hp2::EcstasyFrame& frame,
+    const std::vector<hp2::frontend::FlailerPolyVertex>& strip,const hp2::TextureInfo& texture,
+    const CarCinematicScreen& view,TerrainSurface* terrain,float lift,CarShadowReceiverWork& work,
+    const float* vertexLifts=nullptr,bool stockPcVehicle=false,const float* bodyPlane=nullptr)
+{
+    const bool imported=terrain->topology->importedGroundCount!=0;
+    if(!imported && !stockPcVehicle) {
+        frame.RenderWorldStrip(strip,texture,eMathIdentityMatrix,view);return 1;
+    }
+    // Keep the PAL footprint/gradient, but split its final triangles on the
+    // actual imported receiver edges. Merely reprojecting their endpoints
+    // still left a triangle chord below a convex road break. No larger lift
+    // or depth override is used; every emitted triangle lies on one source
+    // receiver plane at the original lift. Native54 borrows the actual opaque
+    // render faces: source SIM may lie centimetres below its drawable road.
+    using Vertex=hp2::frontend::FlailerPolyVertex;
+    // This is already the render-call-owned shadow surface, never the
+    // physical car's surface. Reuse its pointer storage for receiver queries.
+    auto* receiver=terrain;
+    const bool boundToBody=(stockPcVehicle || receiver->topology->nativePreparedInputVersion>=56) && bodyPlane && bodyPlane[2]!=0;
+    const auto* renderNavigation=receiver->topology->nativePreparedInputVersion>=54 ?
+        receiver->topology->importedRenderNavigation:nullptr;
+    float minimum[2]{strip[0].position[0],strip[0].position[1]},maximum[2]{minimum[0],minimum[1]};
+    for(const auto& v:strip)for(int a=0;a<2;++a){minimum[a]=std::min(minimum[a],v.position[a]);maximum[a]=std::max(maximum[a],v.position[a]);}
+    const float center[2]{(minimum[0]+maximum[0])*.5f,(minimum[1]+maximum[1])*.5f};
+    terrainSurfaceUpdate(receiver,center,std::hypot(maximum[0]-center[0],maximum[1]-center[1]),nullptr);
+    const auto referenceLayer=receiver->importedGroundLayer;
+    auto& polygons=work.polygons;polygons.clear();
+    for(std::size_t i=0;i<receiver->groundCount;++i) {
+        const auto* polygon=receiver->polygons[i];
+        if(!terrainImportedLayerAllows(receiver,polygon) || polygon->plane[2]==0.0f)continue;
+        if(imported) {
+            const auto index=polygon->encoded-receiver->topology->polygons;
+            if(!terrainImportedCompartmentAllows(receiver,receiver->topology->importedGround[index].compartment))continue;
+        }
+        bool duplicate=false;
+        for(const auto* previous:polygons)if(previous->vertexCount==polygon->vertexCount) {
+            bool same=true;
+            for(int v=0;v<polygon->vertexCount;++v) {
+                bool matched=false;for(int p=0;p<previous->vertexCount;++p)
+                    matched|=std::memcmp(polygon->vertices[v],previous->vertices[p],3*sizeof(float))==0;
+                same&=matched;
+            }
+            if(same){duplicate=true;break;}
+        }
+        if(!duplicate)polygons.push_back(polygon);
+    }
+    const auto cross=[](const float* a,const float* b,const float* p) {
+        return (b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]);
+    };
+    std::size_t submitted=0;
+    // Scratch belongs to this car/render call and is reused by its fan and
+    // feather strips. No shared frame state or per-strip heap allocation.
+    auto& input=work.input;auto& output=work.output;auto& batch=work.batch;
+    input.clear();output.clear();batch.clear();input.reserve(8);output.reserve(8);batch.reserve(130);
+    const auto flush=[&]() {
+        if(batch.empty())return;
+        frame.RenderWorldStrip(batch,texture,eMathIdentityMatrix,view);++submitted;batch.clear();
+    };
+    if(renderNavigation) {
+        work.visualFaces.resize(polygons.size());
+        for(std::size_t p=0;p<polygons.size();++p)
+            hp2::aerialNavigationSourceRenderReceivers(renderNavigation,receiver,polygons[p],minimum,maximum,work.visualFaces[p],work.admission);
+    }
+    for(std::size_t t=2;t<strip.size();++t)for(std::size_t p=0;p<polygons.size();++p) {
+        const auto* polygon=polygons[p];
+        const float area=cross(polygon->vertices[0],polygon->vertices[1],polygon->vertices[2]);
+        if(area==0.0f)continue;
+        input={strip[t-2],strip[t-1],strip[t]};
+        const auto triangleArea=cross(strip[t-2].position.data(),strip[t-1].position.data(),strip[t].position.data());
+        if(triangleArea==0.0f)continue;
+        for(int e=0;e<polygon->vertexCount && !input.empty();++e) {
+            const auto* a=polygon->vertices[e];const auto* b=polygon->vertices[(e+1)%polygon->vertexCount];
+            output.clear();auto previous=input.back();float previousSide=cross(a,b,previous.position.data());
+            bool previousInside=area>0?previousSide>=0:previousSide<=0;
+            for(const auto& current:input) {
+                const float currentSide=cross(a,b,current.position.data());const bool inside=area>0?currentSide>=0:currentSide<=0;
+                if(inside!=previousInside) {
+                    const float fraction=previousSide/(previousSide-currentSide);Vertex at=previous;
+                    for(int k=0;k<4;++k)at.position[k]=previous.position[k]+fraction*(current.position[k]-previous.position[k]);
+                    for(int k=0;k<3;++k)at.textureCoordinate[k]=previous.textureCoordinate[k]+fraction*(current.textureCoordinate[k]-previous.textureCoordinate[k]);
+                    hp2::Require(previous.color==current.color,"Sun shadow clip lost its uniform authored colour");
+                    output.push_back(at);
+                }
+                if(inside)output.push_back(current);
+                previous=current;previousSide=currentSide;previousInside=inside;
+            }
+            input.swap(output);
+        }
+        if(input.size()<3)continue;
+        if(boundToBody) {
+            // A second road/roof above this car is not its shadow receiver.
+            // The plane bounds the actual oriented collision hull, parallel
+            // to its supporting floor. Clip its exact intersection, including
+            // on slopes; never lift the shadow or edit physical terrain.
+            carShadowClipBelowBody(input,output,polygon->plane,bodyPlane);
+            if(input.size()<3)continue;
+        }
+        if(receiver->topology->nativePreparedInputVersion>=55 || stockPcVehicle) {
+            // A shadow has one supporting floor. Projecting it on every
+            // admitted overlapping SIM polygon also stamps bridge ceilings.
+            // Use the already grounded strip as the height reference; no
+            // change to contact geometry or to the authored shadow lifts.
+            float point[2]{};float reference=0;
+            for(const auto& v:input){point[0]+=v.position[0];point[1]+=v.position[1];reference+=v.position[2];}
+            point[0]/=input.size();point[1]/=input.size();reference/=input.size();
+            const auto heightAt=[&](const TerrainPolygon* candidate) {
+                return (candidate->plane[3]-candidate->plane[0]*point[0]-candidate->plane[1]*point[1])/candidate->plane[2];
+            };
+            const float distance=std::fabs(heightAt(polygon)-reference);
+            bool closest=true;
+            for(const auto* candidate:polygons) {
+                if(candidate==polygon)continue;
+                const auto winding=cross(candidate->vertices[0],candidate->vertices[1],candidate->vertices[2]);
+                bool contains=winding!=0;
+                for(int e=0;e<candidate->vertexCount && contains;++e) {
+                    const auto side=cross(candidate->vertices[e],candidate->vertices[(e+1)%candidate->vertexCount],point);
+                    contains=winding>0?side>=0:side<=0;
+                }
+                const float candidateHeight=heightAt(candidate);
+                if(boundToBody && candidateHeight>(bodyPlane[3]-bodyPlane[0]*point[0]-bodyPlane[1]*point[1])/bodyPlane[2])continue;
+                if(contains && std::fabs(candidateHeight-reference)<distance){closest=false;break;}
+            }
+            if(!closest)continue;
+        }
+        std::size_t uncoveredCount=0;
+        if(renderNavigation) {
+            work.physicalInput=input;
+            if(work.uncovered.empty())work.uncovered.emplace_back();
+            work.uncovered[0]=input;uncoveredCount=1;
+        }
+        const auto* faces=renderNavigation?&work.visualFaces[p]:nullptr;
+        for(std::size_t faceIndex=0;faceIndex<(faces?faces->size()+uncoveredCount:1u);++faceIndex) {
+        const bool visual=faces && faceIndex<faces->size();
+        if(visual) {
+            input=work.physicalInput;
+            const auto& face=(*faces)[faceIndex];
+            for(int e=0;e<3 && !input.empty();++e)
+                carShadowClipVisualHalfPlane(input,output,face.vertices[e].data(),face.vertices[(e+1)%3].data(),true);
+            if(boundToBody)carShadowClipBelowBody(input,output,face.plane,bodyPlane);
+            if(input.size()<3)continue;
+            // Select the drawable plane nearest this exact admitted SIM
+            // floor, not the highest opaque roof in the same compartment.
+            double x=0,y=0;for(const auto& v:input){x+=v.position[0];y+=v.position[1];}
+            x/=input.size();y/=input.size();
+            const double physicalHeight=(polygon->plane[3]-polygon->plane[0]*x-polygon->plane[1]*y)/polygon->plane[2];
+            double nearest=std::numeric_limits<double>::max();std::uint32_t selected=UINT32_MAX;
+            for(const auto& candidate:*faces) {
+                bool contains=true;
+                for(int e=0;e<3;++e) {
+                    const auto& a=candidate.vertices[e];const auto& b=candidate.vertices[(e+1)%3];
+                    contains&=(double(b[0])-a[0])*(y-a[1])-(double(b[1])-a[1])*(x-a[0])>=0;
+                }
+                if(!contains)continue;
+                const auto& plane=candidate.plane;
+                const double height=(plane[3]-plane[0]*x-plane[1]*y)/plane[2];
+                if(boundToBody && height>(bodyPlane[3]-bodyPlane[0]*x-bodyPlane[1]*y)/bodyPlane[2])continue;
+                const double distance=std::fabs(height-physicalHeight);
+                if(distance<nearest){nearest=distance;selected=candidate.sourceFace;}
+            }
+            if(selected!=face.sourceFace)continue;
+        } else if(faces)input=work.uncovered[faceIndex-faces->size()];
+        // Only the accepted portion of a visual receiver replaces SIM.
+        bool near=true;
+        for(auto& v:input) {
+            const float height=visual ? static_cast<float>(((*faces)[faceIndex].plane[3]-
+                (*faces)[faceIndex].plane[0]*v.position[0]-(*faces)[faceIndex].plane[1]*v.position[1])/(*faces)[faceIndex].plane[2]) :
+                (polygon->plane[3]-(polygon->plane[0]*v.position[0]+polygon->plane[1]*v.position[1]))/polygon->plane[2];
+            float authoredLift=lift;
+            if(vertexLifts) {
+                // The contact grid's original .04 edge/.12 central lifts
+                // are attributes of its triangle, just like its UVs. Carry
+                // their exact linear interpolation through receiver cuts.
+                const auto* a=strip[t-2].position.data();const auto* b=strip[t-1].position.data();const auto* c=strip[t].position.data();
+                const float first=cross(b,c,v.position.data())/triangleArea;
+                const float second=cross(c,a,v.position.data())/triangleArea;
+                authoredLift=vertexLifts[t-2]*first+vertexLifts[t-1]*second+vertexLifts[t]*(1.0f-first-second);
+            }
+            if(!visual)near&=std::fabs(height-v.position[2])<=4.0f;
+            v.position[2]=height+authoredLift;
+        }
+        if(!near)continue;
+        for(std::size_t i=2;i<input.size();++i) {
+            if(cross(input[0].position.data(),input[i-1].position.data(),input[i].position.data())==0.0f)continue;
+            if(batch.size()+(batch.empty()?3u:5u)>130u)flush();
+            if(!batch.empty()) {batch.push_back(batch.back());batch.push_back(input[0]);}
+            batch.push_back(input[0]);batch.push_back(input[i-1]);batch.push_back(input[i]);
+        }
+        if(visual) {
+            // Only the accepted finite visual footprint below the body
+            // replaces SIM. Keep its physical floor on uncovered fragments.
+            std::size_t remainderCount=0;const auto& face=(*faces)[faceIndex];
+            for(std::size_t piece=0;piece<uncoveredCount;++piece) {
+                work.coverage=work.uncovered[piece];
+                if(boundToBody) {
+                    // Above-body parts were never emitted. Subtract the
+                    // same clipped footprint, not the complete roof face.
+                    const auto& clipped=input;
+                    double winding=0;
+                    for(std::size_t e=0;e<clipped.size();++e)
+                        winding+=double(clipped[e].position[0])*clipped[(e+1)%clipped.size()].position[1]-double(clipped[e].position[1])*clipped[(e+1)%clipped.size()].position[0];
+                    for(std::size_t e=0;e<clipped.size() && !work.coverage.empty();++e) {
+                        const auto* a=clipped[e].position.data();const auto* b=clipped[(e+1)%clipped.size()].position.data();
+                        if(a[0]==b[0] && a[1]==b[1])continue;
+                        if(winding<0)std::swap(a,b);
+                        work.outside=work.coverage;
+                        carShadowClipVisualHalfPlane(work.outside,work.coverageOutput,a,b,false);
+                        if(work.outside.size()>=3) {
+                            if(remainderCount==work.remainder.size())work.remainder.emplace_back();
+                            work.remainder[remainderCount++]=work.outside;
+                        }
+                        carShadowClipVisualHalfPlane(work.coverage,work.coverageOutput,a,b,true);
+                    }
+                    continue;
+                }
+                for(int e=0;e<3 && !work.coverage.empty();++e) {
+                    work.outside=work.coverage;
+                    carShadowClipVisualHalfPlane(work.outside,work.coverageOutput,face.vertices[e].data(),face.vertices[(e+1)%3].data(),false);
+                    if(work.outside.size()>=3) {
+                        if(remainderCount==work.remainder.size())work.remainder.emplace_back();
+                        work.remainder[remainderCount++]=work.outside;
+                    }
+                    carShadowClipVisualHalfPlane(work.coverage,work.coverageOutput,face.vertices[e].data(),face.vertices[(e+1)%3].data(),true);
+                }
+            }
+            work.uncovered.swap(work.remainder);uncoveredCount=remainderCount;
+        }
+        }
+    }
+    flush();
+    receiver->importedGroundLayer=referenceLayer;
+    receiver->lastGround=nullptr;
+    return submitted;
+}
 
 std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematicScreen& view,
     hp2::EcstasyFrame& frame,const float transform[16],const hp2::SceneLightContext& lighting,
@@ -1094,30 +1632,48 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
             const auto word=hp2::ReadU32(sunInfo.Info()+16+axis*4);std::memcpy(&authoredSun[axis],&word,4);
         }
         sunPosition=authoredSun;
+    } else if(sunInfo.HasSourceGlows()) {
+        // The imported sun is directional and follows the viewer. Its
+        // authored marker vector is retained by SunResources even though
+        // this resource has no PAL SunInfo position block. Anchor that
+        // direction at the receiver instead of borrowing another track's
+        // default sun; keep the original projection/clamp below unchanged.
+        for(std::size_t axis=0;axis<3;++axis)
+            authoredSun[axis]=transform[12+axis]+sunInfo.Vector()[axis];
+        sunPosition=authoredSun;
     }
     const auto sun=carShadowSunDirection(transform+12,sunPosition);
-    hp2::Require(geometry->vertexCount<=64,"Car shadow hull exceeds its validated native input capacity");
+    hp2::Require(geometry->vertexCount<=CarShadowInputCapacity,"Car shadow hull exceeds its validated native input capacity");
     CarShadowPoint center{{transform[12],transform[13],transform[14],0.0f}},normal{};
-    center[2]=terrainSurfaceElevation(terrain,center.data(),nullptr,normal.data(),nullptr);
-    CarShadowPoints<64> projected;
+    center[2]=carShadowElevation(terrain,center.data(),normal.data());
+    float bodyPlane[4]{normal[0],normal[1],normal[2],normal[0]*transform[12]+normal[1]*transform[13]+normal[2]*transform[14]};
+    carShadowBodyCeiling(car,terrain,transform,normal.data(),bodyPlane,render.definition->pcVehicle);
+    CarShadowPoints<CarShadowInputCapacity> projected;
     for(std::int32_t i=0;i<geometry->vertexCount;++i)
         projected.push_back(carShadowProjectVertex(geometry->vertices[i].vector,transform,transform[14],sun));
     auto hull=carShadowHull(projected);
     constexpr float lift=0.05999999865889549f;
     const float referenceHeight=center[2]+lift;
-    CarShadowPoints<64> grounded;
+    CarShadowPoints<CarShadowInputCapacity> grounded;
     for(auto point:hull) {
         point[2]=referenceHeight;bool found=false;
-        point[2]=terrainSurfaceElevation(terrain,point.data(),nullptr,nullptr,&found)+lift;
+        point[2]=carShadowElevation(terrain,point.data(),nullptr,&found)+lift;
         const float separation=((point[0]-center[0])*normal[0]+(point[1]-center[1])*normal[1])+
             (point[2]-center[2])*normal[2];
         if(found && std::fabs(point[2]-referenceHeight)<=4.0f && std::fabs(separation)<1.5f) {
             grounded.push_back(point);
         }
     }
-    const auto smooth=carShadowSmooth(grounded);const auto count=smooth.size();
+    auto smooth=carShadowSmooth(grounded);const auto count=smooth.size();
     if(count<3)return 0;
+    // PAL smoothing/feathering assumes a locally smooth receiver. The exact
+    // imported mesh can bend between those samples: interpolating their Z
+    // placed the final authored shadow vertices below collision. Preserve
+    // the original XY/UV/opacity and existing lift while projecting the
+    // final generated vertices back onto the same imported receiver.
+    for(std::size_t i=0;i<count;++i)carShadowConformImportedPoint(terrain,smooth.values[i],lift);
     for(std::size_t axis=0;axis<4;++axis)center[axis]=(smooth[0][axis]+smooth[count/2][axis])*0.5f;
+    carShadowConformImportedPoint(terrain,center,lift);
     float alpha=90.0f,feather=1.100000023841858f;
     const float intensity=lighting.sunlightIntensity;
     if(intensity<0.4000000059604645f) {alpha=0.0f;feather=1.399999976158142f;}
@@ -1133,16 +1689,18 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
         v.textureCoordinate={u,0.0f,1.0f};v.color=color;return v;
     };
     constexpr float edgeU=0.1550000011920929f;std::size_t submitted=0;
+    CarShadowReceiverWork receiverWork;
+    receiverWork.admission=shadowTerrain.Admission(frame,view);
     const auto third=count/3;
     std::vector<hp2::frontend::FlailerPolyVertex> strip;strip.reserve((third+3)*2);
     const auto centerVertex=vertex(center,0.0f);
     for(std::size_t i=0;i+1<(count&~std::size_t{1});i+=2) {
         strip={vertex(smooth[i],edgeU),centerVertex,vertex(smooth[i+1],edgeU),vertex(smooth[(i+2)%count],edgeU)};
-        frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view);++submitted;
+        submitted+=carShadowRenderReceiverStrip(frame,strip,*texture,view,terrain,lift,receiverWork,nullptr,render.definition->pcVehicle && !terrain->topology->importedGroundCount,bodyPlane);
     }
     if(count&1u) {
         strip={vertex(smooth.back(),edgeU),centerVertex,vertex(smooth.front(),edgeU)};
-        frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view);++submitted;
+        submitted+=carShadowRenderReceiverStrip(frame,strip,*texture,view,terrain,lift,receiverWork,nullptr,render.definition->pcVehicle && !terrain->topology->importedGroundCount,bodyPlane);
     }
     for(std::size_t group=0;group<3;++group) {
         const auto begin=group*third,end=group==2 ? count:begin+third;
@@ -1150,9 +1708,10 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
         for(std::size_t i=begin;i<=end;++i) {
             const auto& point=smooth[i%count];auto outer=point;
             outer[0]=feather*(point[0]-center[0])+center[0];outer[1]=feather*(point[1]-center[1])+center[1];
+            carShadowConformImportedPoint(terrain,outer,lift);
             strip.push_back(vertex(point,edgeU));strip.push_back(vertex(outer,1.0f));
         }
-        frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view);++submitted;
+        submitted+=carShadowRenderReceiverStrip(frame,strip,*texture,view,terrain,lift,receiverWork,nullptr,render.definition->pcVehicle && !terrain->topology->importedGroundCount,bodyPlane);
     }
     return submitted;
 }
@@ -1179,8 +1738,11 @@ std::size_t renderCarRoadShadow(CarAppearance& render,Car* car,const CarCinemati
     };
     const float sx=frontend ? 1.1150000095367432f:0.949999988079071f;
     const float sy=frontend ? 1.0f:0.949999988079071f;
-    const float minX=render.minimum[0]*sx,maxX=render.maximum[0]*sx;
-    const float minY=render.minimum[1]*sy,maxY=render.maximum[1]*sy;
+    const auto& definition=*render.definition;
+    const float minX=definition.pcVehicle ? definition.pcShadowBounds[0]*definition.pcShadowScale:render.minimum[0]*sx;
+    const float maxX=definition.pcVehicle ? definition.pcShadowBounds[1]*definition.pcShadowScale:render.maximum[0]*sx;
+    const float minY=definition.pcVehicle ? definition.pcShadowBounds[2]*definition.pcShadowScale:render.minimum[1]*sy;
+    const float maxY=definition.pcVehicle ? definition.pcShadowBounds[3]*definition.pcShadowScale:render.maximum[1]*sy;
     std::array<std::array<float,4>,16> points{};
     std::array<std::array<float,2>,16> uv{};
     float y=minY,v=0.0f;
@@ -1194,23 +1756,32 @@ std::size_t renderCarRoadShadow(CarAppearance& render,Car* car,const CarCinemati
         y+=(maxY-minY)*step;v+=step;
     }
     std::array<std::size_t,4> invalidRows{};
+    float bodyPlane[4]{};
     if(car && terrain && !frontend) {
-        float center[4]={transform[12],transform[13],transform[14],1.0f},centerNormal[4]{};
-        center[2]=terrainSurfaceElevation(terrain,center,nullptr,centerNormal,nullptr);
+        float center[4]={transform[12],transform[13],transform[14],1.0f},centerNormal[4]{};bool centerGround=false;
+        center[2]=carShadowElevation(terrain,center,centerNormal,&centerGround);
+        if(centerGround) {
+            std::copy_n(centerNormal,3,bodyPlane);
+            bodyPlane[3]=bodyPlane[0]*transform[12]+bodyPlane[1]*transform[13]+bodyPlane[2]*transform[14];
+            carShadowBodyCeiling(car,terrain,transform,centerNormal,bodyPlane,definition.pcVehicle);
+        }
         std::array<std::array<float,4>,4> wheelPositions{},wheelPlanes{};
         std::array<bool,4> wheelGround{};
         for(std::size_t wheel=0;wheel<4;++wheel) {
             eMulVector3(wheelPositions[wheel].data(),transform,render.definition->wheels[wheel].position.data());
-            wheelPositions[wheel][2]=terrainSurfaceElevation(terrain,wheelPositions[wheel].data(),
-                nullptr,wheelPlanes[wheel].data(),&wheelGround[wheel]);
+            wheelPositions[wheel][2]=carShadowElevation(terrain,wheelPositions[wheel].data(),
+                wheelPlanes[wheel].data(),&wheelGround[wheel]);
             const float factor=-1.0f/wheelPlanes[wheel][2];
             for(auto& lane:wheelPlanes[wheel])lane*=factor;
         }
         // The authored four quadrants select the nearest wheel for the 4x4 grid.
-        float previousHeight=transform[14];
+        // A PC splat has its own wider source footprint. If its first
+        // outer point and wheel probe miss, the valid centre receiver is
+        // the height owner; the body origin can be above the wheel axle.
+        float previousHeight=definition.pcVehicle && centerGround?center[2]:transform[14];
         for(std::size_t i=0;i<pointCount;++i) {
             auto& point=points[i];bool found=false;
-            point[2]=terrainSurfaceElevation(terrain,point.data(),nullptr,nullptr,&found);
+            point[2]=carShadowElevation(terrain,point.data(),nullptr,&found);
             const std::size_t wheel=i/grid<grid/2 ? (i%grid<grid/2 ? 2u:1u) : (i%grid<grid/2 ? 3u:0u);
             if(!found && wheelGround[wheel]) {
                 point[2]=wheelPositions[wheel][2]+(point[0]-wheelPositions[wheel][0])*wheelPlanes[wheel][0];
@@ -1234,9 +1805,13 @@ std::size_t renderCarRoadShadow(CarAppearance& render,Car* car,const CarCinemati
     const float alpha=frontend ? 92.0f:sun<0.4000000059604645f ? 70.0f:
         sun>1.0f ? 140.0f:70.0f+70.0f*((sun-0.4000000059604645f)/0.6000000238418579f);
     const auto alphaByte=std::min(static_cast<std::uint32_t>(convertFloatToInt32(alpha)),255u);
-    const auto color=0x00808080u|(alphaByte<<24);
+    // PC splat RGB contains a white fringe. The original PC shadow draw
+    // supplies black vertex RGB, so only its authored alpha contributes.
+    const auto color=(definition.pcVehicle?0u:0x00808080u)|(alphaByte<<24);
     std::size_t submitted=0;
     std::vector<hp2::frontend::FlailerPolyVertex> strip;strip.reserve(grid*2);
+    CarShadowReceiverWork receiverWork;std::array<float,grid*2> receiverLifts{};
+    if(terrain)receiverWork.admission=shadowTerrain.Admission(frame,view);
     for(std::size_t row=0;row+1<grid;++row) {
         if(invalidRows[row]+invalidRows[row+1]>=grid)continue;
         strip.clear();
@@ -1244,8 +1819,17 @@ std::size_t renderCarRoadShadow(CarAppearance& render,Car* car,const CarCinemati
             const auto index=(row+side)*grid+column;hp2::frontend::FlailerPolyVertex vertex;
             std::copy(points[index].begin(),points[index].begin()+3,vertex.position.begin());
             vertex.textureCoordinate={uv[index][0],uv[index][1],1.0f};vertex.color=color;strip.push_back(vertex);
+            receiverLifts[column*2+side]=0.03999999910593033f+(central(index)?0.07999999821186066f:0.0f);
         }
-        frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view);++submitted;
+        if(terrain && (terrain->topology->importedGroundCount || definition.pcVehicle) && !frontend) {
+            // A 4x4 vertex grid can still cut through a convex road between
+            // samples. Keep the PAL footprint/UV/alpha/lifts, but cut each
+            // contact triangle onto the actual imported receiver planes as
+            // already required by the projected shadow. This pass remains
+            // independent of visual-sun visibility and sunlight strength.
+            submitted+=carShadowRenderReceiverStrip(frame,strip,*texture,view,terrain,0.0f,
+                receiverWork,receiverLifts.data(),definition.pcVehicle && !terrain->topology->importedGroundCount,bodyPlane);
+        } else {frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view);++submitted;}
     }
     return submitted;
 }
@@ -1269,6 +1853,7 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
     // light-volume modifiers remain separate source dependencies.
     hp2::Require(view.view && view.matricesCalculated,
         "Car render requires the canonical appearance and calculated view");
+    const auto sourceFogFirst=frame.Commands().size();
     auto pixels=ecstasyViewSourcePositionPixelSize(&view,position,3.0f);
     if (presentationLayout==3)pixels=convertFloatToInt32(static_cast<float>(pixels)*0.699999988079071f);
     auto visibilityPixels=pixels;
@@ -1352,20 +1937,107 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
     auto& lightStorage=frameInputs ? frameInputs->lightContexts:localLightContexts;
     if(!lightStorage)lightStorage.emplace(render.textures->Lights());
     auto& lightContexts=*lightStorage;
+    const float sourceSurfaceBrightness=!frontend && render.sourceSurfaceBound ? render.sourceSurfaceBrightness:-1.0f;
     const auto bodyLighting=lightContexts.Setup(transform,
-        frame.EnvironmentMatrix(),view.view->current.eye,view,applicationState);
+        frame.EnvironmentMatrix(),view.view->current.eye,view,applicationState,sourceSurfaceBrightness);
+    // PC parts sample the same mapped environment target as the body in a
+    // race. Their local wheel rotation remains in the model matrix; the main
+    // camera is not the basis which generated that environment image.
+    const float* partEnvironment=render.definition->pcVehicle && applicationState!=3 ?
+        frame.EnvironmentMatrix():view.matrices.worldToView;
     const std::uint32_t environmentFlags=
         hp2::environmentMappingEnabled && pixels>=18 ? 0u:1u;
     const auto draw=[&](std::size_t slot,const float* matrix,std::uint32_t flags=0u,float alpha=1.0f) {
         if(!render.models[slot].solid)return std::size_t{0};
+        std::optional<CarWheelCaptureBinding> wheelBinding;
+        if(slot>=4 && slot<=13)wheelBinding.emplace(render,render.models[slot]);
+        // Addon paint records select their geometry-owned native material.
+        // Bind the requested instance's paint immediately before capture;
+        // matte/glass/rim slots have their own keys and remain untouched.
+        if(slot<4 && render.definition->originalModelCode>=0) {
+            const auto* skin=render.info->FindSkin(render.selection->modelCode,
+                render.selection->skinNumber,true);
+            hp2::Require(skin,"Additional body lost its selected paint material");
+            editorMarkerModelReplaceLightMaterial(&render.models[slot],0xd6d6080au,skin->lightMaterialKey);
+        }
+        if(slot<3 && render.definition->pcVehicle) {
+            // Duplicated solids retain shared material tables. Bind this
+            // car's pane state at capture, just as its selected paint above;
+            // another car or mirror view may have used that table meanwhile.
+            const auto* damage=carRenderDamage(car);
+            for(unsigned part=0;part<6;++part) {
+                const auto material=render.pcWindowMaterialKeys[part];
+                editorMarkerModelReplaceLightMaterial(&render.models[slot],material,
+                    damage && carDamageItemLevel(damage->levels,part+8)?hashString("Window911"):
+                    frontend?material:render.pcSelectedGlassMaterialKeys[part+2]);
+            }
+        }
+        if(slot<4 && render.definition->pcVehicle)for(unsigned index=0;index<2;++index) {
+            const auto original=hashString((render.definition->baseName+(index?"_GLASSADD":"_GLASS")).c_str());
+            editorMarkerModelReplaceLightMaterial(&render.models[slot],original,
+                frontend?original:render.pcSelectedGlassMaterialKeys[index]);
+        }
         std::optional<hp2::SceneLightContext> partLighting;
         const hp2::SceneLightContext* context=nullptr;
         if(slot<4 || (slot>=16 && slot<=19))context=&bodyLighting;
         else if(slot>=4 && slot<=13) {
             // PAL122EE8..1233EC: each wheel/brake owns its final matrix.
             partLighting=lightContexts.Setup(matrix,
-                view.matrices.worldToView,view.view->current.eye,view,applicationState);
+                partEnvironment,view.view->current.eye,view,applicationState,sourceSurfaceBrightness);
             context=&*partLighting;
+        }
+        if(slot<4 && render.definition->pcVehicle && carNisArrestPlayerOwnsView(car,view.id)) {
+            // The source PLAYER joint is an existing native position marker.
+            // Its exact lateral coordinate identifies the seat even when the
+            // selected model has no separate steering solid. F0 is a driver-
+            // rig root offset and cannot serve as that source attachment.
+            const auto* seat=positionMarkerFind(render.bindings->markers,hashString("PLAYER"),
+                hashString(render.definition->baseName.c_str()),nullptr);
+            const auto* steering=render.models[23].solid;
+            std::uint32_t pane=0;
+            if(seat || steering) {
+                float minimum=seat?seat->position[1]:std::numeric_limits<float>::infinity(),maximum=seat?minimum:-minimum;
+                // Older addon payloads predate the source PLAYER marker. Keep
+                // their already-authored wheel bounds without guessing a side.
+                if(!seat)for(unsigned corner=0;corner<8;++corner) {
+                    const float local[]{corner&1u?steering->maximum[0]:steering->minimum[0],
+                        corner&2u?steering->maximum[1]:steering->minimum[1],
+                        corner&4u?steering->maximum[2]:steering->minimum[2],1};
+                    float point[4];eMulVector4(point,steering->positionMatrix,local);
+                    minimum=std::min(minimum,point[1]);maximum=std::max(maximum,point[1]);
+                }
+                if(minimum>0)pane=0xe7e4ef49u;
+                else if(maximum<0)pane=0x60f8b13cu;
+                else {
+                    // The source PLAYER of the central-seat McLaren is zero
+                    // laterally. Older wheel bounds cross the center plane.
+                    // Expose only this ticket/arrest camera's side,
+                    // using the unbiased NIS car pose, never both windows.
+                    float inverse[16],eye[4];vectorMatrixInverseAffine(inverse,transform);
+                    const float worldEye[]{view.view->current.eye[0],view.view->current.eye[1],view.view->current.eye[2],1};
+                    eMulVector4(eye,inverse,worldEye);
+                    if(eye[1]>0)pane=0xe7e4ef49u;else if(eye[1]<0)pane=0x60f8b13cu;
+                }
+            }
+            if(pane) {
+                // Keep the original culling result and filter only this
+                // arrest view's authored driver-front pane. Original texture
+                // keys survive fracture replacement, so intact and broken
+                // variants follow the same rule without shared mutations.
+                std::vector<EcstasyVisibleStrip> visible,retained;
+                const auto drawFlags=flags|sourceFlags;
+                ecstasyDetermineVisibleStrips(visible,render.models[slot],view,matrix,false,(drawFlags&4u)?2:1);
+                const auto& geometry=*render.models[slot].solid->geometry;
+                retained.reserve(visible.size());
+                for(const auto& run:visible)for(std::size_t index=run.first;index<std::size_t(run.first)+run.count;++index) {
+                    const auto texture=geometry.strips[index].textureIndex;
+                    hp2::Require(texture<0 || static_cast<std::size_t>(texture)<geometry.textures.size(),
+                        "Arrest pane lost its original body texture binding");
+                    if(texture<0 || geometry.textures[static_cast<std::size_t>(texture)].key!=pane)
+                        retained.push_back({static_cast<std::uint16_t>(index),1,run.clipClass});
+                }
+                return frame.RenderModel(render.models[slot],matrix,view,drawFlags,alpha,worldFrames,context,nullptr,true,&retained);
+            }
         }
         return frame.RenderModel(render.models[slot],matrix,view,flags|sourceFlags,alpha,worldFrames,context);
     };
@@ -1399,7 +2071,19 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
             if(frontend)lighting=lightContexts.SetupRace(transform,
                 view.matrices.worldToView,view.view->current.eye);
             else hp2::SetLightContextEnvironment(lighting,transform,view.matrices.worldToView);
-            submitted+=hp2::RenderDriverVisual(driver,driverTransform,&lighting,view,frame,0,detail);
+            float wheelAttachment[16];const float* wheel=nullptr;unsigned lookBackHandMask=1;
+            if(render.definition->pcVehicle && render.models[23].solid) {
+                carAppearanceSteeringMatrix(render,car,wheelAttachment);
+                const auto& solid=*render.models[23].solid;
+                lookBackHandMask=hp2::ImportedDriverLookBackHandMask(solid);
+                const float radius=.5f*std::min(solid.maximum[1]-solid.minimum[1],solid.maximum[2]-solid.minimum[2]);
+                for(unsigned axis=0;axis<3;++axis) {
+                    wheelAttachment[12+axis]-=render.definition->driverAnimationOffset[axis];
+                    wheelAttachment[4+axis]*=radius;wheelAttachment[8+axis]*=radius;
+                }
+                wheel=wheelAttachment;
+            }
+            submitted+=hp2::RenderDriverVisual(driver,driverTransform,&lighting,view,frame,0,detail,wheel,lookBackHandMask);
         }
     }
     const auto shadowLod=distanceScale>1.0f ?
@@ -1414,6 +2098,12 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
         submitted+=renderCarRoadShadow(render,car,view,frame,transform,&bodyLighting,frontend,shadowTerrain);
     }
     submitted+=draw(lod,drawTransform,environmentFlags);
+    if(render.definition->pcVehicle && render.models[23].solid) {
+        float local[16],world[16];carAppearanceSteeringMatrix(render,car,local);
+        vectorMatrixMultiply(world,drawTransform,local);
+        CarWheelCaptureBinding wheelBinding(render,render.models[23]);
+        submitted+=frame.RenderModel(render.models[23],world,view,sourceFlags,1.0f,worldFrames,&bodyLighting);
+    }
     const auto* damage=carRenderDamage(car);
     const auto intact=[&](std::uint32_t item) {return !damage || carDamageItemLevel(damage->levels,item)<2;};
     if(lod<2)for(std::size_t side=0;side<2;++side)if(intact(static_cast<std::uint32_t>(side)))
@@ -1435,9 +2125,11 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
             if(wheel==0 || wheel==3)eMulMatrix(local,flipped,wheels[wheel]);
             else std::memcpy(local,wheels[wheel],sizeof(local));
             eMulMatrix(world.data(),local,drawTransform);
-            wheelLighting[wheel]=lightContexts.Setup(world.data(),view.matrices.worldToView,
-                view.view->current.eye,view,applicationState);
-            submitted+=frame.RenderModel(render.models[4+wheelLod*2+(wheel>=2 ? 1:0)],world.data(),
+            wheelLighting[wheel]=lightContexts.Setup(world.data(),partEnvironment,
+                view.view->current.eye,view,applicationState,sourceSurfaceBrightness);
+            auto& wheelModel=render.models[4+wheelLod*2+(wheel>=2 ? 1:0)];
+            CarWheelCaptureBinding wheelBinding(render,wheelModel);
+            submitted+=frame.RenderModel(wheelModel,world.data(),
                 view,environmentFlags|sourceFlags,1.0f,worldFrames,&wheelLighting[wheel]);
         }
         // PAL123024..1231B0: blur is an additional authored wheel model,
@@ -1452,7 +2144,9 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
                     0.019999999552965164f,0.0f,1.0f)*90.0f;
                 if(amount<=0.10000000149011612f)continue;
                 auto context=wheelLighting[wheel];context.colorMatrix[15]=amount;
-                submitted+=frame.RenderModel(render.models[wheel<2 ? 10:11],wheelWorld[wheel].data(),
+                auto& blurModel=render.models[wheel<2 ? 10:11];
+                CarWheelCaptureBinding wheelBinding(render,blurModel);
+                submitted+=frame.RenderModel(blurModel,wheelWorld[wheel].data(),
                     view,sourceFlags|1u,1.0f,worldFrames,&context);
             }
         }
@@ -1484,6 +2178,7 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
             submitted+=draw(slot,wiperTransform);
         }
     }
+    if(car)frame.ApplySourceCourseCarFog(sourceFogFirst,view);
     return submitted;
 }
 }
@@ -1548,10 +2243,7 @@ std::size_t RenderDashboards(const CarCinematicScreen& view,hp2::EcstasyFrame& f
     } scope{frame,frame.SetDashboardProjection(true)};
     std::size_t submitted=frame.RenderModel(render->models[21],transform,view,0,1.0f,worldFrames,&lighting);
     if(render->models[23].solid) {
-        float local[16],world[16];eIdentity(local);
-        // eRotateX11B888, not the eRotateZ11BA18 wheel-yaw operation.
-        motionMatrixRotateX(local,local,static_cast<std::uint16_t>(0u-movement->bindings.controls->steeringAngle));
-        eMulMatrix(local,local,render->models[23].solid->positionMatrix);
+        float local[16],world[16];carAppearanceSteeringMatrix(*render,car,local);
         vectorMatrixMultiply(world,transform,local);
         submitted+=frame.RenderModel(render->models[23],world,view,0,1.0f,worldFrames,&lighting);
     }

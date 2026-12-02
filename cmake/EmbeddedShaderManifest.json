@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "compiler": "Glslang Version: 11:16.6.0\r\nESSL Version: OpenGL ES GLSL 3.20 glslang Khronos. 16.6.0\r\nGLSL Version: 4.60 glslang Khronos. 16.6.0\r\nSPIR-V Version 0x00010600, Revision 1\r\nGLSL.std.450 Version 100, Revision 1\r\nKhronos Tool ID 8\r\nSPIR-V Generator Version 11\r\nGL_KHR_vulkan_glsl version 100\r\nARB_GL_gl_spirv version 100",
+  "sources": {
+    "Vertex": "7ca68613bac0c86ac5db569ba714194b53b957e6ec89797eafb8c9f75ec39449",
+    "Fragment": "7edb521a504cc88e52589672ca7389478a34f0bb96f0e51494470b6daa6d30f3",
+    "TrackVertex": "a447b92a247434425289ec6f73c528f07a2b18b331c23b26ee10428bb8cde4fc",
+    "TrackFragment": "1a564b3fc2b8eedaf429f568dea6e88b6ec445c8dc7dd3cfa38fcc6e650547e9"
+  },
+  "shaders": [
+    {
+      "symbol": "vulkanTrackVertexSPIRV",
+      "stage": "vert",
+      "target": "vulkan1.0",
+      "define": "",
+      "words": 903,
+      "words_sha256": "81297226fdc7aa57665d4805bcfe09b96aed068f4cd137eaa79f7c4d4cb9558d",
+      "spirv_sha256": "0194ef398b09b56cf2da0f08fd000276ff4ee7f75613a2b59458c83dd774b2cc"
+    },
+    {
+      "symbol": "vulkanTrackFragmentSPIRV",
+      "stage": "frag",
+      "target": "vulkan1.0",
+      "define": "",
+      "words": 1528,
+      "words_sha256": "0b4a45e97fba713847be7f51f76ac469ec514298f2d38206d00b7955d698fcc5",
+      "spirv_sha256": "36b57a70ff5de1c6b95fd3a9485d8ae47998f649d0b2aba69b49bf182883824e"
+    },
+    {
+      "symbol": "vulkanParticleVertexSPIRV",
+      "stage": "vert",
+      "target": "vulkan1.1",
+      "define": "NATIVE_PARTICLES=1",
+      "words": 814,
+      "words_sha256": "a48e2c824516d3973bb5ebfdc32dc4c364acd8aac7e3c28b79888cc08971095e",
+      "spirv_sha256": "94b22f88365286798fece3bae9e782a5f754528403a5c8a2d5fefedff2d14904"
+    },
+    {
+      "symbol": "vulkanBatchVertexSPIRV",
+      "stage": "vert",
+      "target": "vulkan1.2",
+      "define": "BATCHED_TEXTURES=1",
+      "words": 10845,
+      "words_sha256": "dfd470b3bf052edb6a8f78867c894bfa15741bef304e78127bb47976a14dd0d6",
+      "spirv_sha256": "3f9c5b5ae2d9accc3bb2acaf8ede3f3c0d00dd479d95ab3ad786d13c39bdda9b"
+    },
+    {
+      "symbol": "vulkanBatchFragmentSPIRV",
+      "stage": "frag",
+      "target": "vulkan1.2",
+      "define": "BATCHED_TEXTURES=1",
+      "words": 5438,
+      "words_sha256": "853d56eb6a706600f3f3dca0d829c367f4c1c3f65faecdd6e79d226c459340a6",
+      "spirv_sha256": "a8d3c2367138abce26bab544a893d842da2663472412d081e4b9be557fe016e4"
+    },
+    {
+      "symbol": "vulkanVertexSPIRV",
+      "stage": "vert",
+      "target": "vulkan1.0",
+      "define": "",
+      "words": 10760,
+      "words_sha256": "a112da5f5f222f025c2a030e7cc4dae96575ec082474364a4bdfa7286c8ad638",
+      "spirv_sha256": "86b692e7f136c67a082d0bd5e0bcc4be552121947b8e5b155dae0f53544a63bc"
+    },
+    {
+      "symbol": "vulkanFragmentSPIRV",
+      "stage": "frag",
+      "target": "vulkan1.0",
+      "define": "",
+      "words": 4836,
+      "words_sha256": "faecdb0138d5dedc95dcf28a5ccfcc76f2c531ee1ff1ac289168e2dfb7d68bc4",
+      "spirv_sha256": "d3620cdd2369ac0141d3dd0adca56c5aab5cddc7e1474e0e657cc02714bc1c3c"
+    },
+    {
+      "symbol": "vulkanScreenLinearFragmentSPIRV",
+      "stage": "frag",
+      "target": "vulkan1.0",
+      "define": "SCREEN_LINEAR_COLOR=1",
+      "words": 4839,
+      "words_sha256": "464f21ac9b3a0c33f9a40c9e8f8b12262a1911d7808198a7638d59d49dd2602b",
+      "spirv_sha256": "bf600407efba653a4981ad78a492433d891c3c642f0fc6f44aadd7d7a6f19232"
+    }
+  ]
+}

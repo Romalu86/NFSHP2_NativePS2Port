@@ -197,8 +197,8 @@ void OptionsScreenBase::BaseCallback(ScreenMessage message,ScreenCallbackData* d
 namespace {
 using Translation=std::array<const char*,6>;
 enum class PcOption {
-    Resolution,Window,Vsync,FrameLimit,Distance,Hud,RenderScale,Antialiasing,Anisotropy,Fps,
-    ResolutionPage,Aspect,Scaling,Detail,Reflections,Advanced,AntialiasPage,Quality,Brightness,Contrast,Gamma,PictureDefaults,
+    Resolution,Window,Vsync,FrameLimit,Distance,Hud,Antialiasing,Anisotropy,Fps,
+    ResolutionPage,Aspect,Detail,Reflections,Advanced,AntialiasPage,Quality,Brightness,Contrast,Gamma,PictureDefaults,
     Player,Keyboard,Gamepad,Deadzone,Steering,IconStyle,Layouts,PadDefaults,Player2Pad,KeyboardDefaults,InputMode,
     AdaptiveTriggers,PoliceRadioSpeaker,PoliceRadioVolume,
     Profile,NewProfile,SaveLoad,Name,
@@ -219,7 +219,6 @@ constexpr PcOptionLabel Labels[]{
 
     {PcOption::ResolutionPage,{"Resolution","Resolution","Aufloesung","Risoluzione","Resolucion","Upplosning"}},
     {PcOption::Aspect,{"Aspect ratio","Format d'image","Seitenverhaeltnis","Proporzioni","Relacion de aspecto","Bildformat"}},
-    {PcOption::Scaling,{"Scaling","Mise a l'echelle","Skalierung","Ridimensionamento","Escalado","Skalning"}},
     {PcOption::Detail,{"Level of detail","Niveau de detail","Detailgrad","Livello dettaglio","Nivel de detalle","Detaljniva"}},
     {PcOption::Reflections,{"Reflections","Reflets","Reflexionen","Riflessi","Reflejos","Reflektioner"}},
     {PcOption::Advanced,{"Advanced","Avance","Erweitert","Avanzate","Avanzado","Avancerat"}},
@@ -236,7 +235,6 @@ constexpr PcOptionLabel Labels[]{
     {PcOption::Languages,{"Languages","Langues","Sprachen","Lingue","Idiomas","Sprak"}},
     {PcOption::Credits,{"Credits","Credits","Mitwirkende","Crediti","Creditos","Medverkande"}},
     {PcOption::Hud,{"HUD","Interface","Instrumente","Indicatori","Indicadores","Instrument"}},
-    {PcOption::RenderScale,{"Render scale","Echelle de rendu","Renderskalierung","Scala rendering","Escala de render","Renderingsskala"}},
     {PcOption::Antialiasing,{"Anti-aliasing","Anticrenelage","Kantenglaettung","Antialiasing","Suavizado","Kantutjamning"}},
     {PcOption::Anisotropy,{"Anisotropic filtering","Anisotropie","Anisotropie","Anisotropia","Anisotropia","Anisotropi"}},
     {PcOption::Fps,{"Show FPS","Afficher les IPS","FPS anzeigen","Mostra FPS","Mostrar FPS","Visa FPS"}},
@@ -318,8 +316,8 @@ constexpr PcOptionLabel OptionHints[]{
         "Scegli la lingua del gioco.","Elige el idioma del juego.","Valj spelets sprak."}},
     {PcOption::Credits,{"See who made the game.","Voir qui a cree le jeu.","Das Entwicklerteam ansehen.",
         "Scopri chi ha creato il gioco.","Descubre quien hizo el juego.","Se vilka som skapade spelet."}},
-    {PcOption::ResolutionPage,{"Window mode, resolution and render scale.","Mode d'affichage, resolution et echelle.","Fenstermodus, Aufloesung und Renderskalierung.",
-        "Finestra, risoluzione e scala di rendering.","Ventana, resolucion y escala de render.","Fonsterlage, upplosning och renderingsskala."}},
+    {PcOption::ResolutionPage,{"Window mode, resolution and aspect ratio.","Mode d'affichage, resolution et format d'image.","Fenstermodus, Aufloesung und Seitenverhaeltnis.",
+        "Finestra, risoluzione e proporzioni.","Ventana, resolucion y relacion de aspecto.","Fonsterlage, upplosning och bildformat."}},
     {PcOption::Window,{"Switch between a window and fullscreen.","Passer de la fenetre au plein ecran.","Zwischen Fenster und Vollbild wechseln.",
         "Passa da finestra a schermo intero.","Cambia entre ventana y pantalla completa.","Vaxla mellan fonster och helskarm."}},
     {PcOption::Resolution,{"Set the display size in pixels.","Regler la taille d'affichage en pixels.","Bildgroesse in Pixeln einstellen.",
@@ -340,10 +338,6 @@ constexpr PcOptionLabel OptionHints[]{
         "Regola bordi, filtraggio e colori.","Ajusta bordes, filtrado y colores.","Justera kanter, filtrering och farger."}},
     {PcOption::Aspect,{"Set the shape of the race picture.","Regler le format d'image en course.","Seitenverhaeltnis im Rennen einstellen.",
         "Regola le proporzioni dell'immagine in gara.","Ajusta la relacion de aspecto en carrera.","Stall in bildformatet under lopp."}},
-    {PcOption::RenderScale,{"Set the internal resolution before scaling.","Regler la resolution interne avant mise a l'echelle.","Interne Aufloesung vor der Skalierung einstellen.",
-        "Regola la risoluzione interna prima della scala.","Ajusta la resolucion interna antes de escalar.","Stall in upplosningen fore skalning."}},
-    {PcOption::Scaling,{"Choose smooth or sharp image scaling.","Choisir une mise a l'echelle douce ou nette.","Weiche oder scharfe Bildskalierung waehlen.",
-        "Scegli una scala morbida o nitida.","Elige un escalado suave o nitido.","Valj mjuk eller skarp bildskalning."}},
     {PcOption::AntialiasPage,{"Adjust smoothing on jagged edges.","Regler le lissage des bords.","Treppenkanten glaetten.",
         "Regola il filtro sui bordi seghettati.","Ajusta el suavizado de los bordes dentados.","Stall in utjamning av taggiga kanter."}},
     {PcOption::Antialiasing,{"Choose the method for smoothing edges.","Choisir la methode de lissage des bords.","Methode zur Kantenglaettung waehlen.",
@@ -445,7 +439,7 @@ const std::array<PcPageDescription,12> PcPages{{
     {"PC Graphics",{"Graphics","Graphismes","Grafik","Grafica","Graficos","Grafik"},
         {Row::ResolutionPage,Row::FrameLimit,Row::Vsync,Row::Distance,Row::Detail,Row::Reflections,Row::Fps,Row::Advanced}},
     {"PC Resolution",{"Resolution","Resolution","Aufloesung","Risoluzione","Resolucion","Upplosning"},
-        {Row::Window,Row::Resolution,Row::Aspect,Row::RenderScale,Row::Scaling}},
+        {Row::Window,Row::Resolution,Row::Aspect}},
     {"PC Advanced",{"Advanced","Avance","Erweitert","Avanzate","Avanzado","Avancerat"},
         {Row::AntialiasPage,Row::Anisotropy,Row::Brightness,Row::Contrast,Row::Gamma,Row::PictureDefaults}},
     {"PC Antialiasing",{"Antialiasing","Anticrenelage","Kantenglaettung","Antialiasing","Suavizado","Kantutjamning"},
@@ -737,19 +731,10 @@ private:
             std::snprintf(value,sizeof(value),"%.0f%%",settings.render.drawDistanceScale*100.0f);
             return value;
         }
-        case Row::RenderScale: {
-            constexpr Translation native{"Native","Natif","Nativ","Nativo","Nativo","Inbyggd"};
-            return settings.renderScale?std::to_string(settings.renderScale)+"x":native[lang];
-        }
         case Row::Aspect: {
             constexpr Translation automatic{"Automatic","Automatique","Automatisch","Automatico","Automatico","Automatisk"};
             if(!settings.raceAspect.first)return automatic[lang];
             return std::to_string(settings.raceAspect.first)+":"+std::to_string(settings.raceAspect.second);
-        }
-        case Row::Scaling: {
-            constexpr Translation sharp{"Sharp","Net","Scharf","Nitido","Nitido","Skarp"};
-            constexpr Translation smooth{"Smooth","Lisse","Weich","Morbido","Suave","Mjuk"};
-            return (settings.sharpScaling?sharp:smooth)[lang];
         }
         case Row::Detail: {
             constexpr Translation maximum{"Maximum","Maximum","Maximal","Massimo","Maximo","Maximal"};
@@ -1186,13 +1171,6 @@ private:
         case Row::Aspect:
             settings.raceAspect=CycleDisplayChoice(settings.raceAspect,nativeAspectChoices(host_.MenuDisplayModes()),direction);
             display=true;break;
-        case Row::Scaling:settings.sharpScaling=!settings.sharpScaling;break;
-        case Row::RenderScale: {
-            const auto scale=std::clamp(settings.renderScale+direction,0,8);
-            if(scale==settings.renderScale) {data.sound=0;return;}
-            settings.renderScale=scale;
-            break;
-        }
         case Row::Anisotropy: {
             const auto current=settings.textureFilter==NativeTextureFilter::Anisotropic?settings.anisotropy:0;
             const auto size=Cycle(current,PcAnisotropy,direction);
@@ -1214,8 +1192,10 @@ private:
             if(settings.antialiasing>=NativeAntialiasing::SmaaHigh)
                 settings.antialiasing=settings.antialiasing==NativeAntialiasing::SmaaHigh?
                     NativeAntialiasing::SmaaUltra:NativeAntialiasing::SmaaHigh;
-            else settings.antialiasing=settings.antialiasing==NativeAntialiasing::Msaa2?
-                    NativeAntialiasing::Msaa4:NativeAntialiasing::Msaa2;
+            else {
+                constexpr NativeAntialiasing modes[]{NativeAntialiasing::Msaa2,NativeAntialiasing::Msaa4,NativeAntialiasing::Msaa8};
+                settings.antialiasing=Cycle(settings.antialiasing,modes,direction);
+            }
             break;
         case Row::PictureDefaults:
             if(!selected)return;

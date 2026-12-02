@@ -76,7 +76,7 @@ void SetLightContextEnvironment(SceneLightContext& context,
 
 static SceneLightContext setupRaceLightContext(const LightSceneRegistry& registry,
     const float localToWorld[16],const float worldToView[16],const float worldEye[3],
-    const SceneLightQuery& query,std::int32_t count)
+    const SceneLightQuery& query,std::int32_t count,float sourceSurfaceBrightness=-1.0f)
 {
     Require(localToWorld,"Race light context has no live object matrix");
     SceneLightContext result{};
@@ -84,7 +84,17 @@ static SceneLightContext setupRaceLightContext(const LightSceneRegistry& registr
     motionMatrixTransposeRotation(inverseRotation,localToWorld);
     std::array<std::array<float,4>,3> directions{};
     for(std::size_t axis=0;axis<3;++axis)
-        directions[0][axis]=registry.sunlightDirection[axis]*10000.0f-localToWorld[12+axis];
+        directions[0][axis]=registry.sourceTrackCarLighting ? registry.sourceCarLightDirection[axis]:
+            registry.sunlightDirection[axis]*10000.0f-localToWorld[12+axis];
+    if(registry.sourceTrackCarLighting) {
+        result.sourceTrackCarLighting=true;
+        std::copy_n(registry.sourceAmbientSky.data(),3,result.sourceAmbientSky.data());
+        std::copy_n(registry.sourceAmbientGround.data(),3,result.sourceAmbientGround.data());
+        // PC model/world Y maps to native world Z. The source hemisphere
+        // uses the transformed normal against world-up, not the visual sun.
+        const float worldUp[3]{0,0,1};
+        eMulVector3(result.sourceAmbientUp.data(),inverseRotation,worldUp);
+    }
     for(std::int32_t index=0;index<std::min(count,2);++index) {
         Require(query.lights[static_cast<std::size_t>(index)],"Light query returned an empty live light");
         for(std::size_t axis=0;axis<3;++axis)
@@ -111,8 +121,15 @@ static SceneLightContext setupRaceLightContext(const LightSceneRegistry& registr
     if(result.colorMatrix[12]==0.0f && result.colorMatrix[13]==0.0f && result.colorMatrix[14]==0.0f)
         result.colorMatrix[12]=result.colorMatrix[13]=result.colorMatrix[14]=85.0f;
     result.colorMatrix[15]=128.0f;
+    // PAL projected/contact shadows consume the LightDB ambient coefficient.
+    // PC mesh.sim brightness is a different body/material input; aliasing it
+    // to that coefficient also erased projected shadows on dark PC surfaces.
+    // Retain the existing body-colour response independently, including its
+    // original minimum, without changing the PAL shadow inputs or formulas.
+    result.sourceSurfaceBrightness=sourceSurfaceBrightness;
     result.sunlightIntensity=std::clamp(query.ambient[3],0.0f,1.0f);
-    const float sunScale=std::max(result.sunlightIntensity,0.699999988079071f);
+    const float bodyIntensity=std::clamp(sourceSurfaceBrightness>=0.0f ? sourceSurfaceBrightness:query.ambient[3],0.0f,1.0f);
+    const float sunScale=std::max(bodyIntensity,0.699999988079071f);
     for(std::size_t axis=0;axis<3;++axis)
         result.colorMatrix[axis]=sunScale*registry.sunlightColor[axis];
     for(std::int32_t index=0;index<std::min(count,2);++index) {
@@ -197,17 +214,18 @@ const LightContextBatch::Sample& LightContextBatch::Query(const float position[3
 }
 
 SceneLightContext LightContextBatch::SetupRace(const float localToWorld[16],
-    const float worldToView[16],const float worldEye[3])
+    const float worldToView[16],const float worldEye[3],float sourceSurfaceBrightness)
 {
     Require(localToWorld,"Race light context has no live object matrix");
     const auto& sample=Query(localToWorld+12);
-    return setupRaceLightContext(registry_,localToWorld,worldToView,worldEye,sample.query,sample.count);
+    return setupRaceLightContext(registry_,localToWorld,worldToView,worldEye,sample.query,sample.count,sourceSurfaceBrightness);
 }
 
 SceneLightContext LightContextBatch::Setup(const float localToWorld[16],const float worldToView[16],
-    const float worldEye[3],const CarCinematicScreen& view,std::int32_t applicationState)
+    const float worldEye[3],const CarCinematicScreen& view,std::int32_t applicationState,float sourceSurfaceBrightness)
 {
-    return setupFrontendLightContext(registry_,SetupRace(localToWorld,worldToView,worldEye),
+    return setupFrontendLightContext(registry_,SetupRace(localToWorld,worldToView,worldEye,
+        applicationState==3 ? -1.0f:sourceSurfaceBrightness),
         localToWorld,view,applicationState);
 }
 
@@ -325,10 +343,70 @@ float lightScalar(const std::uint8_t* source)
 }
 }
 
-LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle,LightSceneRegistry& registry)
+LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle,LightSceneRegistry& registry,const NativeTrackWorldFrame& frame)
     :registry_(registry),authored_(bundle)
 {
+    std::array<std::array<float,3>,3> importedLighting{};
+    std::array<float,3> importedAmbientSky{},importedAmbientGround{};
+    std::array<std::array<float,4>,2> importedFog{};
+    bool imported=false;
     for (const auto& outer:ReadChunks(authored_)) {
+        if(outer.id==0x34205u) {
+            Require(!imported && outer.size>=76,"Invalid or repeated native track lighting descriptor");
+            const auto* data=authored_.data()+outer.payloadOffset;
+            const auto version=ReadU32(data+4);
+            Require(ReadU32(data)==0x314c4350u && (version==1u || version==2u),"Unsupported native track lighting descriptor");
+            if(version==1u)Require(outer.size==76,"Original PCL1 lighting has trailing data");
+            else {
+                Require(outer.size>=88 && ReadU32(data+80)==32u && !ReadU32(data+84),
+                    "Invalid PCL1 occurrence fog header");
+                const auto count=ReadU32(data+76);
+                Require(count && count<=64u && outer.size==88u+size_t(count)*32u,
+                    "PCL1 occurrence fog has a partial or excessive row array");
+                sourceFogRegions_.resize(count);
+                for(size_t i=0;i<count;++i) {
+                    const auto* row=data+88+i*32;auto& region=sourceFogRegions_[i];
+                    Require(ReadU32(row)==i && ReadU32(row+4)<64u && ReadU32(row+20)<=INT32_MAX &&
+                        ReadU32(row+24)==2u && !ReadU32(row+28),
+                        "PCL1 occurrence fog has an invalid source identity or mode");
+                    region.compartment=ReadU32(row+4);region.rampFrames=static_cast<int32_t>(ReadU32(row+20));
+                    const auto color=ReadU32(row+16);
+                    for(unsigned axis=0;axis<3;++axis)
+                        region.fog[axis]=region.skyFog[axis]=float((color>>(16u-axis*8u))&255u)/255.0f;
+                    const auto density=lightScalar(row+8),skyDensity=lightScalar(row+12);
+                    Require(density>=0.0f && density<=1.0f && skyDensity>=0.0f,
+                        "PCL1 occurrence fog density exceeds the source clamp");
+                    region.fog[3]=density*1.2011224031448364f;
+                    // Version2 retains raw sky scale independently: source
+                    // apply calculates4*effectiveDensity*interpolatedScale.
+                    region.skyFog[3]=skyDensity;
+                }
+            }
+            std::array<float,17> values{};
+            for(std::size_t i=0;i<values.size();++i) {
+                const auto word=ReadU32(data+8+i*4);std::memcpy(&values[i],&word,4);
+                Require(std::isfinite(values[i]),"Native track lighting is not finite");
+                if(i<9 || (i>=12 && i<15))Require(values[i]>=0 && values[i]<=255,"Native track color exceeds source byte domain");
+            }
+            // Keep the existing PAL midpoint input for native materials,
+            // but retain the two original PC hemisphere colours separately
+            // for the in-game PC Paint/Rubber vertex program.
+            for(std::size_t i=0;i<3;++i) {
+                importedLighting[0][i]=(values[i]+values[3+i])*.5f*(128.0f/255.0f);
+                importedAmbientSky[i]=values[i]/255.0f;
+                importedAmbientGround[i]=values[3+i]/255.0f;
+                importedLighting[1][i]=values[9+i];
+                importedLighting[2][i]=values[6+i]*(128.0f/255.0f);
+            }
+            frame.Vector(importedLighting[1].data());
+            for(std::size_t axis=0;axis<3;++axis)importedFog[0][axis]=importedFog[1][axis]=values[12+axis]/255.0f;
+            Require(values[15]>=0 && values[15]<=1 && values[16]>=0 && values[16]<=1,"Source track fog density exceeds source clamp");
+            // PCL1 stores the actual fog::apply effective densities. The
+            // original render-method upload converts vertex mode2 to c16.w.
+            importedFog[0][3]=values[15]*1.2011224031448364f;
+            importedFog[1][3]=values[16]*1.2011224031448364f;
+            imported=true;
+        }
         if (outer.id==0x80034015u) {
             Chunk header{},tree{},lights{};
             for (const auto& child:ReadChunks(authored_,outer.payloadOffset,outer.size)) {
@@ -352,6 +430,7 @@ LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle
                         node.halfExtent[lane]=lightScalar(raw+16+lane*4);
                         Require(node.halfExtent[lane]>=0.0f,"Light AABB has a negative extent");
                     }
+                    frame.Point(node.center);
                     const auto encoded=ReadU16(raw+14);std::memcpy(&node.count,&encoded,2);
                     Require(node.count>=-10 && node.count<=10,"Light AABB exceeds its ten authored indices");
                     for (std::size_t item=0;item<10;++item) {
@@ -372,6 +451,7 @@ LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle
                         light.position[lane]=lightScalar(raw+48+lane*4);
                         light.direction[lane]=lightScalar(raw+64+lane*4);
                     }
+                    frame.Point(light.position.data());frame.Vector(light.direction.data());
                     light.radius=lightScalar(raw+60);light.coefficient=lightScalar(raw+76);
                     light.innerRadius=lightScalar(raw+80);
                 }
@@ -418,6 +498,7 @@ LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle
                         flare.position[axis]=lightScalar(raw+48+4*axis);
                         flare.normal[axis]=lightScalar(raw+64+4*axis);
                     }
+                    frame.Point(flare.position.data());frame.Vector(flare.normal.data());
                 }
             }
             flares_.push_back(std::move(group));
@@ -429,10 +510,38 @@ LightSceneResources::LightSceneResources(const std::vector<std::uint8_t>& bundle
     registry_.flares_.reserve(registry_.flares_.size()+flares_.size());
     for (const auto& group:groups_)registry_.groups_.push_back(group.get());
     for (const auto& group:flares_)registry_.flares_.push_back(group.get());
+    if(imported) {
+        previousNativeLighting_={registry_.ambientColor,registry_.sunlightDirection,registry_.sunlightColor};
+        previousSourceCarLighting_={registry_.sourceAmbientSky,registry_.sourceAmbientGround,registry_.sourceCarLightDirection};
+        previousSourceCarLightingEnabled_=registry_.sourceTrackCarLighting;
+        previousSourceFog_={registry_.sourceTrackFog,registry_.sourceTrackSkyFog};
+        previousSourceFogRegions_=registry_.sourceTrackFogRegions;
+        registry_.sourceTrackFogRegions=sourceFogRegions_.empty()?nullptr:&sourceFogRegions_;
+        registry_.sourceTrackFog=importedFog[0];registry_.sourceTrackSkyFog=importedFog[1];
+        registry_.ambientColor=importedLighting[0];registry_.sunlightDirection=importedLighting[1];
+        registry_.sunlightColor=importedLighting[2];nativeTrackLighting_=true;
+        registry_.sourceAmbientSky=importedAmbientSky;registry_.sourceAmbientGround=importedAmbientGround;
+        // All supplied PC lighting.ini files omit carposition_x/y/z.
+        // read_world_lights therefore preserves reset_world_lights' raw
+        // (0,1176255488,0) = float(0,9999,0), then normalizes it to PC up.
+        // PCL1 v1/v2 represent that source default; the independent world
+        // sun direction above and SunResources shadow direction stay intact.
+        registry_.sourceCarLightDirection={{0,0,1}};frame.Vector(registry_.sourceCarLightDirection.data());
+        registry_.sourceTrackCarLighting=true;
+    }
 }
 
 LightSceneResources::~LightSceneResources()
 {
+    if(nativeTrackLighting_) {
+        registry_.ambientColor=previousNativeLighting_[0];registry_.sunlightDirection=previousNativeLighting_[1];
+        registry_.sunlightColor=previousNativeLighting_[2];
+        registry_.sourceAmbientSky=previousSourceCarLighting_[0];registry_.sourceAmbientGround=previousSourceCarLighting_[1];
+        registry_.sourceCarLightDirection=previousSourceCarLighting_[2];
+        registry_.sourceTrackCarLighting=previousSourceCarLightingEnabled_;
+        registry_.sourceTrackFog=previousSourceFog_[0];registry_.sourceTrackSkyFog=previousSourceFog_[1];
+        registry_.sourceTrackFogRegions=previousSourceFogRegions_;
+    }
     for (const auto& owned:groups_) {
         const auto found=std::find(registry_.groups_.begin(),registry_.groups_.end(),owned.get());
         if (found!=registry_.groups_.end())registry_.groups_.erase(found);

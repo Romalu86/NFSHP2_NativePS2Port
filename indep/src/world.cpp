@@ -3,6 +3,7 @@
 #include "indep/inc/VoronoiClip.hpp"
 #include "indep/inc/Smokeable.hpp"
 #include "indep/inc/Car.hpp"
+#include "indep/inc/AcidFX.hpp"
 #include "indep/inc/Munitions.hpp"
 #include <limits.h>
 #include "indep/inc/World.hpp"
@@ -37,17 +38,26 @@
 #include <vector>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cstdio>
 #include <cstdio>
 
 // Original World::DoTimestepMove PAL14D898..14D940. Freeze the active
 // traversal before running any concrete mover/lifetime owner.
 CollisionSystemResult worldServicesAdvanceParticipants(CollisionSystem* system, float elapsed)
 {
-    CollisionParticipant* active[COLLISION_ID_COUNT];
+    std::array<CollisionParticipant*,COLLISION_ID_COUNT> nativeActive;
+    std::vector<CollisionParticipant*> expandedActive;
+    const size_t capacity=static_cast<size_t>(system->space->ids.size);
+    CollisionParticipant** active=nativeActive.data();
+    if(capacity>nativeActive.size()) {
+        expandedActive.resize(capacity);active=expandedActive.data();
+    }
     size_t count=0;
     for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
         if (!shape->active) continue;
-        if (count==COLLISION_ID_COUNT) return system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
+        if (count==capacity)
+            return system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;
         CollisionParticipant* participant=collisionObjectParticipant(system,shape);
         if (!participant || (!participant->movement && !participant->breakable))
             return system->result=COLLISION_SYSTEM_MISSING_OWNER;
@@ -88,6 +98,7 @@ void worldSetPaused(WorldTiming* world, float seconds,
 
 WorldCarTableResult worldBuildCarTable(World* world)
 {
+    static_assert(WORLD_MAX_CARS==RACE_DRIVER_LIMIT,"World and retained race roster capacities must agree");
     const Car* sentinel = &world->carList;
     int32_t available = 0;
     for (const Car* car = world->carList.next; car != sentinel; car = car->next) {
@@ -266,6 +277,15 @@ static WorldSimulationResult worldSimulationFailCar(WorldSimulation* simulation,
     return simulation->result = result;
 }
 
+static WorldSimulationResult worldSimulationFailService(WorldSimulation* simulation,
+    const char* owner,WorldServicesResult result)
+{
+    simulation->failedCar=-1;
+    if(!simulation->stateFailure.field)
+        simulation->stateFailure={-1,owner,static_cast<int32_t>(result)};
+    return simulation->result=WORLD_SIMULATION_SERVICE_FAILURE;
+}
+
 static void worldResetPhysicsStep(World* world);
 
 /* PAL14DD10 resets before the Car passes. The alternative14DF98/14DFCC
@@ -287,6 +307,13 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     CollisionSystem* collisions = simulation->collisions;
     simulation->result = WORLD_SIMULATION_OK;
     simulation->failedCar = -1;
+    const auto measuredStart=std::chrono::steady_clock::now();
+    auto measuredStage=measuredStart;
+    std::array<double,7> stageMs{};
+    const auto measure=[&](size_t stage) {
+        const auto now=std::chrono::steady_clock::now();
+        stageMs[stage]=std::chrono::duration<double,std::milli>(now-measuredStage).count();measuredStage=now;
+    };
     collisions->nowTicks = simulation->clock->worldTimer;
     collisions->frame = (uint32_t)simulation->clock->worldLoopCounter;
     if (worldReplaySynchronize(simulation->replay, world) != WORLD_REPLAY_OK) {
@@ -310,10 +337,13 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
             world->playerTrackDistances[seat] = 9999999.0f;
         }
     }
-    if (simulation->traffic && trafficSchedulerUpdate(simulation->traffic, elapsed) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
-    if (pursuitManagerPreThink(simulation->pursuitServices) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    if (simulation->traffic) {
+        const auto result=trafficSchedulerUpdate(simulation->traffic,elapsed);
+        if(result!=WORLD_SERVICES_OK)return worldSimulationFailService(simulation,"service.traffic",result);
+    }
+    if(const auto result=pursuitManagerPreThink(simulation->pursuitServices);result!=WORLD_SERVICES_OK)
+        return worldSimulationFailService(simulation,"service.pursuit.prethink",result);
+    measure(0);
 
     for (int32_t index = 0; index < world->secondGroupEnd - world->firstGroupEnd; ++index)
         if (worldSimulationThinkCar(simulation, world->firstGroupEnd + index, elapsed) != WORLD_SIMULATION_OK) return simulation->result;
@@ -332,11 +362,15 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
             simulation->drivers[index]->result != CAR_DRIVER_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_DRIVER_FAILURE);
     }
-    if (simulation->chopper && chopperAdvance(simulation->chopper, elapsed) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    measure(1);
+    if (simulation->chopper) {
+        const auto result=chopperAdvance(simulation->chopper,elapsed);
+        if(result!=WORLD_SERVICES_OK)return worldSimulationFailService(simulation,"service.chopper",result);
+    }
     worldServicesPeriodicObjectCull(collisions);
     if (collisions->result != COLLISION_SYSTEM_OK)
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
+    measure(2);
 
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePreStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
@@ -344,6 +378,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     if (worldServicesAdvanceParticipants(collisions, elapsed) != COLLISION_SYSTEM_OK ||
         collisionSystemStep(collisions, elapsed) != COLLISION_SYSTEM_OK)
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
+    measure(3);
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePostStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
@@ -362,8 +397,19 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
                 return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
         }
     }
-    if (worldParticlesAdvance(simulation->particles, elapsed) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    measure(4);
+    // PC track_step owns ambient managers by physical player stream windows.
+    // This borrows those occurrences without refreshing terrain or cameras.
+    const TerrainSurface* particleOwners[2]{};
+    for(size_t seat=0;seat<2;++seat) {
+        const auto* player=simulation->players->playersByNumber[seat];
+        const auto* movement=player?player->car:nullptr;
+        if(movement && movement->bindings.environment)
+            particleOwners[seat]=movement->bindings.environment->contact.terrain;
+    }
+    worldParticlesUpdateSourceOwners(simulation->particles,particleOwners,2);
+    if(const auto result=worldParticlesAdvance(simulation->particles,elapsed);result!=WORLD_SERVICES_OK)
+        return worldSimulationFailService(simulation,"service.particles",result);
     for (int32_t index = 0; index < world->totalCars; ++index) {
         const float distance = worldGetDistanceToClosestPlayer3D(world, world->carTable[index]->position);
         CarMovement* movement = carFrameMovement(simulation->frames[index]);
@@ -376,20 +422,35 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
      * PAL12A158/1D9B60/1B52D0 are likewise exact empty tails. The separate
      * authoring editor is handled separately below: its mode3 is a live
      * Drive-camera/input producer, not an empty presentation tail. */
-    if (worldEventsDispatch(simulation->events) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    if(const auto result=worldEventsDispatch(simulation->events);result!=WORLD_SERVICES_OK)
+        return worldSimulationFailService(simulation,"service.events",result);
+    measure(5);
     worldSortCarList(world);
     carFramePlayerAdvanceAll(simulation->players);
     for (int32_t seat = 0; seat < simulation->players->count; ++seat)
         if (simulation->players->players[seat] && simulation->players->players[seat]->result)
             return simulation->result = WORLD_SIMULATION_PLAYER_FAILURE;
-    if (simulation->race && raceFrameUpdate(simulation->race) != WORLD_SERVICES_OK)
-        return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    if (simulation->race) {
+        const auto result=raceFrameUpdate(simulation->race);
+        if(result!=WORLD_SERVICES_OK)return worldSimulationFailService(simulation,"service.race",result);
+    }
     // PAL14E1F8 dispatches the original editor, whose mode3 is the live
     // Drive camera/input producer. Other authoring modes are not admitted.
     if(simulation->editor && simulation->editor->mode==3 &&
         trackRouteEditorTickCamera(simulation->editor)!=TRACK_ROUTE_EDITOR_OK)
-        return simulation->result=WORLD_SIMULATION_SERVICE_FAILURE;
+        return worldSimulationFailService(simulation,"service.editor",WORLD_SERVICES_OWNER_FAILURE);
+    measure(6);
+    static thread_local std::chrono::steady_clock::time_point lastSlowReport{};
+    if(measuredStage-measuredStart>=std::chrono::milliseconds(8) && measuredStage-lastSlowReport>=std::chrono::seconds(1)) {
+        lastSlowReport=measuredStage;char detail[768]{};
+        std::snprintf(detail,sizeof(detail),
+            "loop=%d replay_traffic_pursuit_ms=%.3f think_drive_ms=%.3f chopper_cull_ms=%.3f collision_ms=%.3f post_contact_ms=%.3f particles_effects_ms=%.3f race_player_ms=%.3f shapes=%d ids=%d terrain_slots=%zu pair_slots=%zu objects=%zu particle_step_ms=%.3f",
+            simulation->clock->worldLoopCounter,stageMs[0],stageMs[1],stageMs[2],stageMs[3],stageMs[4],stageMs[5],stageMs[6],
+            collisions->space->shapeCount,collisions->space->ids.size,collisionSystemTerrainSlotCount(collisions),
+            collisionSystemPairSlotCount(collisions),collisions->objects?collisions->objects->occupiedObjects:0,
+            simulation->particles->stepMilliseconds);
+        hp2::platform::RecordSessionEvent("gameplay.slow_world_tick",detail);
+    }
     if(!worldInspectReplayState(world,simulation->clock,&simulation->stateFailure)) {
         simulation->failedCar=simulation->stateFailure.car;
         return simulation->result=WORLD_SIMULATION_NONFINITE_STATE;
@@ -613,6 +674,8 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
     (void)elapsed;
     system->result=COLLISION_SYSTEM_OK;
     if (!system->randomState) return system->result=COLLISION_SYSTEM_MISSING_OWNER;
+    collisionSystemPrepareImportedTerrain(system);
+    if(system->result!=COLLISION_SYSTEM_OK)return system->result;
     CollisionPair* pair=system->pairRoot.next;
     while (pair!=&system->pairRoot) {
         CollisionPair* next=pair->next;
@@ -620,7 +683,11 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
         pair=next;
     }
     for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next)
-        if (shape->active && shape->dirty) collisionSystemFindPairs(system,system->participants[shape->id]);
+        if (shape->active && shape->dirty) {
+            CollisionParticipant* participant=collisionObjectParticipant(system,shape);
+            if(!participant)return system->result=COLLISION_SYSTEM_MISSING_OWNER;
+            collisionSystemFindPairs(system,participant);
+        }
     for (pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next) {
         pair->processedCount=0;
         collisionPairQueueContact(system,pair);
@@ -636,14 +703,33 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
         ++contact->pair->processedCount;
         if (first->shape->active) collisionQueueRemoveShape(system,first->shape);
         if (second->shape->active) collisionQueueRemoveShape(system,second->shape);
-        CollisionParticipant* affected[COLLISION_ID_COUNT];
+        // These are borrowed participant objects, not cells in the resizable
+        // ID directory. Fracture may grow that directory while filling this
+        // independently owned output buffer.
+        std::array<CollisionParticipant*,COLLISION_ID_COUNT> nativeAffected;
+        std::vector<CollisionParticipant*> expandedAffected;
+        size_t affectedCapacity=static_cast<size_t>(system->space->ids.size);
+        CollisionParticipant** affected=nativeAffected.data();
+        if(affectedCapacity>nativeAffected.size()) {
+            expandedAffected.resize(affectedCapacity);affected=expandedAffected.data();
+        }
         size_t affectedCount=0;
         CollisionParticipant* owners[2]={first,second};
         for (int side=0;side<2;++side) {
             CollisionParticipant* owner=owners[side];
+            const size_t currentCapacity=static_cast<size_t>(system->space->ids.size);
+            if(currentCapacity>affectedCapacity) {
+                if(currentCapacity>nativeAffected.size()) {
+                    const bool copyingNative=expandedAffected.empty();
+                    expandedAffected.resize(currentCapacity);
+                    if(copyingNative)std::copy_n(nativeAffected.data(),affectedCount,expandedAffected.data());
+                    affected=expandedAffected.data();
+                }
+                affectedCapacity=currentCapacity;
+            }
             if (owner->breakable && owner->breakable->breakImpulse==-1.0f)
                 affectedCount+=collisionBreakableFracture(system,owner->breakable,affected+affectedCount,
-                                                           COLLISION_ID_COUNT-affectedCount);
+                                                           affectedCapacity-affectedCount);
             else if (owner->shape->active && owner->shape->dirty) affected[affectedCount++]=owner;
         }
         ++system->responseIterations;
@@ -896,13 +982,19 @@ World::World(const hp2::WorldConstructionBindings& b):World()
             cops.audio=b.audioRequests;cops.messages=b.messages;cops.speech=b.speech;cops.groups=b.pursuit;
             cops.road=b.traffic->road;cops.terrain=b.cars->topology;cops.trackBytes=b.trackBytes;cops.trackSize=b.trackSize;
             cops.objects=b.objects;
+            cops.sourceCourse=b.sourceCourse;
+            cops.trackWorldFrame=b.trackWorldFrame;
             storage->pursuit=std::make_unique<PursuitManager>(cops);
             storage->munitions->Actors().bindings.pursuit=storage->pursuit.get();
         }
         storage->graph.reset(trackGraphCreate(b.traffic->road));
-        storage->landmarks.reset(pursuitLandmarksCreate(b.trackBytes,b.trackSize));
+        storage->landmarks.reset(pursuitLandmarksCreate(b.trackBytes,b.trackSize,
+            b.trackWorldFrame && b.trackWorldFrame->reflectLegacyY));
         hp2::Require(storage->graph && storage->landmarks,"World track graph/landmarks are invalid");
         storage->pursuitServices={storage->pursuit.get(),this,storage->graph.get(),storage->landmarks.get()};
+        if(storage->pursuit)hp2::Require(pursuitManagerBindSourceTrackGraph(storage->pursuit.get(),
+            storage->graph.get(),b.traffic->road)==WORLD_SERVICES_OK,
+            "PC police sites do not belong to their retained native road graph");
         storage->movement=*b.cars->movement;storage->physics=*b.cars->physics;
         storage->physics.stepContext=&storage->physicsStep;
         storage->frame=*b.cars->frame;storage->driver=*b.cars->driver;storage->render=*b.cars->render;

@@ -38,6 +38,9 @@ void raceParametersInitializeDefaults(RaceParameters* parameters,
     std::memset(drivers,0,sizeof(RaceDriverInfo)*RACE_DRIVER_LIMIT);
     parameters->drivers=drivers;parameters->runtimeSettings=runtime;
     parameters->selectedScenario=11;parameters->authoredTrackOptionSecond=3;
+    parameters->nativeImportedTrafficFrame=3;
+    parameters->nativeImportedGroundDensity=1;
+    parameters->nativeImportedPreparedPaths=1;
     parameters->opposingTrafficProbability=0.5f;
     parameters->playerStartingPositions[0]=7;parameters->playerStartingPositions[1]=8;
     parameters->pulloverLimit=2;parameters->relativePaceEnabled=1;
@@ -75,6 +78,67 @@ void raceParametersSnapshot(RaceParameters* parameters,ReplaySnapshot* snapshot,
     replaySnapshotMoveData(snapshot,&race.authoredTrackOptionFirst,1,-1,0);
     replaySnapshotMoveData(snapshot,&race.authoredTrackOptionSecond,1,-1,0);
     replaySnapshotMoveData(snapshot,&race.reverse,1,-1,0);
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=20u) {
+        if(race.nativeImportedMirror<0 || race.nativeImportedMirror>1) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+        replaySnapshotMoveData(snapshot,&race.nativeImportedMirror,1,-1,0);
+        if(race.nativeImportedMirror<0 || race.nativeImportedMirror>1) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+    } else if(snapshot->restoring) {
+        // Legacy recordings contain positions in the pre20 imported world.
+        // That exact frame is the explicit mirror mode; stock setup clears it.
+        race.nativeImportedMirror=1;
+    }
+    else if(race.nativeImportedMirror) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+    }
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=21u) {
+        const int maximumArrangement=snapshot->nativeStateVersion>=26u?3:snapshot->nativeStateVersion>=25u?2:1;
+        if(!snapshot->restoring && (race.nativeImportedTrafficFrame<0 || race.nativeImportedTrafficFrame>maximumArrangement)) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+        if(snapshot->restoring)race.nativeImportedTrafficFrame=0;
+        replaySnapshotMoveData(snapshot,&race.nativeImportedTrafficFrame,1,-1,0);
+        if(race.nativeImportedTrafficFrame<0 || race.nativeImportedTrafficFrame>maximumArrangement) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+    } else if(snapshot->restoring) {
+        // Earlier native/PAL recordings borrow the original traffic pose IDs.
+        race.nativeImportedTrafficFrame=0;
+    } else if(race.nativeImportedTrafficFrame && race.nativeTrackWeightPlusOne && !race.nativeImportedMirror) {
+        // Only an imported reflected world changes its traffic pose domain.
+        // Stock captures retain their original bytes even with fresh default1.
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+    }
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=23u) {
+        if(!snapshot->restoring && (race.nativeImportedGroundDensity<0 || race.nativeImportedGroundDensity>1)) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+        if(snapshot->restoring)race.nativeImportedGroundDensity=0;
+        replaySnapshotMoveData(snapshot,&race.nativeImportedGroundDensity,1,-1,0);
+        if(race.nativeImportedGroundDensity<0 || race.nativeImportedGroundDensity>1) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+    } else if(snapshot->restoring) {
+        race.nativeImportedGroundDensity=0;
+    } else if(race.nativeImportedGroundDensity && race.nativeTrackWeightPlusOne) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+    }
+    if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=24u) {
+        if(!snapshot->restoring && (race.nativeImportedPreparedPaths<0 || race.nativeImportedPreparedPaths>1)) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+        if(snapshot->restoring)race.nativeImportedPreparedPaths=0;
+        replaySnapshotMoveData(snapshot,&race.nativeImportedPreparedPaths,1,-1,0);
+        if(race.nativeImportedPreparedPaths<0 || race.nativeImportedPreparedPaths>1) {
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+        }
+    } else if(snapshot->restoring)race.nativeImportedPreparedPaths=0;
+    else if(race.nativeImportedPreparedPaths && race.nativeTrackWeightPlusOne) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;return;
+    }
     replaySnapshotMoveFloat(snapshot,&race.trafficDensity);
     replaySnapshotMoveFloat(snapshot,&race.opposingTrafficProbability);
     replaySnapshotMoveData(snapshot,&race.raceKind,1,-1,0);
@@ -113,7 +177,9 @@ void raceParametersSnapshot(RaceParameters* parameters,ReplaySnapshot* snapshot,
     replaySnapshotMoveFloat(snapshot,&race.playerPaceContribution[0]);
     replaySnapshotMoveFloat(snapshot,&race.playerPaceContribution[1]);
     replaySnapshotMoveInteger(snapshot,&race.driverCount,4);
-    Require(race.driverCount>=0 && race.driverCount<=RACE_DRIVER_LIMIT,
+    const auto driverLimit=snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE &&
+        snapshot->nativeStateVersion>=33u?RACE_DRIVER_LIMIT:RACE_ORIGINAL_DRIVER_LIMIT;
+    Require(race.driverCount>=0 && race.driverCount<=driverLimit,
         "Replay driver count exceeds its actual retained array");
     for (int32_t index=0;index<race.driverCount;++index)
         hp2::frontend::SnapshotDriverInfo(race.drivers[index],*snapshot,*characters);

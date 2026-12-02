@@ -6,6 +6,7 @@
 
 #ifdef __cplusplus
 #include "indep/inc/Timer.hpp"
+#include "indep/inc/Track.hpp"
 #include <array>
 #include <memory>
 struct WeatherQuery;
@@ -27,6 +28,7 @@ struct CarFramePlayerState;
 struct RaceParameters;
 struct ScreenRadialBlur;
 struct Car;
+struct TrackResourceInfo;
 typedef struct CarCinematicBase CarCinematicBase;
 struct CarCinematicMethods;
 
@@ -362,6 +364,7 @@ typedef struct EditorMarkerLightMaterial {
     const uint8_t* authoredRecord{};
     std::array<std::array<float,kNativeResponseSamples>,2> nativeSpecularResponse{};
     bool nativeSpecularReady{};
+    std::uint8_t nativePcPaint{}; // PC source method: paint, rubber, glass, additive glass; stock remains zero.
     // PAL10A754..10A770 selects the authored FE/IG bank from InGameFlag.
     // Each decoded variant owns its precomputed response; both original
     // coefficient arrays stay intact and no material is rewritten per frame.
@@ -412,6 +415,7 @@ void editorMarkerSolidBounds(const EditorMarkerSolid* solid,float minimum[3],flo
 void editorMarkerModelBounds(const EditorMarkerModel* model,float minimum[3],float maximum[3]);
 /* 0=outside one common plane, 1=intersecting, 2=all eight corners inside. */
 int32_t ecstasyClassifyBounds(const float minimum[3],const float maximum[3],const float matrix[16]);
+int32_t ecstasyClassifySourceBounds(const float minimum[3],const float maximum[3],const float matrix[16]);
 // PC visibility distance only; physical radii, camera field of view, and original
 // source pixels used for lighting/animation remain unchanged. sourceFocal=1
 // selects the authored focal scale; 0 retains the WorldObject display scale.
@@ -518,6 +522,10 @@ void carReplayAnimationResourceEndFixup(CarReplayAnimationRegistry* registry);
 #include <vector>
 #include <optional>
 #include <unordered_map>
+#include <type_traits>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
 #include "indep/inc/eLight.hpp"
 
 struct EditorMarkerResources;
@@ -605,7 +613,7 @@ namespace hp2 {
 class TrackRouteEditorResources final {
 public:
     explicit TrackRouteEditorResources(const std::vector<std::uint8_t>& ingame,
-        EditorMarkerResources* registry=nullptr);
+        EditorMarkerResources* registry=nullptr,const NativeTrackWorldFrame& frame={});
     ~TrackRouteEditorResources();
     TrackRouteEditorResources(const TrackRouteEditorResources&) = delete;
     TrackRouteEditorResources& operator=(const TrackRouteEditorResources&) = delete;
@@ -639,7 +647,31 @@ struct EditorMarkerSolidGeometry {
         std::uint32_t key{};
         const EditorMarkerTexture* texture{};
     };
+    // Explicit optional PC-track data (bChunk34032 v1). Legacy native strips
+    // never allocate this owner and retain their original ST/color contract.
+    struct PcTrackStrip {
+        struct Sampler {
+            std::uint32_t addressU{},addressV{},minFilter{},magFilter{},mipFilter{};
+            float lodBias{};
+            std::uint32_t anisotropy{},border{};
+        };
+        std::uint32_t technique{},uvCount{},alphaCompare{},alphaReference{},depthCompare{},depthWrite{};
+        std::uint32_t sourceBlend{},destinationBlend{},cullEnable{},cullMode{},layer{},order{};
+        bool textureEnabled{},blendEnabled{},sourceSky{},sourceFogEnabled{true};
+        std::array<float,2> scrollRate{}; // Source ScrollTexture constant c17.xy, units per simulation second.
+        std::array<std::uint32_t,4> textureKeys{};
+        std::array<const EditorMarkerTexture*,4> textures{};
+        std::array<Sampler,4> samplers{};
+        std::vector<std::array<float,6>> extraUv; // UV1, UV2, UV3; UV0 remains native ST.
+        // Optional source compartment aliases (34033). Only coincident,
+        // equally wound source triangles participate; unique scenery stays
+        // admitted at the native extended viewing distance.
+        std::uint32_t sourceCompartment{UINT32_MAX};
+        std::vector<std::uint64_t> overlapOwners;
+        std::vector<std::uint64_t> footprintOwners;
+    };
     struct Strip {
+        std::shared_ptr<PcTrackStrip> pcTrack;
         std::int8_t textureIndex{};
         std::int8_t lightMaterialIndex{-1};
         std::uint16_t flags{};
@@ -660,6 +692,8 @@ struct EditorMarkerSolidGeometry {
         std::vector<std::array<float,3>> normals;
         std::vector<std::array<float,2>> textureCoordinates;
         std::vector<std::uint16_t> colors;
+        // Optional native V4_8 color stream; released V4_5/RGB555 stays intact.
+        std::vector<std::array<std::uint8_t,4>> sourceColors;
         // Native, immutable strip topology prepared when a model is decoded.
         // Indices are source vertex ordinals, never decoded PS2 packet words.
         // Preserves exact strip winding, ADC suppression and first-use order.
@@ -676,6 +710,17 @@ struct EditorMarkerSolidGeometry {
         std::vector<std::uint32_t> lightMaterialKeys;
         std::vector<const EditorMarkerLightMaterial*> lightMaterials;
     };
+    // Immutable authored cull inputs only. Keep the traversal working set
+    // dense instead of stepping across six vertex/topology vector headers.
+    // Live damage, texture/lighting and GPU vertex revisions remain in Strip.
+    struct NativeCullStrip {
+        std::array<float,3> minimum{},maximum{};
+        std::array<std::int16_t,2> cullDirectionXY{};
+        std::int16_t autoKProjection{};
+        std::uint16_t autoKAngle{},flags{};
+    };
+    static_assert(sizeof(NativeCullStrip)==36,"Native cull cache lost its dense layout");
+    std::shared_ptr<const std::vector<NativeCullStrip>> nativeCullStrips;
     // eDuplicateSolid copies vertex/strip storage but retains the original
     // texture/material tables. Their one owner is shared by all such solids.
     std::shared_ptr<SharedTables> tables{std::make_shared<SharedTables>()};
@@ -684,6 +729,7 @@ struct EditorMarkerSolidGeometry {
     std::vector<std::uint32_t>& lightMaterialKeys{tables->lightMaterialKeys};
     std::vector<const EditorMarkerLightMaterial*>& lightMaterials{tables->lightMaterials};
     std::int32_t vertexCount{};
+    void PrepareNativeCulling();
     void FixTextureTable(hp2::ResourceRegistry& resources);
     void FixStripSTs();
     void CalcAutoK();
@@ -697,10 +743,13 @@ struct EditorMarkerLightMaterialCatalogue {
 };
 
 struct EcstasyVisibleStrip {
-    std::size_t first{};
+    // Authored models are bounded to 32767 strips by decodeSolidGeometry.
+    // These are transient native indices, not pointers or a serialized ABI.
+    std::uint16_t first{};
     std::uint16_t count{};
-    std::int32_t clipClass{};
+    std::int16_t clipClass{};
 };
+static_assert(sizeof(EcstasyVisibleStrip)==6,"Visible-strip runs must stay compact");
 
 /* One Draw caller owns this scratch list. Its entries borrow the same
  * decoded solid strips; no duplicate vertices or model state are created. */
@@ -735,7 +784,7 @@ struct EcstasyParticleQuad {
 };
 // The same numeric depth interval is used by world draws and particles.
 // Captured projection values preserve the original foreground layer headroom.
-std::array<float,2> ecstasyNativeDepthRange(const float clipToScreen[16],std::int32_t format);
+std::array<float,2> ecstasyNativeDepthRange(const float clipToScreen[16],std::int32_t format,bool sourceDepthDirect=false);
 struct EcstasyFogSettings {
     std::int32_t enabled{1};
     std::array<std::int32_t,2> modes{};
@@ -776,7 +825,7 @@ struct EcstasyNativeFeedbackRegion {
 EcstasyNativeFeedbackRegion ecstasyNativeFeedbackRegion(const EcstasyRenderTarget& target,
     std::uint32_t width,std::uint32_t height,std::uint32_t logicalWidth,std::uint32_t logicalHeight,
     const std::array<double,2>& translation);
-enum class EcstasyDrawKind { FlailerPolygon,SolidStrip,WorldPolygon,RenderTargetPolygon,ParticleGroup,MirrorOverlayPolygon,WorldStrip,RenderTargetStrip,SolidReflectionStrip,ScreenFilterPolygon,SolidSpecularStrip,ScreenPolygon,FogPass,FocusMaskPass,DepthOfFieldPass,BlackAndWhitePass,DestinationFilterPass };
+enum class EcstasyDrawKind { FlailerPolygon,SolidStrip,WorldPolygon,RenderTargetPolygon,ParticleGroup,MirrorOverlayPolygon,WorldStrip,RenderTargetStrip,SolidReflectionStrip,ScreenFilterPolygon,SolidSpecularStrip,ScreenPolygon,FogPass,FocusMaskPass,DepthOfFieldPass,BlackAndWhitePass,DestinationFilterPass,SourceViewportClear };
 // Native presentation of authored UI groups in the 640x480 design space.
 enum class EcstasyUiPlacement : std::uint8_t {
     OriginalCanvas,CenteredCanvas,HudLeft,HudRight,HudLeftDuringRace,CoverCanvas,FitImage
@@ -789,6 +838,20 @@ enum EcstasyNativeRenderEggState : std::uint32_t {
     EcstasyRenderEggClampTopLeft=4u
 };
 std::uint32_t ecstasyCaptureNativeRenderEggState() noexcept;
+// PC capture storage: one immutable model/view input shared by its strips.
+// Material projection selection and alpha/depth state remain per command.
+struct EcstasyDrawTransform {
+    std::array<float,16> localToWorld{},localToClip{};
+    std::array<std::array<float,16>,3> projections{};
+    std::optional<SceneLightContext> lighting;
+    bool finiteLocalToClip{true};
+};
+struct EcstasyDrawTransformBlock {
+    // One shared owner for a group of stable snapshots. Per-strip and
+    // per-model capture do not allocate or update atomic reference counts.
+    static constexpr std::size_t Capacity=32;
+    std::array<EcstasyDrawTransform,Capacity> transforms;
+};
 struct EcstasyDrawCommand {
     EcstasyDrawKind kind{EcstasyDrawKind::FlailerPolygon};
     EcstasyUiPlacement uiPlacement{EcstasyUiPlacement::OriginalCanvas};
@@ -810,7 +873,10 @@ struct EcstasyDrawCommand {
     const EditorMarkerLightMaterial* lightMaterial{};
     // The captured value is shared by the model's strips and material
     // passes. The pause cache can retain these packets across frame reuse.
-    std::shared_ptr<const SceneLightContext> lightContext;
+    // Borrowed from this frame's snapshot owners. Copying a strip command
+    // does not perform an atomic reference-count operation. A retained batch
+    // (e.g. paused scenery) explicitly retains its snapshot owners once.
+    const EcstasyDrawTransform* transform{};
     const CarCinematicScreen* view{};
     const EcstasyRenderTarget* target{};
     // DisplayRVMs borrows the real source target; this is not a TextureInfo
@@ -820,13 +886,23 @@ struct EcstasyDrawCommand {
     // Native Vulkan implementation of the retail PAL Select Car env-map
     // source-alpha additive equation; only the frontend body map sets this.
     bool showcaseEnvironmentBlend{};
-    std::array<float,16> localToWorld{};
-    std::array<float,16> localToClip{};
-    std::array<float,16> clipToScreen{};
+    bool pcGlassMask{};
+    // A replacement PS2 fracture texture uses its own authored colour,
+    // independently of the intact PC pane's tinted vertex stream.
+    bool pcWindowFracture{};
+    // Captured per view; never mutate a shared source strip for a camera.
+    std::uint64_t pcTrackDisableMask{};
+    const std::array<float,16>* projection{};
     std::array<std::uint32_t,4> rasterState{};
     std::int32_t layer{};
     std::int32_t clipClass{};
     float alphaScale{1.0f};
+    // PC vehicle shader brightness, separate from coverage and native GS alpha.
+    float pcSurfaceBrightness{1.0f};
+    float pcHotSpecular{};
+    // Explicit imported-course fog, captured after the car's actual passes.
+    // The original course/weather post-process remains a separate owner.
+    std::array<float,4> sourceCourseFog{};
     // Source projected Q is pixelScale/viewZ. Retain the issuing view's
     // scale because sky/world projections can change before native Gather.
     // Screen/direct-data packets instead carry Q in their own UVQ lane.
@@ -839,7 +915,24 @@ struct EcstasyDrawCommand {
     // Its alpha key moves the entire packet, preserving its internal order.
     std::uint64_t alphaGroup{};
     std::array<std::uint8_t,4> vertexOrder{{0,1,2,3}};
+    const std::array<float,16>& LocalToWorld() const noexcept {
+        static const std::array<float,16> empty{};
+        return transform?transform->localToWorld:empty;
+    }
+    const std::array<float,16>& LocalToClip() const noexcept {
+        static const std::array<float,16> empty{};
+        return transform?transform->localToClip:empty;
+    }
+    const SceneLightContext* Lighting() const noexcept {
+        return transform && transform->lighting?&*transform->lighting:nullptr;
+    }
+    const std::array<float,16>& Projection() const noexcept {
+        static const std::array<float,16> empty{};
+        return projection?*projection:empty;
+    }
 };
+static_assert(std::is_trivially_copyable<EcstasyDrawCommand>::value,
+    "Strip commands must remain value-only frame borrows for bulk worker commit");
 
 // Native arithmetic adapter of the released normal/reflection/lighter path.
 // Returns the original quantized GS color in128-unit shader coordinates.
@@ -884,6 +977,7 @@ struct EcstasyDepthTransfer {
     // the original fixed-size tile, independent of the display resolution.
     float nativeSampleScale{1.0f};
     std::uint32_t maximumDepth{65535};
+    bool sourceDepthDirect{};
     std::array<float,16> clipToScreen{};
     // These bounds belong to the pixels produced by this request. Both are
     // published together after the GPU finishes the readback.
@@ -902,6 +996,10 @@ public:
     // Capture original eSetZWriteState in the native packet stream. The
     // returned state and bool normalization match PAL1033C8.
     std::int32_t SetZWriteState(std::int32_t enabled);
+    // Explicit imported-PC render-context operations; no model/texture owner
+    // or new persistent World state. Existing draw-kind values stay intact.
+    void AppendSourceViewportClear(const CarCinematicScreen& view);
+    void PlaceSourceSkyBeforeDirectory(std::size_t first,std::size_t skyFirst,const CarCinematicScreen& view);
     bool SetDashboardProjection(bool enabled);
     // Snapshot the source display environment for this submitted frame;
     // later calibration changes cannot change a frame already queued.
@@ -918,6 +1016,13 @@ public:
     std::uint32_t RenderFrameCounter() const noexcept {return renderFrameCounter_;}
     std::int32_t ApplicationState() const noexcept {return environmentApplicationState_;}
     bool InGamePresentation() const noexcept {return inGameMaterials_;}
+    bool SourceDepthDirect() const noexcept {return sourceDepthDirect_;}
+    void ApplySourceCourseCarFog(std::size_t first,const CarCinematicScreen& view);
+    const std::array<float,4>& SourceTrackFog(bool sky,std::int32_t view=-1) const noexcept {
+        if(view>=0 && static_cast<size_t>(view)<sourceViewFog_.size() && sourceViewFogEnabled_[static_cast<size_t>(view)])
+            return sourceViewFog_[static_cast<size_t>(view)][sky?1:0];
+        return sky?sourceTrackSkyFog_:sourceTrackFog_;
+    }
     // PAL118150/118498: frame-owned native strips sample the actual rendered
     // face image, with the original target14 coordinates and ALPHA context.
     void RenderTargetStrip(const std::vector<frontend::FlailerPolyVertex>& vertices,
@@ -977,12 +1082,20 @@ public:
         const CarCinematicScreen& view,std::uint32_t flags=0,float alphaScale=1.0f,
         std::int32_t worldFrames=0,const SceneLightContext* lightContext=nullptr,
         const std::vector<std::array<float,16>>* boneMatrices=nullptr,bool emitGeometry=true,
-        const std::vector<EcstasyVisibleStrip>* preparedVisibility=nullptr);
+        const std::vector<EcstasyVisibleStrip>* preparedVisibility=nullptr,
+        const EcstasyDrawTransform* preparedTransform=nullptr);
     void RenderStrip(const EditorMarkerModel& model,const EditorMarkerSolidGeometry::Strip& strip,
         const TextureInfo& texture,const EditorMarkerLightMaterial* material,
         const float localToWorld[16],const CarCinematicScreen& view,
         std::int32_t clipClass,std::uint32_t flags,float alphaScale=1.0f,
         const SceneLightContext* lightContext=nullptr);
+    // Imported source effect colour changes per view. Retain a native packet
+    // of up to eight six-vertex quads; partition at the real48-vertex limit.
+    // A subsequent camera cannot mutate an earlier retained draw.
+    void RenderSourceQuad(EditorMarkerSolidGeometry::Strip strip,const TextureInfo& texture,
+        const float localToWorld[16],const CarCinematicScreen& view);
+    void RenderSourceGouraud(EditorMarkerSolidGeometry::Strip strip,
+        const float localToWorld[16],const CarCinematicScreen& view);
     // Transfer one already-retained manager submission; no second retain.
     void RetireStripAfterCompletion(frontend::FlailerStrip& strip);
     void Seal();
@@ -1002,21 +1115,36 @@ private:
     // borrows immutable geometry and projection inputs until its synchronous
     // join, and writes commands/posed strips into a separate ordered chunk.
     struct StripCaptureState;
+    void CaptureSourcePacket(EditorMarkerSolidGeometry::Strip strip,const TextureInfo* texture,
+        const float localToWorld[16],const CarCinematicScreen& view);
+    const EcstasyDrawTransform* CaptureTransform(const float localToWorld[16],
+        const CarCinematicScreen& view,const SceneLightContext* lighting=nullptr);
+    const std::array<float,16>* CaptureScreenProjection(const CarCinematicScreen& view);
     StripCaptureState CaptureStripState(const float localToWorld[16],
-        const CarCinematicScreen& view,const SceneLightContext* lightContext) const;
+        const CarCinematicScreen& view,const SceneLightContext* lightContext,
+        const EcstasyDrawTransform* preparedTransform=nullptr);
     static void CaptureStrip(std::vector<EcstasyDrawCommand>& output,
         std::uint64_t& alphaGroups,const StripCaptureState& state,
         const EditorMarkerModel& model,const EditorMarkerSolidGeometry::Strip& strip,
         const TextureInfo& texture,const EditorMarkerLightMaterial* material,
         std::int32_t clipClass,std::uint32_t flags,float alphaScale);
     struct ModelStripSource {std::size_t index{};std::int32_t clipClass{};};
-    struct ModelCaptureChunk {
+    struct alignas(64) ModelCaptureChunk {
         std::vector<EcstasyDrawCommand> commands;
         std::vector<std::unique_ptr<EditorMarkerSolidGeometry::Strip>> animatedStrips;
         std::uint64_t alphaGroups{};
+        std::array<std::byte,64-(sizeof(commands)+sizeof(animatedStrips)+sizeof(alphaGroups))%64> nativeCachePadding{};
     };
     void Release() noexcept;
     std::vector<EcstasyDrawCommand> commands_;
+    // Reuse storage only after all retained batches (including paused views)
+    // release it. Each scenery worker owns its own pool; no shared allocator
+    // or writable matrix is accessed concurrently during strip capture.
+    std::vector<std::shared_ptr<EcstasyDrawTransformBlock>> transformPool_;
+    std::vector<std::shared_ptr<const EcstasyDrawTransformBlock>> capturedTransformBlocks_;
+    std::size_t liveTransformBlocks_{},liveTransforms_{};
+    std::vector<std::unique_ptr<std::array<float,16>>> screenProjectionPool_;
+    std::size_t liveScreenProjections_{};
     std::uint32_t nextFeedbackGroup_{};
     std::vector<EcstasyDrawCommand> pendingAlphaCommands_;
     // Native temporary capacity only. Neither scratch list survives a call
@@ -1031,6 +1159,7 @@ private:
     using StaticTextureIndex=std::unordered_map<const EditorMarkerTexture*,const TextureInfo*>;
     const StaticTextureIndex* staticTextureIndex_{};
     std::vector<std::unique_ptr<EcstasyFrame>> sceneryCaptureScratch_;
+    std::vector<std::pair<std::size_t,std::size_t>> sceneryCaptureRanges_;
     std::vector<EcstasyDepthTransfer> depthTransfers_;
     std::vector<frontend::FlailerStrip*> retainedStrips_;
     std::vector<std::unique_ptr<frontend::FlailerPoly>> worldPolygons_;
@@ -1048,6 +1177,10 @@ private:
     bool zWriteEnabled_{true};
     bool dashboardProjection_{};
     bool inGameMaterials_{};
+    bool sourceDepthDirect_{};
+    std::array<float,4> sourceTrackFog_{},sourceTrackSkyFog_{};
+    std::array<std::array<std::array<float,4>,2>,10> sourceViewFog_{};
+    std::array<bool,10> sourceViewFogEnabled_{};
     std::size_t pendingAlphaBegin_{};
     std::uint64_t nextAlphaGroup_{};
     std::array<double,2> displayTranslation_{};
@@ -1147,19 +1280,50 @@ void EcstasyDisplayFrameRate(frontend::FlailerResources& resources,
 struct EcstasyVulkanFrameStatistics {
     double gatherMilliseconds{},fenceWaitMilliseconds{},recordSubmitMilliseconds{},presentMilliseconds{};
     double gpuMilliseconds{};
+    double queueSubmitMilliseconds{};
+    double acquireMilliseconds{},queueWaitMilliseconds{};
+    double acquireHostWaitMilliseconds{},presentRecycleWaitMilliseconds{};
+    double pipelineBuildMilliseconds{};
     std::uint64_t submittedFrame{},completedGpuFrame{};
+    std::uint64_t acceptedPresentCount{},queueCompletedJobs{};
     std::uint64_t textureValidations{},textureUploads{},textureUploadBytes{},textureStagingAllocations{};
+    std::uint64_t textureUploadBarrierCalls{};
+    // Actual fence-gated cache compaction, including CPU work prepared
+    // against the preceding image indices. Diagnostics only.
+    std::uint64_t textureRetirements{};
+    bool gatheredBeforeFence{},preparedTextureRemap{};
     std::uint64_t pipelineCreations{},drawBatches{},particles{};
+    std::uint64_t instanceRecords{},instanceRecordCacheHits{},sharedTransformRecords{};
+    std::uint64_t instanceNonconsecutiveHits{};
+    std::uint64_t presentationBlits{},presentationImageReuses{};
+    std::uint64_t presentationRetireBatches{};
+    std::uint64_t drawDataUploadBytes{},drawDataRequestedBytes{},drawDataAllocationBytes{},drawDataBufferGrowths{};
+    std::uint32_t pcieLinkGeneration{},pcieLinkWidth{};
+    std::uint64_t residentVertexUploadBytes{};
+    std::uint64_t transientVertexUploadBytes{},transientIndexUploadBytes{};
+    std::uint32_t nativeBatchBytes{};
     // Actual CPU budget and distinct threads that recorded draw commands.
     // These are work diagnostics, not an estimate of physical GPU speed.
     std::uint32_t availableCpuThreads{},commandRecordingThreads{},commandRecordingChunks{};
+    std::uint32_t pipelineCompilerThreads{};
     // Actually executed retained secondary buffers; these did not record again.
     std::uint32_t reusedCommandBuffers{};
+    std::uint32_t generatedCommandCalls{},generatedDrawSequences{};
+    bool deviceGeneratedCommands{};
     bool gpuTimeAvailable{};
     // Queue acceptance, not monitor scan-out. Offscreen rendering has no
     // presentation target; OUT_OF_DATE never counts as an accepted present.
     bool presentationTarget{},presentAccepted{};
-    // Native preparation was reused, but this frame was recorded/submitted.
+    // Cumulative queue-acceptance accounting for asynchronous GPU work;
+    // the CPU queue caller may itself be the synchronous HWND owner.
+    bool asynchronousPresentation{};
+    bool presentationFenceSync{};
+    bool drawDataStaged{};
+    bool drawDataDeviceLocal{};
+    bool queueOnWindowThread{};
+    std::uint32_t nativePresentMode{};
+    // CPU request reused the final image. The acceptance counter excludes
+    // deferred requests for which no presentation image was available.
     bool reusedPreparation{};
 };
 
@@ -1170,6 +1334,52 @@ struct EcstasyVulkanFrameStatistics {
 enum class EcstasyTextureFilter { Authored,Bilinear,Trilinear,Anisotropic };
 // Native final-image antialiasing and multisample coverage modes.
 enum class EcstasyAntialiasing { Off=0,Fxaa=1,Msaa2=2,Msaa4=3,Msaa8=4,SmaaHigh=5,SmaaUltra=6 };
+enum class EcstasyDrawDataMemory { Automatic,HostReference,StagedReference };
+// CPU shadow of bytes already written to one protected GPU allocation. Never
+// compare or read mapped BAR/VRAM to decide whether an upload can be skipped.
+class NativeDrawUploadCache final {
+public:
+    struct Range {std::size_t offset{},bytes{};};
+    static constexpr std::size_t MaximumRanges=64;
+    void Plan(const void* source,std::size_t bytes,bool newAllocation=false) {
+        if(bytes && !source)throw std::invalid_argument("Upload cache has no source bytes");
+        count_=0;plannedBytes_=bytes;plannedValid_=newAllocation?bytes:std::max(validBytes_,bytes);
+        const auto* input=static_cast<const std::uint8_t*>(source);
+        if(bytes && (newAllocation || !validBytes_))Full(bytes);
+        else for(std::size_t offset=0;offset<bytes;) {
+            const auto size=std::min<std::size_t>(64,bytes-offset);
+            const bool changed=offset>=validBytes_ || size>validBytes_-offset ||
+                std::memcmp(shadow_.data()+offset,input+offset,size)!=0;
+            if(changed) {
+                if(count_ && offset-ranges_[count_-1].offset-ranges_[count_-1].bytes<=128)
+                    ranges_[count_-1].bytes=offset+size-ranges_[count_-1].offset;
+                else if(count_==MaximumRanges) {Full(bytes);break;}
+                else ranges_[count_++]={offset,size};
+            }
+            offset+=size;
+        }
+        std::size_t copied=0;for(std::size_t index=0;index<count_;++index)copied+=ranges_[index].bytes;
+        if(bytes && copied>=bytes-bytes/4)Full(bytes);
+        if(shadow_.size()<plannedValid_)shadow_.resize(plannedValid_);
+    }
+    void Commit(const void* source) {
+        const auto* input=static_cast<const std::uint8_t*>(source);
+        for(std::size_t index=0;index<count_;++index) {
+            const auto& range=ranges_[index];
+            std::memcpy(shadow_.data()+range.offset,input+range.offset,range.bytes);
+        }
+        validBytes_=plannedValid_;
+    }
+    std::size_t RangeCount() const noexcept {return count_;}
+    void Invalidate() noexcept {validBytes_=0;}
+    const Range& RangeAt(std::size_t index) const {return ranges_.at(index);}
+    std::size_t PlannedBytes() const noexcept {return plannedBytes_;}
+private:
+    void Full(std::size_t bytes) noexcept {ranges_[0]={0,bytes};count_=1;}
+    std::vector<std::uint8_t> shadow_;
+    std::array<Range,MaximumRanges> ranges_{};
+    std::size_t count_{},validBytes_{},plannedBytes_{},plannedValid_{};
+};
 struct EcstasyVulkanAdapter {
     std::string id,name;
 };
@@ -1193,9 +1403,40 @@ struct EcstasyVulkanOptions {
     // Maintainer serial/parallel parity control. Normal play automatically
     // partitions substantial draw runs across the available CPU budget.
     bool parallelCommandRecording{true};
+    bool retainDrawCommands{true}; // Exact secondary-command reuse; maintainer reference switch.
+    bool deviceGeneratedCommands{false}; // Experimental: GPU cost is not yet competitive.
+    bool compactInstanceRecords{false}; // Maintainer comparison; scene-dependent CPU/memory tradeoff.
+    bool streamLodBias{true}; // Camera mip selection is draw data, never another geometry copy.
+    // The tested driver compiles this small state set faster inline. Keep
+    // concurrent driver compilation explicit for maintainer comparisons.
+    bool parallelPipelineCompilation{false};
     // Devices with both indirect-draw features can submit adjacent mesh
     // ranges together. The direct path also serves as the parity reference.
     bool streamTransformBatching{true};
+    // Maintainer parity control; merge only consecutive source track ranges
+    // with identical consumed shader, sampler, raster and transform state.
+    bool sourceTrackBatching{true};
+    // Retain immutable source vertices/extra UVs in the existing bounded GPU
+    // cache. View masks select exact indices independently of those vertices.
+    bool sourceTrackResident{true};
+    // Maintainer reference: keep the former fully transient masked path.
+    bool sourceTrackMaskedResident{true};
+    // Maintainer reference path; normal play uses present fences only when
+    // the driver advertises the complete maintenance1 feature/dependencies.
+    bool presentationFenceSync{true};
+    // Maintainer comparisons only: the measured Win32 worker/IMMEDIATE
+    // transport remains the default; the window-owner and MAILBOX variants
+    // were slower on the tested driver. Neither changes accepted counting.
+    bool presentationOnWindowThread{false};
+    bool preferMailboxPresentation{false};
+    // Maintainer pixel-parity references. Automatic uses coherent local
+    // BAR/UMA memory where available, otherwise staged device-local storage
+    // on discrete GPUs. Repeated shader reads do not stream from system RAM.
+    EcstasyDrawDataMemory drawDataMemory{EcstasyDrawDataMemory::Automatic};
+    bool transferUploadReference{false}; // Maintainer parity for narrow-link RAM->VRAM transport.
+    // Maintainer eviction/recycle stress only; zero uses the normal VRAM
+    // budget. A smaller cache retains the same complete ordinary draw path.
+    std::size_t residentGeometryByteLimit{};
     std::uint32_t anisotropy{16};
 };
 struct EcstasyVulkanColorReadback {
@@ -1210,15 +1451,15 @@ public:
     EcstasyVulkanDevice& operator=(const EcstasyVulkanDevice&)=delete;
     void Render(EcstasyFrame& frame);
     // The host must prove that source/presentation inputs have not advanced.
-    // This reuses owned native preparation, then renders and submits a real
-    // new GPU frame. It never re-presents an old colour image or advances time.
+    // Reuses the GPU-owned final colour image without advancing gameplay/time.
+    // The queue owner acquires/presents it; FPS follows actual acceptance.
     bool CanRenderPrepared() const noexcept;
     bool RenderPrepared();
     void InvalidatePrepared() noexcept;
     void CollectCompletedSunDepth();
     void Resize(std::uint32_t width,std::uint32_t height);
     void ConfigurePresentation(bool vsync);
-    void SetSharpScaling(bool sharp) noexcept;
+    void SetPresentationActive(bool active) noexcept;
     void SetLogicalSize(std::uint32_t width,std::uint32_t height);
     std::uint32_t Width() const noexcept;
     std::uint32_t Height() const noexcept;
@@ -1308,7 +1549,7 @@ public:
     SunResources& operator=(const SunResources&)=delete;
     SunResources(SunResources&&)=delete;
     SunResources& operator=(SunResources&&)=delete;
-    bool LoadChunk(const std::vector<std::uint8_t>& owner,const Chunk& chunk);
+    bool LoadChunk(const std::vector<std::uint8_t>& owner,const Chunk& chunk,const NativeTrackWorldFrame& frame={});
     void Unload() noexcept;
     void LoadTrack(ResourceRegistry& resources);
     void UnloadTrack() noexcept;
@@ -1322,12 +1563,27 @@ public:
     void StuffSunGlare(const CarCinematicScreen& view,EcstasyFrame& frame,const GameTime& clock);
     SunGlareState& Glare() noexcept {return glare_;}
     const SunGlareState& Glare() const noexcept {return glare_;}
+    bool HasSourceGlows() const noexcept {return sourceGlowMode_;}
+    std::size_t SourceGlowCount() const noexcept {return sourceGlows_.size();}
     SunDepthSamples& DepthSamples(std::size_t target) {return depthSamples_->at(target);}
     const SunDepthSamples& DepthSamples(std::size_t target) const {return depthSamples_->at(target);}
     std::shared_ptr<SunDepthSamples> RetainDepthSamples(std::size_t target) const {
         return std::shared_ptr<SunDepthSamples>(depthSamples_,&depthSamples_->at(target));
     }
 private:
+    struct SourceGlow {
+        std::uint32_t key{},flags{},section{},depthCompare{};
+        float period{},baseScale{},authoredSize{};
+        std::array<std::uint8_t,4> color{};
+        std::array<float,3> position{};
+        std::array<std::array<float,3>,4> quad{};
+        const EditorMarkerTexture* texture{};
+    };
+    void StuffSourceGlows(const CarCinematicScreen& view,EcstasyFrame& frame,bool inGame);
+    std::vector<SourceGlow> sourceGlows_;
+    NativeTrackWorldFrame sourceWorldFrame_{};
+    std::array<float,6> sourceGlowControls_{};
+    bool sourceGlowMode_{};
     const std::uint8_t* info_{};
     std::size_t infoSize_{};
     std::array<float,3> vector_{};
@@ -1348,7 +1604,7 @@ namespace hp2 {
 // placement matrices. Their geometry and textures remain resource-owned.
 class SkyResources final {
 public:
-    SkyResources(EditorMarkerResources& models,Scenery& scenery);
+    SkyResources(EditorMarkerResources& models,Scenery& scenery,const TrackResourceInfo* track=nullptr,const NativeTrackWorldFrame& frame={});
     ~SkyResources();
     SkyResources(const SkyResources&)=delete;
     SkyResources& operator=(const SkyResources&)=delete;
@@ -1356,8 +1612,10 @@ public:
     const float* Transform(std::size_t index) const;
     void StuffSky(const CarCinematicScreen& view,EcstasyFrame& frame,std::int32_t worldFrames) const;
 private:
-    std::array<EditorMarkerModel,2> models_{};
-    std::array<std::array<float,16>,2> transforms_{};
+    std::array<EditorMarkerModel,3> models_{};
+    std::array<std::array<float,16>,3> transforms_{};
+    std::array<float,3> sourceSkyOffset_{};
+    bool sourceSky_{};
 };
 }
 
@@ -1476,6 +1734,51 @@ namespace hp2 {
 // Native PC Vulkan push-constant ABI, not a PlayStation packet or its
 // hardware register layout. The first 16 bytes preserve fragment state;
 // a solid draw additionally supplies its model->clip matrix to the GPU.
+// Exact, bounded CPU lookup for the words consumed by one GPU instance
+// record. Entries contain no resource pointers. Epochs avoid clearing all
+// keys each frame; a full probe simply leaves that record uncached.
+template<std::size_t Words> class NativeExactRecordCache final {
+public:
+    using Key=std::array<std::uint32_t,Words>;
+    static constexpr std::uint32_t Missing=UINT32_MAX;
+    struct Probe {std::uint32_t record{Missing};std::size_t slot{SIZE_MAX};std::uint64_t fingerprint{};};
+    void Begin(std::size_t expected) {
+        std::size_t capacity=128;
+        while(capacity<std::min<std::size_t>(expected,Words<=4 ? 16384:4096)*2)capacity*=2;
+        if(entries_.size()<capacity) {keys_.resize(capacity);entries_.resize(capacity);}
+        if(++epoch_==0) {for(auto& entry:entries_)entry.epoch=0;epoch_=1;}
+    }
+    Probe Find(const Key& key) const noexcept {
+        if(entries_.empty())return {};
+        std::uint64_t hash=1469598103934665603ull;
+        if constexpr(Words>=23) {
+            hash=key[0]^static_cast<std::uint64_t>(key[5])<<32;
+            for(const unsigned word:{10u,12u,13u,14u,20u,21u,22u})hash=(hash^key[word])*1099511628211ull;
+            if constexpr(Words>23)hash=(hash^key[23])*1099511628211ull;
+        } else for(const auto word:key)hash=(hash^word)*1099511628211ull;
+        auto slot=static_cast<std::size_t>(hash^(hash>>32))&(entries_.size()-1);
+        for(unsigned probe=0;probe<16;++probe,slot=(slot+1)&(entries_.size()-1)) {
+            const auto& entry=entries_[slot];
+            if(entry.epoch!=epoch_)return {Missing,slot,hash};
+            if(entry.fingerprint==hash && keys_[slot]==key)return {entry.record,slot,hash};
+        }
+        return {};
+    }
+    void Insert(Probe probe,const Key& key,std::uint32_t record) noexcept {
+        if(probe.slot==SIZE_MAX)return;
+        keys_[probe.slot]=key;
+        auto& entry=entries_[probe.slot];entry.fingerprint=probe.fingerprint;entry.record=record;entry.epoch=epoch_;
+    }
+private:
+    // Negative probes touch compact hot metadata; the exact key is
+    // read only for a matching fingerprint. A fingerprint never proves equality.
+    struct Entry {std::uint64_t fingerprint{};std::uint32_t record{},epoch{};};
+    static_assert(sizeof(Entry)==16,"Instance lookup buckets must remain compact");
+    std::vector<Entry> entries_;
+    std::vector<Key> keys_;
+    std::uint32_t epoch_{};
+};
+using NativeInstanceRecordCache=NativeExactRecordCache<24>;
 struct NativeVulkanDrawPush {
     std::int32_t function{},test{};
     float scale{1.0f};
@@ -1485,13 +1788,14 @@ struct NativeVulkanDrawPush {
     std::int32_t nativePositionMode{};
     float textureQScale{};
     std::uint32_t shadingIndex{};
+    float lodBias{};
 };
 static_assert(offsetof(NativeVulkanDrawPush,localToClip)==16 &&
     offsetof(NativeVulkanDrawPush,clipMapping)==80 &&
     offsetof(NativeVulkanDrawPush,nativePositionMode)==96 &&
     offsetof(NativeVulkanDrawPush,textureQScale)==100 &&
     offsetof(NativeVulkanDrawPush,shadingIndex)==104 &&
-    sizeof(NativeVulkanDrawPush)==108,
+    offsetof(NativeVulkanDrawPush,lodBias)==108 && sizeof(NativeVulkanDrawPush)==112,
     "Native Vulkan draw push-constant ABI differs from the compiled vertex shader");
 } // namespace hp2
 
@@ -1500,6 +1804,86 @@ namespace hp2 {
 // affinity restrictions. Work is bounded by this count and the useful jobs,
 // never by a fixed application-wide limit on the number of worker threads.
 unsigned NativeSceneEffectiveHardwareConcurrency() noexcept;
+
+// Native single-producer/single-consumer transport. A slot remains owned by
+// the consumer through Complete(), including GPU submission/presentation.
+// The bound covers executing jobs as well as jobs waiting in the ring.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable:4324) // Intentional separation of producer/consumer cache lines.
+#endif
+template<class Job,std::size_t Capacity=2> class NativeFrameMailbox final {
+    static_assert(Capacity>0,"Native frame mailbox must have a positive bound");
+public:
+    bool CanPush() const noexcept {
+        return written_.load(std::memory_order_relaxed)-completed_.load(std::memory_order_acquire)<Capacity;
+    }
+    bool TryPush(const Job& job) {
+        if(stopped_.load(std::memory_order_relaxed))return false;
+        const auto written=written_.load(std::memory_order_relaxed);
+        if(written-completed_.load(std::memory_order_acquire)>=Capacity)return false;
+        slots_[written%Capacity]=job;
+        written_.store(written+1,std::memory_order_seq_cst);
+        Wake();return true;
+    }
+    bool Wait(Job& job) {
+        const auto next=completed_.load(std::memory_order_relaxed);
+        if(written_.load(std::memory_order_seq_cst)==next) {
+            std::unique_lock<std::mutex> lock(sleepMutex_);
+            sleeping_.store(true,std::memory_order_seq_cst);
+            work_.wait(lock,[&]{return written_.load(std::memory_order_seq_cst)!=next || stopped_.load(std::memory_order_seq_cst);});
+            sleeping_.store(false,std::memory_order_seq_cst);
+            if(written_.load(std::memory_order_seq_cst)==next)return false;
+        }
+        job=slots_[next%Capacity];return true;
+    }
+    void Complete() noexcept {completed_.fetch_add(1,std::memory_order_release);}
+    void Stop() {stopped_.store(true,std::memory_order_seq_cst);Wake();}
+private:
+    void Wake() {
+        // Sequentially consistent publication/arming prevents a lost wake:
+        // either the sleeping consumer sees the job or the producer sees
+        // sleeping_ and notifies after wait releases sleepMutex_.
+        if(sleeping_.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lock(sleepMutex_);work_.notify_one();
+        }
+    }
+    std::array<Job,Capacity> slots_{};
+    alignas(64) std::atomic<std::uint64_t> written_{0};
+    alignas(64) std::atomic<std::uint64_t> completed_{0};
+    alignas(64) std::atomic<bool> sleeping_{false},stopped_{false};
+    std::mutex sleepMutex_;
+    std::condition_variable work_;
+};
+
+// One publisher, one observer: exchange ownership of three stable slots.
+// The reader keeps its slot until the next Read; the publisher cannot write
+// that slot. Dirty publications may coalesce, but each observed snapshot is
+// complete and chronological. No seqlock data race or waiting on a mutex.
+template<class T> class NativeLatestSnapshot final {
+    static_assert(std::is_nothrow_copy_assignable_v<T> && std::is_nothrow_copy_constructible_v<T>,
+        "Native snapshots require nonthrowing value copies");
+    struct alignas(64) Slot {T value{};};
+    static constexpr unsigned dirty=4;
+public:
+    void Publish(const T& value) noexcept {
+        slots_[writing_].value=value;
+        writing_=middle_.exchange(writing_|dirty,std::memory_order_acq_rel)&3u;
+    }
+    T Read() const noexcept {
+        if(middle_.load(std::memory_order_acquire)&dirty)
+            reading_=middle_.exchange(reading_,std::memory_order_acq_rel)&3u;
+        return slots_[reading_].value;
+    }
+private:
+    std::array<Slot,3> slots_{};
+    alignas(64) unsigned writing_{};
+    alignas(64) mutable unsigned reading_{1};
+    alignas(64) mutable std::atomic<unsigned> middle_{2};
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 inline bool& NativeSceneExecutingJobs() noexcept {
     static thread_local bool active=false;
@@ -1539,8 +1923,8 @@ public:
             std::lock_guard<std::mutex> guard(mutex_);
             stopping_=true;
         }
-        wake_.notify_all();
-        for(auto& worker:workers_)if(worker.joinable())worker.join();
+        for(auto& worker:workers_)worker->wake.notify_one();
+        for(auto& worker:workers_)if(worker->thread.joinable())worker->thread.join();
     }
     NativeSceneWorkerPool(const NativeSceneWorkerPool&)=delete;
     NativeSceneWorkerPool& operator=(const NativeSceneWorkerPool&)=delete;
@@ -1560,7 +1944,13 @@ public:
         // throws, this already-constructed owner still joins every thread.
         while(workers_.size()+1<workers) {
             const auto slot=static_cast<unsigned>(workers_.size());
-            workers_.emplace_back([this,slot] { Worker(slot); });
+            // Stable addresses: a growing pool must not move a sleeping
+            // worker's condition variable or make it read the owner vector.
+            auto state=std::make_unique<WorkerState>();
+            auto* signal=state.get();
+            workers_.push_back(std::move(state));
+            try {signal->thread=std::thread([this,slot,signal] { Worker(slot,*signal); });}
+            catch(...) {workers_.pop_back();throw;}
         }
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -1579,12 +1969,15 @@ public:
             remaining_=active_;
             ++generation_;
         }
-        wake_.notify_all();
+        // Large batches may have grown the pool to all available CPUs. A
+        // following two-job batch must not wake every unused worker, contend
+        // on mutex_, and interrupt the presentation/other render threads.
+        for(unsigned slot=0;slot<active_;++slot)workers_[slot]->wake.notify_one();
         Execute();
         std::exception_ptr failure;
         {
             std::unique_lock<std::mutex> guard(mutex_);
-            completed_.wait(guard,[this] {return remaining_==0;});
+            completed_.wait(guard,[this] {return remaining_.load(std::memory_order_acquire)==0;});
             failure=failure_;
             function_=nullptr;
             context_=nullptr;
@@ -1592,6 +1985,10 @@ public:
         if(failure)std::rethrow_exception(failure);
     }
 private:
+    struct WorkerState {
+        std::condition_variable wake;
+        std::thread thread;
+    };
     void Execute() noexcept {
         struct ExecutionScope {
             bool previous{NativeSceneExecutingJobs()};
@@ -1623,37 +2020,47 @@ private:
             canceled_.store(true,std::memory_order_release);
         }
     }
-    void Worker(unsigned slot) noexcept {
+    void Worker(unsigned slot,WorkerState& signal) noexcept {
         std::size_t seen=0;
         for(;;) {
             bool assigned=false;
             {
                 std::unique_lock<std::mutex> guard(mutex_);
-                wake_.wait(guard,[this,&seen] {return stopping_ || generation_!=seen;});
+                signal.wake.wait(guard,[this,slot,&seen] {return stopping_ || (slot<active_ && generation_!=seen);});
                 if(stopping_)return;
                 seen=generation_;
                 assigned=slot<active_;
             }
             if(!assigned)continue;
             Execute();
-            {
+            // Only the last reader takes the publication mutex. Its acquire
+            // observes all earlier readers' release writes before the owner
+            // can retire the borrowed job context and scratch buffers.
+            if(remaining_.fetch_sub(1,std::memory_order_acq_rel)==1) {
                 std::lock_guard<std::mutex> guard(mutex_);
-                if(--remaining_==0)completed_.notify_one();
+                completed_.notify_one();
             }
         }
     }
     std::mutex mutex_;
-    std::condition_variable wake_,completed_;
-    std::vector<std::thread> workers_;
+    std::condition_variable completed_;
+    std::vector<std::unique_ptr<WorkerState>> workers_;
     void (*function_)(void*,std::size_t){};
     void* context_{};
     std::size_t size_{},generation_{},chunk_{1};
-    unsigned active_{},remaining_{};
+    unsigned active_{};
     bool stopping_{};
     std::exception_ptr failure_;
     NativeSceneFloatingPointState floatingPoint_;
+    // The claim counter is written by every worker. Do not invalidate the
+    // read-only job/floating-point inputs or cancellation checks with it.
+    std::array<std::byte,64> claimIsolation_{};
     std::atomic<std::size_t> next_{0};
+    std::array<std::byte,64-sizeof(next_)> cancelIsolation_{};
     std::atomic<bool> canceled_{false};
+    std::array<std::byte,64-sizeof(canceled_)> endIsolation_{};
+    std::atomic<unsigned> remaining_{0};
+    std::array<std::byte,64-sizeof(remaining_)> completionIsolation_{};
 };
 
 inline NativeSceneWorkerPool& NativeSceneThreadPool() {
@@ -1670,10 +2077,14 @@ void RunNativeSceneJobs(std::size_t count,Task&& task,
     std::size_t minimumParallelJobs=512,unsigned requestedWorkers=0)
 {
     if(!count)return;
+    if(count<minimumParallelJobs || NativeSceneExecutingJobs()) {
+        for(std::size_t index=0;index<count;++index)task(index);
+        return;
+    }
     const unsigned effective=NativeSceneEffectiveHardwareConcurrency();
     const unsigned budget=requestedWorkers ? std::min(effective,requestedWorkers):effective;
     const unsigned workers=static_cast<unsigned>(std::min<std::size_t>(count,std::max(1u,budget)));
-    if(workers<2 || count<minimumParallelJobs || NativeSceneExecutingJobs()) {
+    if(workers<2) {
         for(std::size_t index=0;index<count;++index)task(index);
         return;
     }

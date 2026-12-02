@@ -7,6 +7,7 @@
 #include <limits.h>
 #include "indep/inc/Contact.hpp"
 #include <stddef.h>
+#include "bware/inc/bWare.hpp"
 #include "indep/inc/VoronoiClip.hpp"
 #include "indep/inc/Contact.hpp"
 #include "bware/inc/bMath.hpp"
@@ -14,6 +15,7 @@
 #include "indep/inc/Contact.hpp"
 
 #include <math.h>
+#include <cmath>
 #include <string.h>
 
 void collisionPointVelocity(float output[4],const float linear[4],const float angular[4],const float lever[4])
@@ -88,6 +90,29 @@ static void contactPlaneNormalAtPosition(float normal[4], const CollisionShape* 
     normal[3]=0.0f;
 }
 
+static bool importedWoodResponseNormal(float normal[4],const CollisionQueuedContact* contact,
+    const CollisionShape* planeShape,const float position[4],const CollisionContactTuning* tuning)
+{
+    if(!contact->pair)return false;
+    const auto* fixed=contact->pair->first->shape==planeShape?contact->pair->first:
+        contact->pair->second->shape==planeShape?contact->pair->second:nullptr;
+    if(!fixed || !fixed->importedFiniteFace || !fixed->importedFiniteTopology ||
+        fixed->importedFiniteTopology->nativePreparedInputVersion<46u)return false;
+    const auto* topology=fixed->importedFiniteTopology;
+    const auto index=fixed->importedFiniteFace->parentEdgeIndex;
+    hp2::Require(index<topology->importedEdgeCount,"Wood response lost its explicit source boundary");
+    const auto& edge=topology->importedEdges[index];
+    const float squared=(edge.inward[0]*edge.inward[0]+edge.inward[1]*edge.inward[1])+edge.inward[2]*edge.inward[2];
+    hp2::Require(std::isfinite(squared) && squared>0,"Wood response source normal is invalid");
+    const float inverse=1.0f/sqrtf(squared);
+    float parent[4]{edge.inward[0]*inverse,edge.inward[1]*inverse,edge.inward[2]*inverse,0};
+    const float offset=(parent[0]*edge.first[0]+parent[1]*edge.first[1])+parent[2]*edge.first[2];
+    const bool positive=offset-tuning->planeBias<collisionResponseDot3(parent,position);
+    for(int lane=0;lane<3;++lane)normal[lane]=positive?parent[lane]:-parent[lane];
+    normal[3]=0;
+    return true;
+}
+
 void collisionContactSeparate(CollisionSystem* system, CollisionQueuedContact* contact, float rewind)
 {
     const CollisionShape* first=contact->view.first;
@@ -101,9 +126,13 @@ void collisionContactSeparate(CollisionSystem* system, CollisionQueuedContact* c
     // pushed through the floor. Select the side at this same rewind pose;
     // the original bounded separation search, impulse solve and residual
     // advance remain responsible for the actual contact response.
-    if (first->kind==3) contactPlaneNormalAtPosition(normal,first,secondPosition,&system->tuning->contactOrder);
+    if (first->kind==3) {
+        if(!importedWoodResponseNormal(normal,contact,first,secondPosition,&system->tuning->contactOrder))
+            contactPlaneNormalAtPosition(normal,first,secondPosition,&system->tuning->contactOrder);
+    }
     else if (second->kind==3) {
-        contactPlaneNormalAtPosition(normal,second,firstPosition,&system->tuning->contactOrder);
+        if(!importedWoodResponseNormal(normal,contact,second,firstPosition,&system->tuning->contactOrder))
+            contactPlaneNormalAtPosition(normal,second,firstPosition,&system->tuning->contactOrder);
         for (int lane=0;lane<3;++lane) normal[lane]=0.0f-normal[lane];
     } else {
         for (int lane=0;lane<3;++lane) normal[lane]=secondPosition[lane]-firstPosition[lane];
@@ -147,9 +176,13 @@ void collisionContactFrame(const CollisionSystem* system, const CollisionQueuedC
     }
     point[3]=1.0f;
     normal[3]=0.0f;
-    if (!first->active) collisionContactPlaneNormal(normal,first,second,&system->tuning->contactOrder);
+    if (!first->active) {
+        if(!importedWoodResponseNormal(normal,contact,first,collisionResponseShapePosition(second),&system->tuning->contactOrder))
+            collisionContactPlaneNormal(normal,first,second,&system->tuning->contactOrder);
+    }
     else if (!second->active) {
-        collisionContactPlaneNormal(normal,second,first,&system->tuning->contactOrder);
+        if(!importedWoodResponseNormal(normal,contact,second,collisionResponseShapePosition(first),&system->tuning->contactOrder))
+            collisionContactPlaneNormal(normal,second,first,&system->tuning->contactOrder);
         for (int lane=0;lane<3;++lane) normal[lane]=0.0f-normal[lane];
     } else {
         for (int lane=0;lane<3;++lane) normal[lane]=secondPoint[lane]-firstPoint[lane];
@@ -207,6 +240,9 @@ void collisionContactSolve(CollisionSystem* system, CollisionQueuedContact* cont
         float normalSpeed=collisionResponseDot3(relative,normal);
         for (int lane=0;lane<3;++lane) tangent[lane]=normal[lane]*(-normalSpeed)+relative[lane];
         if (0.0f<=normalSpeed) return;
+        collisionBreakableActivateFromEnergy(first->breakable,second->shape->body);
+        collisionBreakableActivateFromEnergy(second->breakable,first->shape->body);
+        if (system->result!=COLLISION_SYSTEM_OK) return;
         const float restitution=maximumFinite(collisionParticipantRestitution(system,first),
                                                collisionParticipantRestitution(system,second));
         const float firstInverseMass=collisionParticipantInverseMass(system,first);

@@ -550,7 +550,8 @@ FlailerResources::FlailerResources(std::vector<std::uint8_t> authored,
 }
 
 FlailerResources::FlailerResources(std::vector<std::vector<std::uint8_t>> bundles,
-    const EditorMarkerTexture* textures,std::size_t textureCount,EditorMarkerResources* modelRegistry)
+    const EditorMarkerTexture* textures,std::size_t textureCount,EditorMarkerResources* modelRegistry,
+    const NativeTrackWorldFrame& frame)
     : storage_(std::make_unique<Storage>())
 {
     Require(textures || !textureCount,"Flailer texture range has no owner");
@@ -564,7 +565,7 @@ FlailerResources::FlailerResources(std::vector<std::vector<std::uint8_t>> bundle
         // but would change the origin of every16-aligned eSolid/texture.
         // Decode each retained file once into the same live model catalogue.
         storage_->modelAssets.push_back(std::make_unique<TrackRouteEditorResources>(bundle,
-            storage_->modelRegistry));
+            storage_->modelRegistry,frame));
     }
     storage_->packageRoot.next=storage_->packageRoot.previous=&storage_->packageRoot;
     const auto& bytes=storage_->authored;
@@ -685,14 +686,15 @@ FlailerResources::FlailerResources(std::vector<std::vector<std::uint8_t>> bundle
 
 FlailerResources::~FlailerResources()=default;
 
-std::uint64_t FlailerResources::AppendBundle(const std::vector<std::uint8_t>& authored)
+std::uint64_t FlailerResources::AppendBundle(const std::vector<std::uint8_t>& authored,
+    const NativeTrackWorldFrame& frame)
 {
     auto& root=*storage_;
     Require(root.nextBundle!=0,"Flailer bundle identity exhausted");
     // Parse once with its original file alignment. Until this succeeds the
     // package and font lists in the live root are untouched. Its eSolid/TPK
     // owners already use the same model registry and retire on any exception.
-    FlailerResources decoded(oneFrontendBundle(authored),root.textures,root.textureCount,root.modelRegistry);
+    FlailerResources decoded(oneFrontendBundle(authored),root.textures,root.textureCount,root.modelRegistry,frame);
     auto& added=*decoded.storage_;
     // The reference centers the authored pause panel and puts its logo
     // above the panel. The full-screen dimmer remains anchored at the edge.
@@ -954,6 +956,22 @@ FlailerTextChunk& FlailerResources::CloneNativeText(std::uint32_t screen,const F
     appendObject(*page,*copy);++page->textCount;
     bundle->text.push_back(copy.get());root.text.push_back(std::move(copy));
     return *root.text.back();
+}
+
+FlailerBitmapChunk& FlailerResources::CloneNativeBitmap(std::uint32_t screen,const FlailerBitmapChunk& source,std::uint32_t key)
+{
+    if(auto* existing=FindObject(screen,key,2))return static_cast<FlailerBitmapChunk&>(*existing);
+    auto* page=FindScreen(screen);auto& root=*storage_;
+    const auto bundle=std::find_if(root.bundles.begin(),root.bundles.end(),[page](const auto& entry) {
+        return std::find(entry.screens.begin(),entry.screens.end(),page)!=entry.screens.end();
+    });
+    Require(page && bundle!=root.bundles.end(),"Native menu bitmap has no frontend bundle owner");
+    auto copy=std::make_unique<FlailerBitmapChunk>(source);
+    copy->key=key;copy->strip=nullptr;
+    root.bitmaps.reserve(root.bitmaps.size()+1);bundle->bitmaps.reserve(bundle->bitmaps.size()+1);
+    appendObject(*page,*copy);++page->bitmapCount;
+    bundle->bitmaps.push_back(copy.get());root.bitmaps.push_back(std::move(copy));
+    return *root.bitmaps.back();
 }
 
 void FlailerResources::AddNativeBackHints()
@@ -1376,8 +1394,13 @@ std::uint8_t nativeHelpCharacter(platform::NativePromptDevice device,const Font&
     return found==glyphs.end()?character:static_cast<std::uint8_t>(0x80u+(found-glyphs.begin()));
 }
 
-const char* nativeHelpLabel(platform::NativePromptDevice device,std::uint8_t character)
+const char* nativeHelpLabel(platform::NativePromptDevice device,std::uint8_t character,
+    const FlailerTextChunk* text=nullptr)
 {
+    if(device==platform::NativePromptDevice::Keyboard && text && text->nativeSplitFirstPlayerShoulders) {
+        if(character==0x8a)return ",";
+        if(character==0x8b)return ".";
+    }
     constexpr const char* keyboard[]{"Enter","BS","UP","DN","LT","RT","Enter","Esc","Space","F1",
         "Q","E","1","2","L3","N","WASD","W","S","A","D","ARWS","UP","DN","LT",nullptr,
         nullptr,nullptr,"Del",nullptr};
@@ -1391,10 +1414,58 @@ const char* nativeHelpLabel(platform::NativePromptDevice device,std::uint8_t cha
     return nullptr;
 }
 
-float nativeHelpWidth(platform::NativePromptDevice device,std::uint8_t character,const char* label)
+struct NativePromptMetrics {float width,height,advance,left,top;};
+
+const std::string* nativeActionPromptRun(const FlailerTextChunk& text,std::uint8_t character)
 {
-    if(device==platform::NativePromptDevice::Xbox && character>=0x80 && character<=0x89)return 24.0f;
-    return std::max(19.0f,10.0f+6.0f*static_cast<float>(std::strlen(label)));
+    return character>=0x9a && character<=0x9d && !text.nativeActionLabels[character-0x9a].empty()?
+        &text.nativeActionLabels[character-0x9a]:nullptr;
+}
+
+struct NativePromptRunLayout {
+    std::vector<std::uint8_t> buttons;
+    bool chord{};
+    float group{1.0f},column{1.0f};
+};
+NativePromptRunLayout nativePromptRunLayout(const FlailerResources& resources,const FlailerTextChunk& text,
+    const std::string& run)
+{
+    NativePromptRunLayout result;result.chord=run.find('+')!=std::string::npos;
+    const auto device=nativeHelpDevice(resources,text);
+    for(const auto byte:run)if(IsHelpCharacter(static_cast<std::uint8_t>(byte))) {
+        const auto button=static_cast<std::uint8_t>(byte);
+        bool duplicate=false;
+        if(!result.chord && device==platform::NativePromptDevice::Keyboard)
+            if(const auto* label=nativeHelpLabel(device,button,&text))for(const auto previous:result.buttons)
+                if(const auto* other=nativeHelpLabel(device,previous,&text);other && std::strcmp(label,other)==0)duplicate=true;
+        if(!duplicate)result.buttons.push_back(button);
+    }
+    if(!result.buttons.empty())result.group=result.chord?2.0f*result.buttons.size()-1.0f:
+        1.25f*result.buttons.size()-.25f;
+    result.column=std::max(result.group,static_cast<float>(text.nativePromptColumns));
+    return result;
+}
+
+NativePromptMetrics nativePromptMetrics(const FlailerResources& resources,const FlailerTextChunk& text,std::uint8_t character)
+{
+    const auto* buttons=resources.FindFont(hashString("BUTTONSOUT"));
+    const auto* textFont=resources.FindFont(text.fontKey);
+    const float buttonLine=buttons?buttons->lineHeight:28.0f;
+    const float textLine=textFont?textFont->lineHeight:buttonLine;
+    // Native help caps share one real source face-button ink envelope;
+    // unrelated transparent glyph padding cannot select their visual size.
+    const bool native=nativeHelpDevice(resources,text)!=platform::NativePromptDevice::Original;
+    const auto metricCharacter=native?std::uint8_t{0x86}:character;
+    const auto mapped=IsHelpCharacter(metricCharacter)?flailerTextRasterState.helpGlyphs[metricCharacter-0x80u]:metricCharacter;
+    const auto* glyph=buttons?buttons->characters[mapped]:nullptr;
+    const auto ink=glyph?buttons->GetGlyphInkBounds(const_cast<FlailerResources&>(resources),*glyph):
+        std::array<float,4>{{0,0,buttonLine,buttonLine}};
+    // The source glyph's transparent cell padding is not drawable button
+    // geometry. Preserve its advance and relative ink origin; inline prompts
+    // additionally retain the existing centring on their surrounding text.
+    return {(ink[2]-ink[0])*std::fabs(text.scaleX),(ink[3]-ink[1])*std::fabs(text.scaleY),
+        native?(ink[2]-ink[0])*std::fabs(text.scaleX)*1.4f:(glyph?glyph->advance:buttonLine)*std::fabs(text.scaleX),ink[0]*std::fabs(text.scaleX),
+        (textLine-buttonLine)*text.scaleY*0.5f+ink[1]*std::fabs(text.scaleY)};
 }
 
 float unscaledFlailerTextWidth(const FlailerResources& resources,const FlailerTextChunk& text,
@@ -1413,8 +1484,19 @@ float unscaledFlailerTextWidth(const FlailerResources& resources,const FlailerTe
     const auto device=nativeHelpDevice(resources,text);
     for (const auto* cursor=reinterpret_cast<const unsigned char*>(value);*cursor;++cursor) {
         const auto prompt=nativeHelpCharacter(device,*font,*cursor);
-        if(const auto* label=nativeHelpLabel(device,prompt))
-            width+=nativeHelpWidth(device,prompt,label)/std::max(0.01f,text.scaleX);
+        if(const auto* run=nativeActionPromptRun(text,prompt))
+            width+=nativePromptMetrics(resources,text,prompt).width*(nativePromptRunLayout(resources,text,*run).column+.4f)/std::max(0.01f,std::fabs(text.scaleX));
+        else if(const auto* label=nativeHelpLabel(device,prompt,&text))
+            width+=nativePromptMetrics(resources,text,prompt).advance/std::max(0.01f,std::fabs(text.scaleX));
+        else if(IsHelpCharacter(prompt)) {
+            auto index=static_cast<std::size_t>(prompt-0x80u);
+            if(!text.nativePhysicalButtonLabel && device==platform::NativePromptDevice::PlayStation) {
+                if(index==7)index=9;else if(index==9)index=7;
+            }
+            if(const auto* buttons=resources.FindFont(hashString("BUTTONSOUT")))
+                if(const auto* glyph=buttons->characters[flailerTextRasterState.helpGlyphs[index]])
+                    width+=glyph->advance/std::max(0.01f,std::fabs(text.scaleX));
+        }
         else if (const auto* glyph=font->characters[*cursor]) width+=glyph->advance;
     }
     return width;
@@ -1732,6 +1814,7 @@ void FlailerResources::DeleteAllStrips()
         auto& font=storage->font;
         font.texture=nullptr;font.textureStorage.reset();
         font.textureWidth=font.textureHeight=0.0f;
+        font.glyphInkReady=false;
     }
     auto& packages=PackageRoot();
     for (auto* package=packages.next;package!=&packages;package=package->next) {
@@ -1763,6 +1846,35 @@ const EditorMarkerTexture* Font::GetTextureInfo(FlailerResources& resources) con
     textureWidth=dimension(texture->authoredRecord+36);
     textureHeight=dimension(texture->authoredRecord+38);
     return texture;
+}
+
+std::array<float,4> Font::GetGlyphInkBounds(FlailerResources& resources,const tTTGlyph& glyph) const
+{
+    if(!glyphInkReady) {
+        const auto* descriptor=GetTextureInfo(resources);
+        const auto* info=descriptor?textureInfoForDescriptor(descriptor):nullptr;
+        // Measurement can precede completion of the existing texture read.
+        // Do not cache a provisional cell or retain a second pixel owner.
+        if(!info || !info->pixels.Data())return {{0,0,glyph.size[0],glyph.size[1]}};
+        std::uint32_t width{},height{};
+        const auto rgba=DecodeTextureMipRgba(*info,0,0,ReadU32(descriptor->authoredRecord+0x44),width,height);
+        Require(width==static_cast<std::uint32_t>(textureWidth) && height==static_cast<std::uint32_t>(textureHeight),
+            "Native prompt ink atlas dimensions differ from its font owner");
+        for(std::size_t character=0;character<characters.size();++character)if(const auto* source=characters[character]) {
+            const auto x=static_cast<std::uint32_t>(source->atlasPosition[0]),y=static_cast<std::uint32_t>(source->atlasPosition[1]);
+            const auto w=static_cast<std::uint32_t>(source->size[0]),h=static_cast<std::uint32_t>(source->size[1]);
+            Require(x<=width && y<=height && w<=width-x && h<=height-y,"Native prompt glyph leaves its authored atlas");
+            std::uint32_t left=w,top=h,right=0,bottom=0;
+            for(std::uint32_t row=0;row<h;++row)for(std::uint32_t column=0;column<w;++column)
+                if(rgba[(size_t(y+row)*width+x+column)*4+3]) {
+                    left=std::min(left,column);top=std::min(top,row);right=std::max(right,column+1);bottom=std::max(bottom,row+1);
+                }
+            glyphInkBounds[character]=right&&bottom ? std::array<float,4>{{float(left),float(top),float(right),float(bottom)}}:
+                std::array<float,4>{};
+        }
+        glyphInkReady=true;
+    }
+    return glyphInkBounds[glyph.character];
 }
 
 bool FlailerObjectChunk::DoWeNeedToBuildFlailerStrip(float alphaScale)
@@ -1880,101 +1992,143 @@ float FlailerTextChunk::RenderHelpCharacter(FlailerResources& resources,float x,
 {
     Require(IsHelpCharacter(character),"Help glyph is outside the authored mapping");
     const auto device=nativeHelpDevice(resources,*this);
+    if(const auto* run=nativeActionPromptRun(*this,character)) {
+        const auto cell=nativePromptMetrics(resources,*this,character);
+        const auto layout=nativePromptRunLayout(resources,*this,*run);
+        const float column=cell.width*layout.column;
+        const auto& buttons=layout.buttons;
+        if(buttons.empty()) {
+            auto label=*run;
+            if(label.size()>1 && label.front()=='[' && label.back()==']')label=label.substr(1,label.size()-2);
+            RenderHelpCharacter(resources,x+(column-cell.width)*.5f-cell.left,y,0x86,alphaScale,label.c_str());
+        } else {
+            const float groupLeft=x+(column-cell.width*layout.group)*.5f;
+            float pen=groupLeft-cell.left;
+            for(std::size_t index=0;index<buttons.size();++index) {
+                if(index) {
+                    // The connector is normal source-font ink, not a third
+                    // keycap. The reserved join cell has a fixed width.
+                    if(layout.chord)if(const auto* letters=resources.FindFont(hashString("FONT_A"));letters && letters->GetTextureInfo(resources))
+                        if(const auto* plus=letters->characters['+']) {
+                            const auto ink=letters->GetGlyphInkBounds(resources,*plus);
+                            const float oldX=scaleX,oldY=scaleY;
+                            const float factor=std::min(cell.width*.5f/std::max((ink[2]-ink[0])*std::fabs(scaleX),.01f),
+                                cell.height*.5f/std::max((ink[3]-ink[1])*std::fabs(scaleY),.01f));
+                            scaleX*=factor;scaleY*=factor;
+                            const float pos[]{groupLeft+cell.width*(2.0f*index-.5f)-(ink[0]+ink[2])*.5f*std::fabs(scaleX),
+                                y+cell.top+cell.height*.5f-(ink[1]+ink[3])*.5f*std::fabs(scaleY),static_cast<float>(static_cast<std::int8_t>(authoredFlags))};
+                            RenderCharacter(*plus,*letters,pos,flailerTextRasterState.minimum.data(),flailerTextRasterState.maximum.data(),alphaScale);
+                            scaleX=oldX;scaleY=oldY;
+                        }
+                    pen=groupLeft+cell.width*index*(layout.chord?2.0f:1.25f)-cell.left;
+                }
+                RenderHelpCharacter(resources,pen,y,buttons[index],alphaScale);
+            }
+        }
+        return column+cell.width*.4f;
+    }
     if(nativePhysicalButtonLabel && device==platform::NativePromptDevice::Xbox) {
         if(character==0x87)character=0x89;
         else if(character==0x89)character=0x87;
     }
-    if(const auto* label=labelOverride?labelOverride:nativeHelpLabel(device,character)) {
+    if(const auto* label=labelOverride?labelOverride:nativeHelpLabel(device,character,this)) {
         const auto* letters=resources.FindFont(hashString("FONT_A"));
         if(letters && letters->GetTextureInfo(resources)) {
-            const float width=nativeHelpWidth(device,character,label);
+            const auto cell=nativePromptMetrics(resources,*this,character);
             const float z=static_cast<float>(static_cast<std::int8_t>(authoredFlags));
-            const auto alpha=static_cast<std::uint32_t>(std::clamp(alphaScale,0.0f,1.0f)*128.0f)<<24;
+            const auto alpha=static_cast<std::uint32_t>(std::clamp(alphaScale,0.0f,1.0f)*static_cast<float>(color>>24))<<24;
             const auto* solid=letters->characters['I'];
-            const float u=solid ? (solid->atlasPosition[0]+std::floor(solid->size[0]*0.5f)+0.5f)/letters->textureWidth : 0.0f;
-            const float v=solid ? (solid->atlasPosition[1]+std::floor(solid->size[1]*0.5f)+0.5f)/letters->textureHeight : 0.0f;
+            const float u=solid?(solid->atlasPosition[0]+std::floor(solid->size[0]*0.5f)+0.5f)/letters->textureWidth:0;
+            const float v=solid?(solid->atlasPosition[1]+std::floor(solid->size[1]*0.5f)+0.5f)/letters->textureHeight:0;
             const auto quad=[&](const std::array<float,4>& xs,const std::array<float,4>& ys,std::uint32_t rgb) {
                 if(!solid)return;
-                const auto& lo=flailerTextRasterState.minimum;
-                const auto& hi=flailerTextRasterState.maximum;
-                const auto [left,right]=std::minmax_element(xs.begin(),xs.end());
-                const auto [top,bottom]=std::minmax_element(ys.begin(),ys.end());
-                if(*right<=lo[0] || *left>=hi[0] || *bottom<=lo[1] || *top>=hi[1])return;
                 auto& polygon=strip->AddPoly(letters->texture);
                 for(std::size_t i=0;i<polygon.vertices.size();++i) {
-                    polygon.vertices[i].position={
-                        std::clamp(xs[i],lo[0],hi[0]),std::clamp(ys[i],lo[1],hi[1]),z,0.0f};
-                    polygon.vertices[i].textureCoordinate={u,v,1.0f};
+                    polygon.vertices[i].position={xs[i],ys[i],z,0};
+                    polygon.vertices[i].textureCoordinate={u,v,1};
                     polygon.vertices[i].color=alpha|rgb;
                 }
                 polygon.rasterState[2]=1;
+                if(MaybeClipPoly(&polygon,flailerTextRasterState.minimum.data(),flailerTextRasterState.maximum.data()))strip->RemovePoly(polygon);
             };
             const auto panel=[&](float left,float top,float right,float bottom,std::uint32_t rgb) {
                 quad({left,right,right,left},{top,top,bottom,bottom},rgb);
             };
             constexpr std::uint32_t edge=0x00b8b8b8u,cap=0x00222222u,white=0x00ffffffu;
-            const float cx=x+(width-3.0f)*0.5f,cy=y+10.0f;
+            const float originX=x+cell.left,top=y+cell.top,cx=originX+cell.width*.5f,cy=top+cell.height*.5f;
             const bool xbox=device==platform::NativePromptDevice::Xbox;
+            std::uint32_t ink=white;
             if(xbox && character>=0x86 && character<=0x89) {
-                // Xbox face buttons, in A/B/X/Y order. Match the donor's
-                // filled circles and keep the glyphs in the original UI font.
-                constexpr std::uint32_t faceColors[]{0x0030a030u,0x003030d0u,0x00d86830u,0x0010b0d8u};
-                constexpr float radius=9.5f;
-                constexpr std::array<float,9> rows{{-1,-0.92388f,-0.707107f,-0.382683f,0,
-                    0.382683f,0.707107f,0.92388f,1}};
-                const auto rowWidth=[radius](float row) {return radius*std::sqrt(std::max(0.0f,1.0f-row*row));};
-                for(std::size_t i=0;i+1<rows.size();++i) {
-                    const float a=rowWidth(rows[i]),b=rowWidth(rows[i+1]);
-                    quad({cx-a,cx+a,cx+b,cx-b},{cy+radius*rows[i],cy+radius*rows[i],
-                        cy+radius*rows[i+1],cy+radius*rows[i+1]},faceColors[character-0x86]);
-                }
-            } else if(xbox && character>=0x82 && character<=0x85) {
-                // Use a physical D-pad icon for directions. LT/RT are
-                // reserved for the two trigger inputs.
-                const auto cross=[&](float reach,float arm,std::uint32_t rgb) {
-                    panel(cx-arm,cy-reach,cx+arm,cy-arm,rgb);
-                    panel(cx-reach,cy-arm,cx+reach,cy+arm,rgb);
-                    panel(cx-arm,cy+arm,cx+arm,cy+reach,rgb);
+                constexpr std::uint32_t faceColors[]{0x0045cc45u,0x004545eeu,0x00eea550u,0x0045dceeu};
+                const float radius=cell.height*.47f;
+                const auto disc=[&](float r,std::uint32_t rgb) {
+                    constexpr int segments=32;
+                    for(int i=0;i<segments;++i) {
+                        const float a=6.28318530718f*i/segments,b=6.28318530718f*(i+1)/segments;
+                        quad({cx,cx+std::cos(a)*r,cx+std::cos(b)*r,cx},
+                            {cy,cy+std::sin(a)*r,cy+std::sin(b)*r,cy},rgb);
+                    }
                 };
-                cross(9.5f,3.5f,edge);cross(8.5f,2.5f,cap);
+                disc(radius,edge);disc(radius-cell.height*.045f,cap);
+                ink=faceColors[character-0x86];
+            } else if(xbox && character>=0x82 && character<=0x85) {
+                const auto cross=[&](float reach,float arm,std::uint32_t rgb) {
+                    panel(cx-arm,cy-reach,cx+arm,cy+reach,rgb);
+                    panel(cx-reach,cy-arm,cx+reach,cy+arm,rgb);
+                };
+                cross(cell.height*.47f,cell.height*.17f,edge);
+                cross(cell.height*.42f,cell.height*.12f,cap);
                 constexpr float dx[]{0,0,-1,1},dy[]{-1,1,0,0};
                 const auto direction=character-0x82u;
-                const float a=dx[direction],b=dy[direction],ax=cx+5.0f*a,ay=cy+5.0f*b;
-                quad({ax+2.5f*a,ax-1.5f*a-2.0f*b,ax-1.5f*a+2.0f*b,ax-1.5f*a+2.0f*b},
-                    {ay+2.5f*b,ay-1.5f*b+2.0f*a,ay-1.5f*b-2.0f*a,ay-1.5f*b-2.0f*a},white);
-                return width;
+                const float a=dx[direction],b=dy[direction],r=cell.height*.1f;
+                const float ax=cx+cell.height*.25f*a,ay=cy+cell.height*.25f*b;
+                quad({ax+r*a,ax-r*a-r*b,ax-r*a+r*b,ax-r*a+r*b},
+                    {ay+r*b,ay-r*b+r*a,ay-r*b-r*a,ay-r*b-r*a},white);
+                return cell.advance;
             } else {
-                const float top=xbox?y+3.0f:y+1.0f,bottom=xbox?y+17.0f:y+19.0f;
-                panel(x,top,x+width-3,bottom,edge);
-                panel(x+1,top+1,x+width-4,bottom-1,cap);
+                const float half=cell.height*.47f,border=std::max(.7f,cell.height*.035f);
+                panel(originX,cy-half,originX+cell.width,cy+half,edge);
+                panel(originX+border,cy-half+border,originX+cell.width-border,cy+half-border,cap);
                 if(xbox && character==0x80) {
-                    for(float offset:{-3.0f,0.0f,3.0f})panel(cx-4.0f,cy+offset,cx+4.0f,cy+offset+1.0f,white);
-                    return width;
+                    for(float row:{-.13f,0.0f,.13f})panel(cx-cell.width*.18f,cy+cell.height*row,
+                        cx+cell.width*.18f,cy+cell.height*row+border,white);
+                    return cell.advance;
                 }
                 if(xbox && character==0x81) {
-                    panel(cx-5,cy-4,cx+2,cy+2,white);
-                    panel(cx-4,cy-3,cx+1,cy+1,cap);
-                    panel(cx-1,cy-1,cx+6,cy+5,white);
-                    panel(cx,cy,cx+5,cy+4,cap);
-                    return width;
+                    const float r=cell.height*.22f;
+                    panel(cx-r,cy-r,cx+r*.4f,cy+r*.4f,white);
+                    panel(cx-r+border,cy-r+border,cx+r*.4f-border,cy+r*.4f-border,cap);
+                    panel(cx-r*.4f,cy-r*.4f,cx+r,cy+r,white);
+                    panel(cx-r*.4f+border,cy-r*.4f+border,cx+r-border,cy+r-border,cap);
+                    return cell.advance;
                 }
             }
-            const auto savedX=scaleX,savedY=scaleY;
-            const auto savedColor=color;
-            scaleX=0.72f;scaleY=0.72f;color=0x80ffffffu;
-            float textWidth=0.0f;
-            for(const auto* p=label;*p;++p)
-                if(const auto* glyph=letters->characters[static_cast<unsigned char>(*p)])textWidth+=glyph->advance*scaleX;
-            float position[3]{cx-textWidth*0.5f,y+4.0f,z};
-            for(const auto* p=label;*p;++p)
-                if(const auto* glyph=letters->characters[static_cast<unsigned char>(*p)]) {
-                    if(xbox)position[1]=cy-glyph->size[1]*scaleY*0.5f;
-                    RenderCharacter(*glyph,*letters,position,flailerTextRasterState.minimum.data(),
-                        flailerTextRasterState.maximum.data(),alphaScale);
-                    position[0]+=glyph->advance*scaleX;
+            float advance=0,minY=0,maxY=0;
+            for(const auto* p=label;*p;++p)if(const auto* glyph=letters->characters[static_cast<unsigned char>(*p)]) {
+                advance+=glyph->advance;minY=std::min(minY,0.0f);
+                maxY=std::max(maxY,0.0f+glyph->size[1]);
+            }
+            const float letterScale=std::min(cell.width*.78f/std::max(advance,1.0f),
+                cell.height*.68f/std::max(maxY-minY,1.0f));
+            float pen=cx-advance*letterScale*.5f;
+            for(const auto* p=label;*p;++p)if(const auto* glyph=letters->characters[static_cast<unsigned char>(*p)]) {
+                auto& polygon=strip->AddPoly(letters->texture);
+                const float left=pen+0.0f*letterScale,upper=cy-(maxY-minY)*letterScale*.5f+(0.0f-minY)*letterScale;
+                const float right=left+glyph->size[0]*letterScale,bottom=upper+glyph->size[1]*letterScale;
+                const float u0=(glyph->atlasPosition[0]+.5f)/letters->textureWidth,v0=(glyph->atlasPosition[1]+.5f)/letters->textureHeight;
+                const float u1=(glyph->atlasPosition[0]+glyph->size[0]-.5f)/letters->textureWidth,v1=(glyph->atlasPosition[1]+glyph->size[1]-.5f)/letters->textureHeight;
+                polygon.glyphSamplingBounds={u0,v0,u1,v1};
+                for(std::size_t i=0;i<4;++i) {
+                    const bool rightSide=i==1||i==2,bottomSide=i>=2;
+                    polygon.vertices[i].position={rightSide?right:left,bottomSide?bottom:upper,z,0};
+                    polygon.vertices[i].textureCoordinate={rightSide?u1:u0,bottomSide?v1:v0,1};
+                    polygon.vertices[i].color=alpha|ink;
                 }
-            scaleX=savedX;scaleY=savedY;color=savedColor;
-            return width;
+                polygon.rasterState[2]=1;
+                if(MaybeClipPoly(&polygon,flailerTextRasterState.minimum.data(),flailerTextRasterState.maximum.data()))strip->RemovePoly(polygon);
+                pen+=glyph->advance*letterScale;
+            }
+            return cell.advance;
         }
     }
     // BUTTONSOUT is the actual font key consumed by141E20, not the text font.
@@ -1988,6 +2142,17 @@ float FlailerTextChunk::RenderHelpCharacter(FlailerResources& resources,float x,
     const auto mapped=flailerTextRasterState.helpGlyphs[index];
     const auto* glyph=font->characters[mapped];
     if (!glyph) return 0.0f;
+    if(device!=platform::NativePromptDevice::Original) {
+        const auto ink=font->GetGlyphInkBounds(resources,*glyph);
+        const auto cell=nativePromptMetrics(resources,*this,character);
+        const float factor=std::min(cell.width/std::max((ink[2]-ink[0])*std::fabs(scaleX),.01f),
+            cell.height/std::max((ink[3]-ink[1])*std::fabs(scaleY),.01f));
+        const float oldX=scaleX,oldY=scaleY;scaleX*=factor;scaleY*=factor;
+        const float position[]{x+cell.left+cell.width*.5f-(ink[0]+ink[2])*.5f*std::fabs(scaleX),
+            y+cell.top+cell.height*.5f-(ink[1]+ink[3])*.5f*std::fabs(scaleY),static_cast<float>(static_cast<std::int8_t>(authoredFlags))};
+        RenderCharacter(*glyph,*font,position,flailerTextRasterState.minimum.data(),flailerTextRasterState.maximum.data(),alphaScale);
+        scaleX=oldX;scaleY=oldY;return cell.advance;
+    }
     const float position[3]{x,y,static_cast<float>(static_cast<std::int8_t>(authoredFlags))};
     RenderCharacter(*glyph,*font,position,flailerTextRasterState.minimum.data(),
         flailerTextRasterState.maximum.data(),alphaScale);
@@ -2056,6 +2221,8 @@ void FlailerRenderManager::RenderTextIntoRectangle(FlailerResources& resources,c
     const auto* first=reinterpret_cast<const unsigned char*>(message);
     auto* cursor=first;
     const auto device=nativeHelpDevice(resources,text);
+    const bool nativeActionText=std::any_of(text.nativeActionLabels.begin(),text.nativeActionLabels.end(),
+        [](const auto& value){return !value.empty();});
     while (*cursor) {
         const auto character=nativeHelpCharacter(device,*font,*cursor++);
         if (IsHelpCharacter(character)) {
@@ -2074,7 +2241,8 @@ void FlailerRenderManager::RenderTextIntoRectangle(FlailerResources& resources,c
         bool newline=false;
         if (delimiter(static_cast<std::int8_t>(character))) {
             float width=0.0f;std::size_t count=0;
-            for (auto* next=cursor;*next && !delimiter(static_cast<std::int8_t>(*next));++next) {
+            for (auto* next=cursor;*next && !delimiter(static_cast<std::int8_t>(*next)) &&
+                (!nativeActionText || *next!='@');++next) {
                 Require(++count<256,"Next word exceeds the original256-byte scratch domain");
                 if (const auto* nextGlyph=font->characters[*next])width+=nextGlyph->advance;
             }
@@ -2231,6 +2399,100 @@ std::int32_t FlailerRenderManager::RenderObjectList(FlailerResources& resources,
         }
         return size;
     };
+    // Keep the original Help anchor. Added actions follow the measured,
+    // translated captions, rather than the English widths at clone time.
+    auto* backIcon=find(hashString("PC_BACK_ICON"));
+    auto* backText=find(hashString("PC_BACK_TEXT"));
+    if(backIcon && backText && backIcon->visible && backText->visible) {
+        FlailerTextChunk* helpIcon=nullptr;
+        const FlailerTextChunk* helpText=nullptr;
+        for(auto* object=root.next;object!=&root;object=object->next) {
+            if(object->kind!=1 || object->topLeftY<400.0f)continue;
+            auto* text=static_cast<FlailerTextChunk*>(object);
+            if(text->languageId==12000)helpText=text;
+            if(!text->languageId && text->fontKey==hashString("BUTTONSOUT") &&
+                std::strcmp(text->text,"k")==0)helpIcon=text;
+        }
+        if(helpIcon && helpText) {
+            const auto alignPrompt=[&](FlailerObjectChunk& object,const FlailerTextChunk& caption) {
+                auto& prompt=static_cast<FlailerTextChunk&>(object);
+                const auto device=nativeHelpDevice(resources,prompt);
+                const auto metrics=nativePromptMetrics(resources,prompt,static_cast<std::uint8_t>(*prompt.text));
+                float height=metrics.height,inkOffset=metrics.top;
+                if(device==platform::NativePromptDevice::Original || device==platform::NativePromptDevice::PlayStation) {
+                    inkOffset=0;
+                    auto character=static_cast<std::uint8_t>(*prompt.text);
+                    if(IsHelpCharacter(character)) {
+                        auto index=character-0x80u;
+                        if(device==platform::NativePromptDevice::PlayStation && !prompt.nativePhysicalButtonLabel) {
+                            if(index==7)index=9;else if(index==9)index=7;
+                        }
+                        character=flailerTextRasterState.helpGlyphs[index];
+                    }
+                    if(const auto* font=resources.FindFont(hashString("BUTTONSOUT")))
+                        if(const auto* glyph=font->characters[character])height=glyph->size[1]*prompt.scaleY;
+                }
+                prompt.SetTopLeftY(caption.topLeftY+(resources.ScaledTextHeight(caption)-height)*.5f-inkOffset);
+            };
+            alignPrompt(*helpIcon,*helpText);
+            alignPrompt(*backIcon,static_cast<const FlailerTextChunk&>(*backText));
+            float left,top;resources.GetTopLeft(*helpText,left,top,language);
+            const float start=std::max(helpIcon->topLeftX+88.0f,
+                left+resources.ScaledTextWidth(*helpText,language)+12.0f);
+            backIcon->SetTopLeftX(start);
+            backText->SetTopLeftX(start+helpText->topLeftX-helpIcon->topLeftX);
+            auto* deleteIcon=find(hashString("PC_DEL_ICON"));
+            auto* deleteText=find(hashString("PC_DEL_TEXT"));
+            if(deleteIcon && deleteText && deleteIcon->visible && deleteText->visible) {
+                float backLeft,backTop;resources.GetTopLeft(*backText,backLeft,backTop,language);
+                const float deleteStart=std::max(start+88.0f,backLeft+dimensions(*backText)[0]+12.0f);
+                deleteIcon->SetTopLeftX(deleteStart);
+                deleteText->SetTopLeftX(deleteStart+helpText->topLeftX-helpIcon->topLeftX);
+                alignPrompt(*deleteIcon,static_cast<const FlailerTextChunk&>(*deleteText));
+            }
+            const auto* category=static_cast<const FlailerTextChunk*>(find(hashString("PC_VEHICLE_CATEGORY")));
+            auto* categoryHint=static_cast<FlailerTextChunk*>(find(hashString("PC_VEHICLE_CATEGORY_HINT")));
+            auto* categoryAction=static_cast<FlailerTextChunk*>(find(hashString("PC_VEHICLE_CATEGORY_ACTION")));
+            const auto* categoryPanel=find(hashString("PC_VEHICLE_CATEGORY_PANEL"));
+            const bool categoryVisible=category && category->visible && categoryPanel && categoryPanel->visible &&
+                categoryHint && categoryHint->visible && categoryAction && categoryAction->visible;
+            if(categoryVisible) {
+                float x{},y{};resources.GetTopLeft(static_cast<const FlailerTextChunk&>(*backText),x,y,language);
+                categoryHint->SetTopLeftX(x+dimensions(*backText)[0]+12.0f);
+                categoryAction->SetTopLeftX(categoryHint->topLeftX+dimensions(*categoryHint)[0]+12.0f);
+                categoryAction->SetTopLeftY(static_cast<const FlailerTextChunk&>(*backText).topLeftY);
+                alignPrompt(*categoryHint,*categoryAction);
+            }
+            // Keep status text in its existing columns, above the car strip
+            // when the optional category action occupies the footer.
+
+            // Fit that specific owner into the remaining original column.
+            auto* counter=find(0x09b562fdu);auto* points=find(0x736163fcu);
+            if(counter && points && counter->kind==1 && counter->visible) {
+                auto& text=static_cast<FlailerTextChunk&>(*counter);
+                if(text.nativeFitBaseX==0) {text.nativeFitBaseX=text.scaleX;text.nativeFitBaseY=text.scaleY;}
+                const float previousX=text.scaleX,previousY=text.scaleY;
+                text.scaleX=text.nativeFitBaseX;text.scaleY=text.nativeFitBaseY;
+                float backLeft,backTop,pointsLeft,pointsTop;
+                resources.GetTopLeft(*backText,backLeft,backTop,language);
+                resources.GetTopLeft(*points,pointsLeft,pointsTop,language);
+                const float begin=categoryVisible ? categoryPanel->topLeftX+dimensions(*const_cast<FlailerObjectChunk*>(categoryPanel))[0]+12.0f:
+                    backLeft+dimensions(*backText)[0]+12.0f;
+                const float end=pointsLeft-12.0f;
+                const float width=resources.ScaledTextWidth(text,language);
+                const float scale=width>0?std::clamp((end-begin)/width,0.0f,1.0f):1.0f;
+                const float fittedX=text.nativeFitBaseX*scale,fittedY=text.nativeFitBaseY*scale;
+                text.scaleX=previousX;text.scaleY=previousY;
+                text.SetScaleX(fittedX);text.SetScaleY(fittedY);
+                text.SetTopLeftX((text.formatOptions&1u)?end:(text.formatOptions&4u)?(begin+end)*.5f:begin);
+                const float statusTop=categoryVisible?category->topLeftY:top;
+                const float statusHeight=categoryVisible?resources.ScaledTextHeight(*category):resources.ScaledTextHeight(*helpText);
+                text.SetTopLeftY(statusTop+(statusHeight-resources.ScaledTextHeight(text))*.5f);
+                if(categoryVisible && points && points->kind==1)
+                    points->SetTopLeftY(statusTop+(statusHeight-resources.ScaledTextHeight(static_cast<const FlailerTextChunk&>(*points)))*.5f);
+            }
+        }
+    }
     std::int32_t count=0;
     for (auto* object=root.previous;object!=&root;object=object->previous) {
         if (object->visible!=1)continue;
@@ -2488,13 +2750,15 @@ bool DrawNativeReplayToolbar(FlailerResources& resources,FlailerBitmapChunk& bit
     float cursor=0.0f;
     FlailerTextChunk prompt;
     prompt.strip=bitmap.strip;prompt.authoredFlags=bitmap.authoredFlags;
+    prompt.color=bitmap.colors[0];
     for(const auto& button:buttons) {
         const float left=static_cast<float>(button.first)-2.0f,right=static_cast<float>(button.last)+3.0f;
         draw(cursor,top,left,bottom,cursor,left);
         draw(left,top,right,bottom,left-0.5f,left-0.5f);
         const auto* label=device==platform::NativePromptDevice::Keyboard?button.key:button.xbox;
-        prompt.RenderHelpCharacter(resources,x(0.5f*(left+right))-(nativeHelpWidth(device,button.glyph,label)-3.0f)*0.5f,
-            y(45.0f)-10.0f,button.glyph,alphaScale,label);
+        const auto metrics=nativePromptMetrics(resources,prompt,button.glyph);
+        prompt.RenderHelpCharacter(resources,x(0.5f*(left+right))-metrics.width*.5f-metrics.left,
+            y(45.0f)-metrics.height*.5f-metrics.top,button.glyph,alphaScale,label);
         cursor=right;
     }
     draw(cursor,top,width,bottom,cursor,width);

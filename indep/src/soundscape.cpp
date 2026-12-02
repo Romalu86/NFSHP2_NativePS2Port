@@ -22,6 +22,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#include <cstdio>
+#include "bsound/include/bSound.h"
+#include "bsound/include/bRegion.h"
 
 SoundScapeControls soundScapeControls = {
     0.0f, 0.0f, 2,
@@ -427,6 +430,197 @@ void ReverbArea::Initialize(const std::vector<uint8_t>& bytes, const hp2::Chunk&
     }
 }
 
+struct ImportedPointSound {
+    int32_t event{},variation{},oneShot{},density{},distance{},maximum{},minimum{};
+    uint32_t serial{};
+    float position[4]{};
+    int32_t playCode{},lap{};
+    float gain{};
+    std::array<WorldAudioVoiceRef,2> voices{};
+    std::array<int32_t,2> played{};
+};
+
+// Optional native38040 carries source point emitters, not fabricated console
+// SoundArea polygons. PCM and cue ownership stay with bSound/bRegion.
+struct ImportedPointGraph {
+    std::array<char,33> bankName{};
+    std::array<uint8_t,16> patchPresent{};
+    uint32_t patchSlots{},patchCount{};
+    float gain{};
+    std::vector<ImportedPointSound> points;
+    std::vector<WorldAudioVoiceRef> oneShots;
+    int32_t lastTimer{};
+    double elapsed{};
+    bool clockStarted{},bankChecked{},paused{};
+    struct Wind {WorldAudioVoiceRef voice{};int32_t event{-1},level{},target{},pan{},panTarget{};};
+    std::array<Wind,2> wind{};
+
+    bool Declared() const noexcept {return bankName[0]!=0;}
+    bool Present(int32_t event) const {
+        if(event<0)return false;
+        if(static_cast<uint32_t>(event)>=patchSlots)
+            throw std::invalid_argument("Imported point sound exceeds its authored bank slots");
+        return (patchPresent[static_cast<size_t>(event)>>3]&(1u<<(event&7)))!=0;
+    }
+    void Initialize(const std::vector<uint8_t>& bytes,const hp2::Chunk& chunk,const hp2::NativeTrackWorldFrame& frame) {
+        if(Declared())throw std::invalid_argument("Repeated native imported soundscape provider");
+        const auto start=chunk.payloadOffset;requireExtent(start,1,80,chunk.endOffset);
+        const auto* p=bytes.data()+start;
+        const auto version=hp2::ReadU32(p+4);
+        if(hp2::ReadU32(p)!=0x31414350u || (version!=1 && version!=2) || hp2::ReadU32(p+8)!=64)
+            throw std::invalid_argument("Unsupported imported point sound resource version/layout");
+        const size_t count=hp2::ReadU32(p+12);
+        requireExtent(start+80,count,64,chunk.endOffset);
+        if(count>(chunk.size-80)/64 || 80+count*64!=chunk.size || !p[16] || !std::memchr(p+16,0,32))
+            throw std::invalid_argument("Imported point sound table/name has an invalid extent");
+        std::memcpy(bankName.data(),p+16,32);patchSlots=hp2::ReadU32(p+48);patchCount=hp2::ReadU32(p+52);
+        if(!patchSlots || patchSlots>128 || patchCount>patchSlots)
+            throw std::invalid_argument("Imported point sound bank presence domain is invalid");
+        std::copy_n(p+56,16,patchPresent.begin());gain=authoredFloat(bytes,start+72);
+        if(!std::isfinite(gain)||gain<0 || gain>1)throw std::invalid_argument("Imported soundscape gain is not an authored normalized volume");
+        size_t present=0;for(uint32_t i=0;i<128;++i) {
+            if(!(patchPresent[i>>3]&(1u<<(i&7))))continue;
+            if(i>=patchSlots)throw std::invalid_argument("Imported point sound has a presence bit outside its bank");++present;
+        }
+        if(present!=patchCount)throw std::invalid_argument("Imported audio bank presence count differs from its source descriptor");
+        points.reserve(count);
+        for(size_t i=0;i<count;++i){
+            const auto at=start+80+i*64;const auto* row=bytes.data()+at;ImportedPointSound value;
+            int32_t* fields[]{&value.event,&value.variation,&value.oneShot,&value.density,&value.distance,&value.maximum,&value.minimum};
+            for(size_t k=0;k<7;++k)std::memcpy(fields[k],row+k*4,4);
+            value.serial=hp2::ReadU32(row+28);
+            for(int axis=0;axis<3;++axis){value.position[axis]=authoredFloat(bytes,at+32+axis*4);if(!std::isfinite(value.position[axis]))throw std::invalid_argument("Imported point sound has a nonfinite authored position");}
+            frame.Point(value.position);
+            std::memcpy(&value.playCode,row+44,4);std::memcpy(&value.lap,row+48,4);
+            // V2 replaces the base track gain per source point; it never
+            // multiplies it twice. V1 retains the original header gain.
+            value.gain=version==2?authoredFloat(bytes,at+52):gain;
+            if(!std::isfinite(value.gain)||value.gain<0 || value.gain>1)
+                throw std::invalid_argument("Imported point sound gain is outside its authored normalized domain");
+            if(value.event< -1 || value.variation<0 || value.oneShot<0 || value.density<0 || value.density>1000 || value.distance<0 || value.distance>46340 || value.maximum<0 || value.maximum>127 || value.minimum<0 || value.minimum>value.maximum || value.playCode< -6)
+                throw std::invalid_argument("Imported point sound scalar exceeds the source descriptor domain");
+            if(value.event>=0 && (static_cast<uint32_t>(value.event)>=patchSlots || static_cast<uint32_t>(std::max(1,value.variation))>patchSlots-static_cast<uint32_t>(value.event)))
+                throw std::invalid_argument("Imported point sound variation exceeds its original patch table");
+            points.push_back(value);
+        }
+    }
+    template<class F> void ForEachVoice(F&& function) {
+        for(auto& point:points)for(auto& voice:point.voices)function(voice);
+        for(auto& value:wind)function(value.voice);
+        for(auto& voice:oneShots)function(voice);
+    }
+    static int Distance(const float* first,const float* second) {
+        const float x=second[0]-first[0],y=second[1]-first[1],z=second[2]-first[2];
+        // Source current-integer conversion is round-to-nearest, not truncation.
+        return static_cast<int>(std::nearbyint(std::sqrt((x*x+y*y)+z*z)));
+    }
+    static uint16_t Pan(const CarCinematicView& camera,const float* position,size_t listener,size_t count) {
+        if(count>1)return listener?uint16_t{16383}:uint16_t{49152};
+        const float x=position[0]-camera.current.eye[0],y=position[1]-camera.current.eye[1];
+        const float forward=x*camera.current.forward[0]+y*camera.current.forward[1];
+        const float side=x*camera.current.forward[1]-y*camera.current.forward[0];
+        return static_cast<uint16_t>(std::llround(std::atan2(side,forward)*10430.378350470453));
+    }
+    void Play(const CarSoundBindings& bindings,const WorldAudioBank& bank,WorldAudioVoiceRef& voice,int event,float volume,uint16_t pan,bool oneShot,float pointGain=-1.0f) {
+        if(voice.instance && worldAudioValidateVoice(bindings.audio,voice)==WORLD_AUDIO_STALE_REFERENCE)voice={};
+        if(!Present(event)){if(!oneShot && voice.instance && voice.instance->playing)requireAmbientAudio(worldAudioStopInstance(bindings.audio,voice.instance));return;}
+        char name[32];std::snprintf(name,sizeof(name),"AP_TRACK_%03d",event);
+        const auto* cue=worldAudioFindInBank(&bank,name);
+        if(!cue)throw std::invalid_argument("A declared nonempty imported audio patch has no native cue");
+        if(voice.instance && voice.instance->cue!=cue){
+            requireAmbientAudio(worldAudioRetireVoice(bindings.audio,voice));voice={};
+        }
+        if(!voice.instance) {
+            requireAmbientAudio(worldAudioAcquireVoice(bindings.audio,&bank,cue,0,oneShot?1:0,&voice));
+            requireAmbientAudio(worldAudioSetVoiceCategory(bindings.audio,voice,0));
+        }
+        const auto sourceGain=pointGain<0?gain:pointGain;
+        if(oneShot || !voice.instance->playing)requireAmbientAudio(worldAudioPlayVoice(bindings.audio,voice,volume*sourceGain,sound3dAzimuthToPan(pan),0));
+        else requireAmbientAudio(worldAudioSetVoiceParameters(bindings.audio,voice,pan,0,volume*sourceGain));
+        // One-shot auto-release belongs to the actual audio completion, not
+        // this point table. A later source trigger can overlap that sound.
+        if(oneShot){oneShots.push_back(voice);voice={};}
+    }
+    void Update(const CarSoundBindings& bindings,const AmbientCameras& cameras) {
+        if(!Declared())return;
+        if(!bindings.audio->library)throw std::invalid_argument("Imported soundscape has no native bank owner");
+        const auto* region=bindings.audio->library->Region(bankName.data());
+        if(!region)throw std::invalid_argument("Imported soundscape bank did not complete its actual track load");
+        const auto& bank=region->Bank();
+        oneShots.erase(std::remove_if(oneShots.begin(),oneShots.end(),[&](WorldAudioVoiceRef voice){return worldAudioValidateVoice(bindings.audio,voice)==WORLD_AUDIO_STALE_REFERENCE;}),oneShots.end());
+        if(!bankChecked) {
+            if(bank.cueCount!=patchCount)throw std::invalid_argument("Imported soundscape bank cue count differs from its source presence table");
+            for(uint32_t i=0;i<patchSlots;++i)if(Present(static_cast<int>(i))){char name[32];std::snprintf(name,sizeof(name),"AP_TRACK_%03u",i);if(!worldAudioFindInBank(&bank,name))throw std::invalid_argument("Imported source patch is absent from its native bank");}
+            bankChecked=true;
+        }
+        // PC update_track_emitters evaluates the current listener once per
+        // audio tick; it does not replay emitter calls for skipped World
+        // snapshots. Use the live native clock for its30Hz cadence. A replay
+        // seek can jump worldTimer by minutes in one soundUpdate, which must
+        // not enqueue thousands of historical PLAY/parameter operations.
+        const int32_t timer=bindings.clock->realTimer;
+        if(paused){lastTimer=timer;return;}
+        if(!clockStarted || timer<lastTimer){lastTimer=timer;elapsed=0;clockStarted=true;return;}
+        elapsed+=static_cast<double>(timer-lastTimer)/4000.0;lastTimer=timer;
+        if(elapsed>=1.0/30.0) {
+            // The source samples the present car/camera, not historical
+            // positions. After loading, suspension or a long frame, preserve
+            // cadence phase and evaluate that present state once.
+            elapsed=std::fmod(elapsed,1.0/30.0);
+            const size_t count=static_cast<size_t>(bindings.spatial.players->count);
+            for(size_t listener=0;listener<count;++listener) {
+                if(listener>=2 || !cameras[listener] || !bindings.spatial.players->players[listener] || !bindings.spatial.players->players[listener]->car)
+                    throw std::invalid_argument("Imported soundscape lost its actual player/camera owner");
+                const auto* movement=bindings.spatial.players->players[listener]->car;
+                const auto* car=movement->bindings.owner;
+                const int lap=car&&car->raceEntry?std::max(0,int(car->raceEntry->lap)):0;
+                const auto& camera=*cameras[listener];
+                for(auto& point:points) {
+                    if(point.playCode==-4 || point.event<0)continue;
+                    bool eligible=true;
+                    if(point.playCode==-1)eligible=((lap+1)&1)!=0;
+                    else if(point.playCode==-2)eligible=((lap+1)&1)==0;
+                    else if(point.playCode>0)eligible=(static_cast<uint32_t>(point.playCode)&(1u<<(lap&31)))!=0;
+                    bool emit=eligible;
+                    int event=point.event;
+                    if(point.oneShot) {
+                        emit=eligible && point.density<static_cast<int>(vectorRandomBounded(1000,&worldAudioRuntime.randomState));
+                        if(point.playCode==-5 && point.played[listener])emit=false;
+                        if(emit && point.variation>=2)event+=static_cast<int>(vectorRandomBounded(static_cast<uint32_t>(point.variation),&worldAudioRuntime.randomState));
+                    }
+                    const float* listenerPosition=point.oneShot&&movement->bindings.state?movement->bindings.state->position:camera.current.eye;
+                    const int distance=Distance(listenerPosition,point.position);const int64_t squared=int64_t(distance)*distance,radius=int64_t(point.distance)*point.distance;
+                    if(point.playCode==-5){if(squared<=radius){if(emit)point.played[listener]=1;}else point.played[listener]=0;}
+                    float volume=0;
+                    if(emit && squared<radius && radius>0) {
+                        int maximum=point.maximum;
+                        if(point.playCode==-6){const int mph=movement->bindings.state?static_cast<int>(movement->bindings.state->speed*2.236989974975586f):0;maximum=mph<40?0:static_cast<int>(std::min(mph,100)*.01f*maximum);}
+                        const auto attenuated=((radius-squared)*(maximum-point.minimum))/radius;
+                        volume=static_cast<float>(std::clamp<int64_t>(attenuated+point.minimum,0,127))/127.0f;
+                    }
+                    if(point.oneShot){if(volume>0)Play(bindings,bank,point.voices[listener],event,volume,Pan(camera,point.position,listener,count),true,point.gain);}
+                    else if(volume>0)Play(bindings,bank,point.voices[listener],event,volume,Pan(camera,point.position,listener,count),false,point.gain);
+                    else if(point.voices[listener].instance && point.voices[listener].instance->playing)requireAmbientAudio(worldAudioStopInstance(bindings.audio,point.voices[listener].instance));
+                }
+                auto& current=wind[listener];const ImportedPointSound* selected=nullptr;
+                if(movement->bindings.state)for(const auto& point:points)if(point.playCode==-4 && point.event>=0 && Distance(movement->bindings.state->position,point.position)<point.distance){selected=&point;break;}
+                if(selected){
+                    current.event=selected->event;
+                    if(current.level==current.target)current.target=static_cast<int>(vectorRandomBounded(128,&worldAudioRuntime.randomState));
+                    else {
+                        if(current.pan==current.panTarget)current.panTarget=static_cast<int>(vectorRandomBounded(512,&worldAudioRuntime.randomState));
+                        else current.pan+=current.pan<current.panTarget?1:-1;
+                        current.level+=current.level<current.target?1:-1;
+                        const auto volume=std::clamp(current.level,selected->minimum,selected->maximum);
+                        Play(bindings,bank,current.voice,current.event,float(volume)/127.0f,count>1?(listener?16383:49152):static_cast<uint16_t>(current.pan<<7),false);
+                    }
+                }else if(current.level>0){--current.level;Play(bindings,bank,current.voice,current.event,float(current.level)/127.0f,count>1?(listener?16383:49152):static_cast<uint16_t>(current.pan<<7),false);}
+                else if(current.voice.instance && current.voice.instance->playing)requireAmbientAudio(worldAudioStopInstance(bindings.audio,current.voice.instance));
+            }
+        }
+    }
+};
+
 // These are the actual current-resource view and GP-46A8/-46A4/-46A0 state.
 // The source current-area word is initialized-1; there is no tunnel bool.
 struct SoundScapeState {
@@ -435,6 +629,8 @@ struct SoundScapeState {
     std::vector<ReverbArea> reverbAreas;
     std::array<LoopingAmbient, 32> looping;
     std::array<OneShotAmbient, 48> oneShots;
+    ImportedPointGraph imported;
+    std::array<char,33> importedImpactBank{};
     size_t loopingCount = 0, oneShotCount = 0;
     WorldAudioVoiceRef weatherVoice{};
     int32_t dataJustLoaded = 0;
@@ -548,6 +744,30 @@ void SoundScapeState::UpdateReverbAreas()
     }
     if (!any) return;
     if (!cars[0]) throw std::invalid_argument("SoundScape requires the source creation-order first player");
+    if(reverbAreas.empty() && cars[0]->bindings.environment &&
+        cars[0]->bindings.environment->contact.terrain &&
+        cars[0]->bindings.environment->contact.terrain->topology->importedGroundCount) {
+        // PC search_ground copies mesh.sim byte59>>4 to contact+76; the
+        // player audio owner passes that exact acoustic ID to its preset
+        // lookup. reset_audio_world enables hardware/soft effects for1..4;
+        // IDs0/5/6/7 select no effect. These are not inferred tunnel areas.
+        // Adapt that authored enable state to the existing PAL wet level,
+        // ramp and mode6 backend. PC EAX/softvrb presets are not substituted
+        // for the native DSP, and the native38010 area path below is intact.
+        static constexpr bool enabled[]{false,true,true,true,true,false,false,false};
+        for(auto* car:cars)if(car) {
+            if(!car->bindings.environment || !car->bindings.environment->contact.terrain)
+                throw std::invalid_argument("Imported acoustic query has no actual physical ground owner");
+            auto* surface=car->bindings.environment->contact.terrain;
+            const auto* ground=terrainSurfaceImportedGround(surface,car->bindings.state->position);
+            const auto acoustic=ground?ground->flags>>4:0u;
+            if(acoustic>=std::size(enabled))
+                throw std::invalid_argument("Imported ground acoustic ID exceeds its original preset table");
+            soundScapeControls.pan=0.0f;
+            SetReverbVolume(enabled[acoustic]?0.8500000238418579f:0.0f,car);
+        }
+        return;
+    }
     const int32_t selected = IsInsideReverbArea(cars[0], cars[1]);
     if (currentReverbAreaIndex == -1) {
         if (reverbActive) {
@@ -692,22 +912,46 @@ void SoundScapeState::Update()
     UpdateReverbAreas();
     UpdateLoopingAmbient();
     UpdateOneShotAmbient();
+    imported.Update(*bindings,activeCameras(*bindings));
 }
 
 void SoundScapeState::Mute(int32_t muted)
 {
     for (size_t index = 0; index < loopingCount; ++index) looping[index].Mute(bindings->audio, muted);
     for (size_t index = 0; index < oneShotCount; ++index) oneShots[index].Mute(bindings->audio, muted);
+    // Imported loops, wind and one-shots share the original looping-owner
+    // pause contract. Gain-only Mute is overwritten by the normal category
+    // volume refresh (including pause audio settings), making them audible.
+    // Pause keeps the native playback cursor and survives those gain updates.
+    imported.paused=muted!=0;
+    imported.ForEachVoice([&](WorldAudioVoiceRef& voice){
+        if(!voice.instance)return;
+        if(worldAudioValidateVoice(bindings->audio,voice)==WORLD_AUDIO_STALE_REFERENCE){voice={};return;}
+        requireAmbientAudio(worldAudioPauseVoice(bindings->audio,voice,muted));
+    });
     if (weatherVoice.instance && weatherVoice.instance->playing)
         requireAmbientAudio(worldAudioMuteVoice(bindings->audio, weatherVoice, muted));
     if (muted) {
         requireAmbientAudio(worldAudioSetEffectMix(bindings->audio, -1, 1, 0.0f, 0.0f));
+        // The native return was actually cleared. Keep the submitted-value
+        // cache coherent so resuming in the same acoustic area restores it.
+        currentMix = 0.0f;
         reverbActive = 0;
         currentReverbAreaIndex = -1;
     }
 }
 
 } // namespace
+
+const char* soundScapeImportedBankName() noexcept
+{
+    return soundScape.imported.Declared()?soundScape.imported.bankName.data():nullptr;
+}
+
+const char* soundScapeImportedImpactBankName() noexcept
+{
+    return soundScape.importedImpactBank[0]?soundScape.importedImpactBank.data():nullptr;
+}
 
 int32_t soundScapeIsInsideTunnel()
 {
@@ -725,6 +969,8 @@ WorldAudioResult soundScapeLoadResources(const CarSoundBindings& bindings,
     try {
         std::vector<ReverbArea> areas;
         std::vector<hp2::Chunk> loopingChunks, oneShotChunks;
+        ImportedPointGraph imported;
+        std::array<char,33> importedImpactBank{};
         bool found = false;
         const auto visit = [&](const auto& self, size_t offset, size_t extent) -> void {
             for (const auto& chunk : hp2::ReadChunks(bytes, offset, extent)) {
@@ -736,6 +982,19 @@ WorldAudioResult soundScapeLoadResources(const CarSoundBindings& bindings,
                             ReverbArea area;
                             area.Initialize(bytes, child);
                             areas.push_back(std::move(area));
+                        } else if(child.id==0x38040u) {
+                            if(!track.CurrentInfo()->nativeAddonFlags)throw std::invalid_argument("Imported point sound provider was not explicitly declared by its track");
+                            imported.Initialize(bytes,child,track.WorldFrame());
+                        } else if(child.id==0x38041u) {
+                            if(!track.CurrentInfo()->nativeAddonFlags || importedImpactBank[0] || child.size<48)
+                                throw std::invalid_argument("Source prop audio has no unique declared track owner");
+                            const auto* header=bytes.data()+child.payloadOffset;const auto count=hp2::ReadU32(header+12);
+                            if(hp2::ReadU32(header)!=0x314d4350u || hp2::ReadU32(header+4)!=1 || hp2::ReadU32(header+8)!=64 ||
+                                count>(child.size-48)/64 || 48+size_t(count)*64!=child.size || !header[16] || !std::memchr(header+16,0,32))
+                                throw std::invalid_argument("Source prop audio bank declaration has an invalid native extent");
+                            // This is only the bank-load dependency. The single
+                            // immutable event mapping belongs to CollisionObjectData.
+                            std::copy_n(header+16,32,importedImpactBank.begin());
                         } else if (child.id == 0x38020u) loopingChunks.push_back(child);
                         else if (child.id == 0x38030u) oneShotChunks.push_back(child);
                     }
@@ -745,7 +1004,11 @@ WorldAudioResult soundScapeLoadResources(const CarSoundBindings& bindings,
             }
         };
         visit(visit, 0, bytes.size());
-        if (!found) return WORLD_AUDIO_INVALID_BINDING;
+        // PCT1 prototypes explicitly declare that their PC ambient sound
+        // graph has not yet been ported. Keep a real track-owned empty
+        // soundscape lifetime, without inventing a console38000 resource.
+        // Every original track still requires its authored provider.
+        if (!found && !track.CurrentInfo()->nativeAddonFlags) return WORLD_AUDIO_INVALID_BINDING;
         if (areas.size() > 32 || loopingChunks.size() > soundScape.looping.size() ||
             oneShotChunks.size() > soundScape.oneShots.size()) return WORLD_AUDIO_INVALID_BINDING;
         for (size_t index = 0; index < loopingChunks.size(); ++index)
@@ -754,6 +1017,8 @@ WorldAudioResult soundScapeLoadResources(const CarSoundBindings& bindings,
             soundScape.oneShots[index].Initialize(bytes, oneShotChunks[index]);
         soundScape.resource = &bytes;
         soundScape.reverbAreas = std::move(areas);
+        soundScape.imported=std::move(imported);
+        soundScape.importedImpactBank=importedImpactBank;
         soundScape.loopingCount = loopingChunks.size();
         soundScape.oneShotCount = oneShotChunks.size();
         soundScape.currentReverbAreaIndex = -1;
@@ -780,6 +1045,9 @@ WorldAudioResult soundScapeUnloadResources(const hp2::TrackScenarioData& track)
 {
     if (soundScape.resource != &track.Authored() || !soundScape.bindings) return WORLD_AUDIO_INVALID_BINDING;
     try {
+        soundScape.imported.ForEachVoice([&](WorldAudioVoiceRef& voice){if(!voice.instance)return;if(worldAudioValidateVoice(soundScape.bindings->audio,voice)!=WORLD_AUDIO_STALE_REFERENCE)requireAmbientAudio(worldAudioRetireVoice(soundScape.bindings->audio,voice));voice={};});
+        soundScape.imported={};
+        soundScape.importedImpactBank={};
         soundScape.currentReverbAreaIndex = -1;
         soundScape.reverbAreas.clear();
         soundScape.oneShotCount = 0;
@@ -856,6 +1124,9 @@ std::exception_ptr soundScapeShutdownResources(const hp2::TrackScenarioData& tra
         area.sharedVoice={};area.name=nullptr;area.sampleName=nullptr;
         area.geometry.vertices.clear();area.geometry.triangles.clear();area.wasInside=0;
     }
+    soundScape.imported.ForEachVoice([&](WorldAudioVoiceRef& voice){attempt([&]{retire(voice);});});
+    soundScape.imported={};
+    soundScape.importedImpactBank={};
     soundScape.weatherVoice={};soundScape.reverbAreas.clear();
     soundScape.currentReverbAreaIndex=-1;soundScape.loopingCount=0;soundScape.oneShotCount=0;
     soundScape.dataJustLoaded=0;soundScape.resource=nullptr;
@@ -873,6 +1144,7 @@ WorldAudioResult soundScapeDispose()
     };
     for(auto& area:soundScape.looping)retire(area.voice);
     for(auto& area:soundScape.oneShots) {retire(area.secondVoice);area.sharedVoice={};}
+    soundScape.imported.ForEachVoice([&](WorldAudioVoiceRef& voice){retire(voice);});
     if(first==WORLD_AUDIO_OK)soundScape.bindings=nullptr;
     return first;
 }

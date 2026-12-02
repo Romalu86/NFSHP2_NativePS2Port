@@ -393,7 +393,8 @@ WorldServicesResult pursuitGroupJoinSpeech(PursuitManager* manager,PursuitCollis
 }
 
 namespace {
-void updateRecordedPath(DriverCommand* command,const float point[4],bool targetPath)
+void updateRecordedPath(DriverCommand* command,const float point[4],bool targetPath,
+    const CarRecoverySelection* observedRoad)
 {
     bool append=command->count<2;
     if(!append){
@@ -408,11 +409,12 @@ void updateRecordedPath(DriverCommand* command,const float point[4],bool targetP
     if(append){
         if(command->count==DRIVER_COMMAND_CAPACITY)driverCommandTrimFront(command,1,1);
         // Real source21C1C8 is the XY adapter to3D Append21C2B8: Z=0,
-        // unchanged packed-road sentinels, and the documented native W=0.
-        driverCommandAppend(command,point,nullptr,-1,0,nullptr);
+        // documented native W=0. Native23 imports add only the observed road
+        // metadata; original/legacy owners retain the null-road sentinels.
+        driverCommandAppend(command,point,observedRoad,-1,0,nullptr);
     }else{
         // Real source21DA08 similarly supplies XY/Z=0 to21DA50.
-        driverCommandSetPoint(command,command->count-1,point,nullptr,-1,0.0f);
+        driverCommandSetPoint(command,command->count-1,point,observedRoad,-1,0.0f);
     }
 }
 }
@@ -426,12 +428,25 @@ WorldServicesResult pursuitGroupUpdateDriveTargets(PursuitManager* manager,Pursu
         group->targetPath.count>DRIVER_COMMAND_CAPACITY || group->recentTargetPath.count<0 ||
         group->recentTargetPath.count>DRIVER_COMMAND_CAPACITY)return WORLD_SERVICES_INVALID_BINDING;
     const auto* vehicle=group->target->bindings.state;
+    CarRecoverySelection observed{};
+    const auto* route=group->target->bindings.route;
+    const auto* driver=group->target->bindings.owner?
+        static_cast<const CarDriver*>(group->target->bindings.owner->controller):nullptr;
+    if(route && (route->sourceRoadFlags&2u) && driver){
+        const auto* road=carDriverCurrentGroup(driver,0);const auto* pose=carDriverCurrentPose(driver,0);
+        if(road && road->sourceDenseGround && carRecoveryOwnedPoseIndex(road,pose)>=0)observed={road,pose};
+    }
+    // Native23 retains actual source-road ownership in the existing path
+    // fields. The PAL XY/Z0 trail and its20m/1m sampling remain unchanged.
+    // Without these references the imported cop corridor loses a target's
+    // chosen shortcut as soon as its short controller history advances.
+    const auto* observedRoad=observed.pose?&observed:nullptr;
     const float point[4]={vehicle->position[0],vehicle->position[1],0.0f,0.0f};
-    updateRecordedPath(&group->targetPath,point,true);
+    updateRecordedPath(&group->targetPath,point,true,observedRoad);
     float unchangedPosition[2];
     pursuitVelocityHistoryPush(unchangedPosition,&group->velocityHistory,
         vehicle->position,vehicle->velocity,manager->clock->worldTimeElapsed);
-    updateRecordedPath(&group->recentTargetPath,point,false);
+    updateRecordedPath(&group->recentTargetPath,point,false,observedRoad);
     return manager->result=WORLD_SERVICES_OK;
 }
 
@@ -512,6 +527,25 @@ WorldServicesResult pursuitGroupUpdateChopper(PursuitManager* manager,PursuitCol
         // separate name/count claim: release phase 4 back to phase 0.
         if(group->chopper->phase==4)group->chopper->phase=0;
         group->extendedTimeout=2;state.chopperWaitSeconds=10.0f;
+    }
+    if(group->extendedTimeout==3 && manager->chopperReserved && group->chopper) {
+        auto* chopper=group->chopper;const auto* route=chopper->environment.route;
+        const auto* navigation=chopper->environment.navigation;
+        if(route && (route->sourceRoadFlags&2u) && route->nativePreparedInputVersion>=53u &&
+           chopper->phase==6 && !chopper->visible && chopper->target && group->target->bindings.state &&
+           chopper->target->movement==group->target && chopper->target->car==group->target->bindings.owner &&
+           navigation && navigation->sourceComponents && aerialNavigationSourceCursorValid(navigation,&chopper->sourceAir)) {
+            AerialSourceProjection actual{};
+            if(aerialNavigationSourceProject(navigation,group->target->bindings.state->position,&actual) &&
+               navigation->sourceComponents[actual.section]!=navigation->sourceComponents[chopper->sourceAir.currentSection]) {
+                // One reserved PS2 actor continues on a different literal PC
+                // air component after completing its native Exit/Hide. The
+                // attack-profile clock does not own this navigation re-entry:
+                // retain its countdown/RNG and the ordinary native entry.
+                const auto result=groupFollowChopper(manager,group);
+                if(result!=WORLD_SERVICES_OK)return result;
+            }
+        }
     }
     state.chopperWaitSeconds-=manager->clock->worldTimeElapsed;
     if(!(state.chopperWaitSeconds<0.0f))return manager->result=WORLD_SERVICES_OK;
@@ -1210,6 +1244,11 @@ WorldServicesResult pursuitGroupUpdate(PursuitManager* manager,PursuitCollisionG
         return WORLD_SERVICES_INVALID_BINDING;
     *finished=0;
     auto* state=group->owner;
+    const auto failed=[&](const char* owner,WorldServicesResult result) {
+        if(manager->simulation && !manager->simulation->stateFailure.field)
+            manager->simulation->stateFailure={-1,owner,static_cast<int32_t>(result)};
+        return result;
+    };
     CarMovement* target=group->target;
     Car* car=target->bindings.owner;
     const float elapsed=manager->clock->worldTimeElapsed;
@@ -1281,9 +1320,9 @@ WorldServicesResult pursuitGroupUpdate(PursuitManager* manager,PursuitCollisionG
         }
     }
     if(*finished)return manager->result=WORLD_SERVICES_OK;
-    result=pursuitGroupUpdateRoadBlockMachine(manager,group);if(result!=WORLD_SERVICES_OK)return result;
-    result=pursuitGroupUpdateRoadBlocks(manager,group);if(result!=WORLD_SERVICES_OK)return result;
-    result=pursuitGroupUpdateChopper(manager,group);if(result!=WORLD_SERVICES_OK)return result;
+    result=pursuitGroupUpdateRoadBlockMachine(manager,group);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.group.block_machine",result);
+    result=pursuitGroupUpdateRoadBlocks(manager,group);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.group.blocks",result);
+    result=pursuitGroupUpdateChopper(manager,group);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.group.chopper",result);
     if(!manager->parameters->specialPursuit) {
         switch(group->phase) {
         case 0:result=pursuitGroupLevelZeroSpeech(manager,group);if(result!=WORLD_SERVICES_OK)return result;
@@ -1550,6 +1589,21 @@ void pursuitGroupDoSnapshot(PursuitCollisionGroup* group,ReplaySnapshot* snapsho
     if(group->reserved){
         replaySnapshotMoveData(snapshot,&group->reserved->radioChannel,4,4,0);
         for(auto& officer:group->reserved->entries)pursuitManagerSnapshotCop(manager,snapshot,&officer);
+        if(snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE && snapshot->nativeStateVersion>=61u) {
+            // Native replay extension: CalculateRoadBlock rewrites this live
+            // layout whenever the same catalogue site is reused. Restoring
+            // only its index/officers leaves a later lap's placement behind;
+            // DoRoadBlock then teleports the restored cars to that placement.
+            // Transfer the existing values without rerunning the randomized
+            // layout builder or spawning any new barricades during restore.
+            auto& block=*group->reserved;
+            replaySnapshotMoveData(snapshot,block.carPositions,16,-1,0);
+            replaySnapshotMoveData(snapshot,block.carHeadings,4,-1,0);
+            replaySnapshotMoveInteger(snapshot,&block.pattern,4);
+            replaySnapshotMoveData(snapshot,block.center,8,-1,0);
+            replaySnapshotMoveData(snapshot,block.halfSpan,8,-1,0);
+            replaySnapshotMoveData(snapshot,block.along,8,-1,0);
+        }
     }
     replaySnapshotMoveData(snapshot,&group->currentChannel,4,4,0);
     replaySnapshotMoveData(snapshot,&group->nextChannel,4,4,0);

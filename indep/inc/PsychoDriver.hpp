@@ -55,6 +55,9 @@ void aiControlsClearSpeedFilter(AIControls* controls);
 void aiControlsResetSpeedFilter(AIControls* controls);
 int32_t aiControlsHandlingMode(const AIControls* controls);
 void aiControlsUpdateTargetPoint(AIControls* controls);
+/* Transient source obstacle result. The Belt owner must honor steering
+ * corrections before choosing kinematic movement; no second state/cache. */
+int32_t aiControlsSourceRequiresPhysics(AIControls* controls);
 void aiControlsComputePedals(const AIControls* controls,float* throttle,float* brake);
 void aiControlsSetTarget(AIControls* controls,int32_t enabled,float speed,float duration,float tolerance);
 void aiControlsSetCommand(AIControls* controls,const DriverCommand* command);

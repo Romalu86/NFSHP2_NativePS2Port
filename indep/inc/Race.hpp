@@ -91,6 +91,9 @@ typedef struct RaceFrame {
     RaceGhostClip* recording;
     float startPosition[2];
     float finishPosition[2];
+    const struct TrackSourceMarker* sourceStartLine;
+    const struct TrackSourceMarker* sourceFinishLine;
+    float sourceSprintSpan;
     int32_t startedWorldFrame;
     int32_t countdownWorldFrame;
     struct RaceFrameServices* services;

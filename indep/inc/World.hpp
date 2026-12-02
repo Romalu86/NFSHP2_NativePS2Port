@@ -26,6 +26,7 @@ typedef struct WorldParticleSystem WorldParticleSystem;
 typedef struct TrackGraph TrackGraph;
 typedef struct PursuitLandmarkCatalog PursuitLandmarkCatalog;
 struct RaceParameters;
+struct TrackScenarioCatalog;
 struct World;
 struct GameTime;
 struct CarRecoveryPointRegistry;
@@ -48,7 +49,12 @@ typedef struct WorldPursuitServices {
     const PursuitLandmarkCatalog* landmarks;
 } WorldPursuitServices;
 
-PursuitLandmarkCatalog* pursuitLandmarksCreate(const uint8_t* track, size_t size);
+PursuitLandmarkCatalog* pursuitLandmarksCreate(const uint8_t* track, size_t size,
+#ifdef __cplusplus
+    int32_t reflectLegacyY=0);
+#else
+    int32_t reflectLegacyY);
+#endif
 void pursuitLandmarksDispose(PursuitLandmarkCatalog* catalog);
 size_t pursuitLandmarkCount(const PursuitLandmarkCatalog* catalog);
 const PursuitLandmark* pursuitLandmarkAt(const PursuitLandmarkCatalog* catalog, size_t index);
@@ -96,6 +102,8 @@ WorldServicesResult raceFrameUpdate(RaceFrame* race);
 namespace hp2 { class CarInfoResource; }
 TrafficScheduler* trafficSchedulerCreate(const TrafficSchedulerBindings* bindings,
     const hp2::CarInfoResource* carInfo);
+int32_t trafficSchedulerCanPlaceCar(TrafficScheduler* scheduler,
+    const struct CarRecoverySelection* selection,struct Car* excluded,int32_t includeInactive);
 #endif
 
 #include "indep/inc/Timer.hpp"
@@ -169,7 +177,10 @@ WorldStepResult worldGetNativeTimestep(WorldTiming* world, const GameTime* time,
 // A Windows-native world owns a list of cars and the simulation's ordered
 // table. Only verified members are present; other game objects will join this
 // class as their original behavior is recovered.
-#define WORLD_MAX_CARS 14
+// The PAL roster has fourteen slots. Native33 can retain more imported
+// traffic; the original eight racer/officer budget is unchanged.
+#define WORLD_ORIGINAL_MAX_CARS 14
+#define WORLD_MAX_CARS 32
 
 typedef struct World {
     Car carList;
@@ -338,6 +349,7 @@ struct Scenery;
 struct AerialNavigation;
 struct Chopper;
 namespace hp2 {
+struct NativeTrackWorldFrame;
 class ResourceRegistry;
 class CollisionObjectData;
 class ClanResources;
@@ -368,6 +380,8 @@ struct WorldConstructionBindings {
     const uint8_t* trackBytes{};
     size_t trackSize{};
     AerialNavigation* navigation{};
+    const TrackScenarioCatalog* sourceCourse{};
+    const NativeTrackWorldFrame* trackWorldFrame{};
     /* Exact loaded TrackInfo+148; independent of scenario metadata. */
 };
 const CarConstructionBindings& WorldCarBindings(const World& world);

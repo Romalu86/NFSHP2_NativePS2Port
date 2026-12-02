@@ -4,6 +4,7 @@
 #include "Flags.hpp"
 #include "Language.hpp"
 #include "bware/inc/bWare.hpp"
+#include "bware/inc/bFile.hpp"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -323,7 +324,27 @@ public:
         }
         case ScreenMessage::Highlight: {
             const auto index=Index(event.key);Require(index<rows_.size(),"Race setup highlights an unconfigured source row");
-            blurb_.NewText(rows_[index].blurb);current_=event.key;
+            // Catalogues can retain optional track metadata even when the
+            // package is disabled. Read the actual installed-content owner.
+            const auto* files=s_.demoMode?s_.demoMode->files:nullptr;
+            const auto addons=files && files->IsLooseArchive()?
+                installedNativeAddons(files->SourcePath()):std::vector<NativeAddonPackage>{};
+            const bool pcTracks=std::any_of(addons.begin(),addons.end(),
+                [](const NativeAddonPackage& addon){return addon.id=="pc-alpine";});
+            if(rows_[index].operation==Change::Traffic && pcTracks) {
+                // Use the original animated/fitted hint owner, not an extra
+                // overlay. PS2 density remains selectable for PS2 courses.
+                constexpr const char* warning[]{
+                    "PC tracks use original PC traffic. This setting only affects PS2 tracks.",
+                    "Les circuits PC utilisent leur trafic d'origine. Ce r\xe9glage ne concerne que les circuits PS2.",
+                    "PC-Strecken nutzen den originalen PC-Verkehr. Diese Einstellung gilt nur f\xfc" "r PS2-Strecken.",
+                    "Le piste PC usano il traffico PC originale. Questa opzione vale solo per le piste PS2.",
+                    "Las pistas PC usan el tr\xe1" "fico original de PC. Esta opci\xf3n solo afecta a las pistas PS2.",
+                    "PC-banorna anv\xe4nder originalets PC-trafik. Inst\xe4llningen g\xe4ller bara PS2-banor."};
+                const auto language=static_cast<std::size_t>(std::clamp(s_.ui->language->currentLanguage,0,5));
+                blurb_.NewText(warning[language]);
+            } else blurb_.NewText(rows_[index].blurb);
+            current_=event.key;
             arrows_.SetCurrentItem(Values[index]);
             const auto mask=scroll_.GetCurrentMenuMask();
             selection_.SetCurrentItem(mask);SetupHighlight(s_,screen_,mask);

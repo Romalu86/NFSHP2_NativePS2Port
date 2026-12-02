@@ -16,6 +16,7 @@
 #include "indep/inc/eMath.hpp"
 #include "indep/src/speech/mgr.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <limits>
@@ -58,6 +59,26 @@ void FadeTrackPreview()
         "Track preview fade has an invalid live audio binding");
 }
 
+bool MatchesTrackDirection(const TrackInfo& track,std::int32_t base,std::int32_t reverse)
+{
+    return track.name[0] && track.baseNumber==base &&
+        (!track.nativeAddonFlags || ((track.nativeAddonFlags&32u)!=0)==((reverse&1)!=0));
+}
+
+const TrackInfo& OriginalTrackPresentationOwner(const TrackInfo& base,const TrackInfoResources& tracks)
+{
+    if(!base.nativeAddonFlags)return base;
+    const TrackInfo* original=nullptr;
+    for(const auto& candidate:tracks.Records()) {
+        if(candidate.nativeAddonFlags || !candidate.name[0] || candidate.number!=candidate.baseNumber ||
+           candidate.routeKind!=base.routeKind || candidate.nameLanguageIds[0]!=base.nameLanguageIds[0] ||
+           candidate.nameLanguageIds[1]!=base.nameLanguageIds[1])continue;
+        Require(!original,"Imported track presentation has ambiguous original localized name owners");
+        original=&candidate;
+    }
+    Require(original,"Imported track presentation has no exact original localized name owner");
+    return *original;
+}
 
 }
 
@@ -218,7 +239,13 @@ std::int32_t SelectTrackScreen::ResyncScreen()
         "Track difficulty is outside the authored language table");
     resources.SetLanguageID(screenKey,0x0145f386u,
         trackPresentationSettings.difficultyLanguage[static_cast<std::size_t>(time.difficulty)]);
-    resources.SetLanguageID(screenKey,0xf601f2d4u,time.nameLanguageIds[current.direction ? 1u : 0u]);
+    resources.SetLanguageID(screenKey,0xf601f2d4u,
+        time.nameLanguageIds[base.nativeAddonFlags ? 0u : (current.direction&1) ? 1u : 0u]);
+    const auto nativeTitleKey=hashString("PC_TRACK_TITLE");
+    // The exact original name pair identifies its authored bitmap artwork.
+    // Retire the former generic text clone instead of replacing this native
+    // logo with a different font, scale, or untranslated PC-only heading.
+    if(auto* title=resources.FindObject(screenKey,nativeTitleKey,1))title->visible=0;
     owner.horizontal.desiredValue=tracks->GetDesiredHorizThumbnailOffset();
     if (owner.horizontal.desiredValue!=owner.horizontal.value)owner.horizontal.mode=2;
     const auto multipleTimes=current.ownedTimes.size()>=2;
@@ -230,11 +257,19 @@ std::int32_t SelectTrackScreen::ResyncScreen()
     }
     owner.slideshow->SetCurrentTrack(tracks->current);
     const auto selected=owner.timeMenu->SetSelectableTrack(tracks->current);
+    if(!base.nativeAddonFlags && multipleTimes)
+        if(auto* object=resources.FindObject(screenKey,0x20d73d01u))
+            object->SetTopLeftY(static_cast<float>(convertFloatToInt32(current.timeMenuHeight+130.0f)));
     owner.record->SetCurrentTrack(tracks->current);
     owner.locked->SetCurrentTrack(tracks->current);
-    const auto logo=FigureOutTrackNameImageHash(base.number,current.direction,*ui->language);
+    const auto& presentation=OriginalTrackPresentationOwner(base,*owner.services->tracks);
+    // The PC source keeps its course name independent of its four direction
+    // choices. PAL's R artwork is a separately named "II" course, not a
+    // localized direction caption for the imported physical reverse layout.
+    const auto logo=FigureOutTrackNameImageHash(presentation.number,
+        base.nativeAddonFlags ? 0 : current.direction&1,*ui->language);
     if (auto* object=resources.FindObject(screenKey,0xf60114e4u,2))
-        static_cast<FlailerBitmapChunk*>(object)->ChangeTexture(logo);
+        {object->visible=1;static_cast<FlailerBitmapChunk*>(object)->ChangeTexture(logo);}
     resources.SetObjectVisibility(screenKey,0x84f544f3u,tracks->AtLeftEdge() ? 0 : 1);
     resources.SetObjectVisibility(screenKey,0xabb370a6u,tracks->AtRightEdge() ? 0 : 1);
     return selected;
@@ -259,7 +294,12 @@ void SelectTrackScreen::DoTick()
     trackPresentationSettings.modelAngle=trackPresentationSettings.modelAngle+trackPresentationSettings.modelAngleStep;
     if (fullTurn<trackPresentationSettings.modelAngle)
         trackPresentationSettings.modelAngle=trackPresentationSettings.modelAngle-fullTurn;
-    owner.slideshow->Update();owner.record->Update();owner.locked->Update();highlight->Animate();
+    owner.slideshow->Update();owner.record->Update();owner.locked->Update();
+    if(selectionState && tracks->current->baseInfo->nativeAddonFlags) {
+        // This is one value selector, not the weather list's expanding echo.
+        // Its normal-size rows already use the original selected-menu tint.
+        if(auto* echo=ui->resources->FindObject(screenKey,0xab671c9au,1))echo->visible=0;
+    } else highlight->Animate();
 }
 
 void FrontendFrame::Clear() noexcept
@@ -281,6 +321,10 @@ void SelectTrackScreen::DoRender()
         request.transform[0]*=trackPresentationSettings.modelScale;
         request.transform[5]*=trackPresentationSettings.modelScale;
         request.transform[10]*=trackPresentationSettings.modelScale;
+        // MINI geometry shares the immutable family provider; apply the
+        // selected imported world frame to this instance, never to that model.
+        if(tracks->current->baseInfo->nativeAddonFlags && !(tracks->current->direction&2))
+            request.transform[5]=-request.transform[5];
         const auto angle=static_cast<std::uint16_t>(convertFloatToInt32(
             trackPresentationSettings.modelAngle*10430.3779296875f));
         motionMatrixRotateYaw(request.transform.data(),request.transform.data(),angle);
@@ -347,7 +391,10 @@ void SelectTrackScreen::ScreenCallback(ScreenMessage message,ScreenCallbackData&
     case ScreenMessage::Previous:case ScreenMessage::Next:
         if (tracks->ScrollTimeOfDay(message==ScreenMessage::Previous ? -1 : 1)) {
             ResyncData();ResyncScreen();callback.sound=message==ScreenMessage::Previous ? 11 : 10;
-            highlight->SetCurrentMenuItem(callback.key);
+            highlight->SetCurrentMenuItem(tracks->current->baseInfo->nativeAddonFlags ? hashString("MENUITEM_1") : callback.key);
+            // The imported mode cycle has consumed this native menu event.
+            // Do not also advance the two-item TOD ring onto its hidden row.
+            if(tracks->current->baseInfo->nativeAddonFlags)callback.value=1;
         } else {callback.sound=0;callback.value=1;}
         return;
     case ScreenMessage::Left:case ScreenMessage::Right:
@@ -368,8 +415,10 @@ void SelectTrackScreen::ScreenCallback(ScreenMessage message,ScreenCallbackData&
         if (storage_->previewAudioState) {
             auto* speech=worldSpeechGetInstance();
             Require(speech && speech->messages,"Track preview has no canonical audio message owner");
+            const auto& base=*tracks->current->baseInfo;
+            const auto descriptionTrack=OriginalTrackPresentationOwner(base,*storage_->services->tracks).number;
             const auto description=static_cast<std::uint32_t>(worldSpeechConvertTrackNumberToDescription(
-                tracks->current->baseInfo->number));
+                descriptionTrack));
             Require(worldAudioMessagesEnqueue(speech->messages,0x9bu,&description,1)==WORLD_AUDIO_MESSAGES_OK,
                 "Track preview audio message queue has no capacity");
         } else FadeTrackPreview();
@@ -542,11 +591,23 @@ void SelectTrackSlideshow::SetCurrentTrack(SelectableTrack* track)
         static_cast<FlailerBitmapChunk*>(image)->ChangeTexture(FormattedKey("TRACK%d",track->baseInfo->number));
     currentAlpha->SetAlphaScale(1.0f);nextAlpha->SetAlphaScale(0.0f);
     startedTicks=ui->clock->realTimer;transitionState=0;
-    texturePack->UnloadAllTexturesFromFile();MaybeTriggerLoad();
+    texturePack->UnloadAllTexturesFromFile();
+    pendingTextureKey=0;loadCompleted=0;
+    if(track->baseInfo->nativeAddonFlags&1u) {
+        // The PC track selector supplies one authored photograph per course.
+        // Retire the second PAL slide explicitly: a late table-load callback
+        // must never fade in its old temporary image on this track.
+        if(auto* image=ui->resources->FindObject(screenKey,0x886bfd7du,2))
+            static_cast<FlailerBitmapChunk*>(image)->ChangeTexture(FormattedKey("TRACK%d",track->baseInfo->number));
+        ui->resources->SetObjectVisibility(screenKey,0x886bfd7du,0);
+        return;
+    }
+    MaybeTriggerLoad();
 }
 
 void SelectTrackSlideshow::Update()
 {
+    if(currentTrack && (currentTrack->baseInfo->nativeAddonFlags&1u))return;
     const auto now=ui->clock->realTimer;
     auto difference=static_cast<std::uint32_t>(now)-static_cast<std::uint32_t>(startedTicks);
     std::int32_t ticks;std::memcpy(&ticks,&difference,sizeof(ticks));
@@ -581,7 +642,7 @@ SelectableTrack::SelectableTrack(const TrackInfoResources& tracks,EditorMarkerRe
     timeRoot.next=timeRoot.previous=&timeRoot;
     float nextOffset=0.0f;
     for (const auto& track:tracks.Records()) {
-        if (!track.name[0] || track.baseNumber!=base.number) continue;
+        if(base.nativeAddonFlags ? (!track.name[0] || track.baseNumber!=base.number) : !MatchesTrackDirection(track,base.number,reverse))continue;
         auto time=std::make_unique<TimeOfDayTrack>(nextOffset,&track);
         nextOffset+=50.0f;
         time->previous=timeRoot.previous;time->next=&timeRoot;
@@ -589,7 +650,8 @@ SelectableTrack::SelectableTrack(const TrackInfoResources& tracks,EditorMarkerRe
         ownedTimes.push_back(std::move(time));
     }
     timeMenuHeight=nextOffset;
-    SetTimeOfDay(0);
+    if(!SetTimeOfDay(0) && base.nativeAddonFlags && timeRoot.next!=&timeRoot)
+        currentTime=timeRoot.next;
     editorMarkerModelInitialize(&model,&models,FormattedKey("TRACK%d_MINI",base.number));
 }
 
@@ -605,7 +667,8 @@ SelectableTrack::~SelectableTrack()
 TimeOfDayTrack* SelectableTrack::GetTimeOfDay(std::int32_t value)
 {
     for (auto* time=timeRoot.next;time!=&timeRoot;time=time->next)
-        if (time->info->timeOfDay==value) return time;
+        if(time->info->timeOfDay==value &&
+            (!baseInfo->nativeAddonFlags || (((time->info->nativeAddonFlags&32u)!=0)==((direction&1)!=0))))return time;
     return nullptr;
 }
 
@@ -617,6 +680,18 @@ bool SelectableTrack::SetTimeOfDay(std::int32_t value)
 
 bool SelectableTrack::ScrollTimeOfDay(std::int32_t step)
 {
+    if(baseInfo->nativeAddonFlags) {
+        if(step!=1 && step!=-1)return false;
+        const auto previousDirection=direction;
+        for(int attempt=0;attempt<4;++attempt) {
+            direction=(direction+step+4)&3;
+            for(auto* time=timeRoot.next;time!=&timeRoot;time=time->next)
+                if(((time->info->nativeAddonFlags&32u)!=0)==((direction&1)!=0)) {
+                    currentTime=time;return direction!=previousDirection;
+                }
+        }
+        direction=previousDirection;return false;
+    }
     auto* original=currentTime;
     if (step==1) {
         currentTime=currentTime->next;
@@ -630,6 +705,12 @@ bool SelectableTrack::ScrollTimeOfDay(std::int32_t step)
 
 void SelectableTrack::DrawTimeOfDay(FlailerResources& resources,std::uint32_t screen,float offset)
 {
+    if(baseInfo->nativeAddonFlags) {
+        // Direction is selected by the existing vertical menu. The source
+        // PC course has one weather configuration, not two duplicate suns.
+        for(const auto key:TimeOfDayIcons)resources.SetObjectVisibility(screen,key,0);
+        resources.SetObjectVisibility(screen,0x724e34b0u,0);return;
+    }
     for (auto* time=timeRoot.next;time!=&timeRoot;time=time->next) {
         const auto index=time->info->timeOfDay;
         Require(index>=0 && static_cast<std::size_t>(index)<TimeOfDayIcons.size(),"Track time-of-day icon index exceeds the authored table");
@@ -854,8 +935,12 @@ SelectableTrack* SelectableTrackManager::FindTrack(const TrackInfoResources& res
 {
     const auto* descriptor=resources.Find(number);
     Require(descriptor,"Track selection refers to an absent authored track");
-    for (auto* track=first;track;track=track->next)
-        if (track->baseInfo->number==descriptor->baseNumber && track->direction==reverse) return track;
+    for(auto* track=first;track;track=track->next) {
+        if(track->baseInfo->number!=descriptor->baseNumber)continue;
+        if(!track->baseInfo->nativeAddonFlags){if(track->direction==reverse)return track;continue;}
+        for(const auto& time:track->ownedTimes)
+            if(((time->info->nativeAddonFlags&32u)!=0)==((reverse&1)!=0))return track;
+    }
     return nullptr;
 }
 
@@ -865,7 +950,14 @@ void SelectableTrackManager::SetCurrent(const TrackInfoResources& resources,
     current=FindTrack(resources,number,reverse);
     if (!current) current=first;
     Require(current,"Track selection has no authored entries");
-    if (!current->SetTimeOfDay(timeOfDay)) current->SetTimeOfDay(0);
+    if(current->baseInfo->nativeAddonFlags) {
+        Require(reverse>=0 && reverse<4,"Imported track direction exceeds its four source modes");
+        current->direction=reverse;
+    }
+    if(!current->SetTimeOfDay(timeOfDay) && !current->SetTimeOfDay(0) &&
+        current->baseInfo->nativeAddonFlags && current->timeRoot.next!=&current->timeRoot)
+        for(auto* time=current->timeRoot.next;time!=&current->timeRoot;time=time->next)
+            if(((time->info->nativeAddonFlags&32u)!=0)==((current->direction&1)!=0)){current->currentTime=time;break;}
 }
 
 bool SelectableTrackManager::ScrollSelectedTrack(std::int32_t step)
@@ -927,8 +1019,22 @@ void SelectableTrackManager::BuildList(const FrontendPlayerManager& frontend,
     for (std::int32_t direction=0;direction<2;++direction) {
         for (const auto& base:tracks.Records()) {
             if (!base.name[0] || base.baseNumber!=base.number)continue;
+            // One visible course, with independently authored forward/reverse
+            // scenarios behind its original vertical selection control.
+            if(base.nativeAddonFlags && direction)continue;
             auto status=GetTrackStatus(frontend,tracks,events,base.baseNumber,direction);
             const auto thumbnail=FormattedKey(direction ? "TN_TRACK%dR" : "TN_TRACK%d",base.baseNumber);
+            if(base.nativeAddonFlags && status!=1 && !resources.FindObject(screen,thumbnail,2)) {
+                auto* source=resources.FindObject(screen,FormattedKey("TN_TRACK%d",41),2);
+                Require(source,"Additional track thumbnail has no original style owner");
+                Require(static_cast<FlailerBitmapChunk&>(*source).texture || resources.FindTexture(static_cast<FlailerBitmapChunk&>(*source).textureKey),
+                    "Original track thumbnail metadata is absent for the additional track");
+                const auto width=resources.ScaledBitmapWidth(static_cast<FlailerBitmapChunk&>(*source));
+                const auto height=resources.ScaledBitmapHeight(static_cast<FlailerBitmapChunk&>(*source));
+                auto& image=resources.CloneNativeBitmap(screen,static_cast<const FlailerBitmapChunk&>(*source),thumbnail);
+                image.parentKey=0;image.ChangeTexture(thumbnail);
+                image.SetWidth(resources,width);image.SetHeight(resources,height);
+            }
             if (status==1) {
                 resources.SetObjectVisibility(screen,thumbnail,0);
                 continue;
@@ -946,16 +1052,146 @@ void SelectableTrackManager::BuildList(const FrontendPlayerManager& frontend,
 TrackTimeOfDayMenu::TrackTimeOfDayMenu(FlailerUiState& state,FlailerScreenList* list,std::uint32_t screen)
     : ui(&state),screens(list),screenKey(screen)
 {
+    if(ui->resources)if(const auto* object=ui->resources->FindObject(screenKey,hashString("MENUITEM_1"),1)) {
+        const auto& row=*static_cast<const FlailerTextChunk*>(object);
+        authoredRowX=row.topLeftX;authoredRowY=row.topLeftY;
+        authoredRowFormat=row.formatOptions;authoredRowCaptured=true;
+        for(std::size_t i=0;i<2;++i) {
+            const auto* arrow=ui->resources->FindObject(screenKey,i ? 0x20d73d01u:0xedf2e4eeu,2);
+            Require(arrow,"Track selection has no original vertical value arrows");
+            authoredDirectionArrowXY[i*2]=arrow->topLeftX;authoredDirectionArrowXY[i*2+1]=arrow->topLeftY;
+        }
+    }
+}
+
+TrackTimeOfDayMenu::~TrackTimeOfDayMenu()
+{
+    RestoreContinuationRow();
+    if(authoredRowCaptured && ui && ui->resources)
+        if(auto* object=ui->resources->FindObject(screenKey,hashString("MENUITEM_1"),1)) {
+            auto& row=*static_cast<FlailerTextChunk*>(object);row.SetTopLeftX(authoredRowX);
+            row.ClearFormatOptions(5);row.SetFormatOptions(static_cast<std::int32_t>(authoredRowFormat&5u));
+        }
+}
+
+void TrackTimeOfDayMenu::RestoreContinuationRow()
+{
+    if(importedLayoutActive && ui && ui->resources) {
+        if(auto* object=ui->resources->FindObject(screenKey,hashString("MENUITEM_1"),1)) {
+            auto& row=*static_cast<FlailerTextChunk*>(object);
+            row.SetTopLeftY(authoredRowY);
+        }
+        for(std::size_t i=0;i<2;++i)if(auto* arrow=ui->resources->FindObject(screenKey,i ? 0x20d73d01u:0xedf2e4eeu,2)) {
+            arrow->SetTopLeftX(authoredDirectionArrowXY[i*2]);arrow->SetTopLeftY(authoredDirectionArrowXY[i*2+1]);
+        }
+        importedLayoutActive=false;
+    }
+    if(authoredContinuationRow && ui && ui->resources)
+        if(auto* object=ui->resources->FindObject(screenKey,hashString("MENUITEM_2"),1)) {
+            auto& row=*static_cast<FlailerTextChunk*>(object);
+            row.CopyAttributesFrom(*authoredContinuationRow);
+            row.SetString(authoredContinuationRow->text);
+            if(authoredContinuationRow->languageId)row.SetLanguageID(authoredContinuationRow->languageId);
+        }
+    for(const auto& state:authoredContinuationMenus) {
+        state.item->flags=state.flags;
+        // Imported values select row1. Restoring row2's enabled state must
+        // not resurrect a highlight from the preceding weather selection.
+        state.item->ClearMenuItemState(2u);
+    }
+    authoredContinuationMenus.clear();authoredContinuationRow.reset();
 }
 
 std::int32_t TrackTimeOfDayMenu::SetSelectableTrack(SelectableTrack* track)
 {
     std::int32_t selected=-1;
-    if (track==current) return selected;
+    if(track==current && !track->baseInfo->nativeAddonFlags)return selected;
     Require(ui && ui->resources && track && track->currentTime,
         "Track time-of-day menu has no live resource or selection owner");
     current=track;
     auto& resources=*ui->resources;
+    RestoreContinuationRow();
+    auto* firstRow=static_cast<FlailerTextChunk*>(resources.FindObject(screenKey,hashString("MENUITEM_1"),1));
+    Require(firstRow && authoredRowCaptured,"Track mode row has no original layout owner");
+    firstRow->SetTopLeftX(authoredRowX);firstRow->ClearFormatOptions(5);
+    firstRow->SetFormatOptions(static_cast<std::int32_t>(authoredRowFormat&5u));
+    if(track->baseInfo->nativeAddonFlags) {
+        // Original PC direction refs692/693 and mirror ref691. These are
+        // course directions, independently localized from the PAL gear-
+        // reverse caption1D4C4 and the separately named R logo artwork.
+        constexpr const char* forwardLabels[]{"Forward","Avant","Vorw\xe4rts","Avanti","Hacia delante","Fram\xe5t"};
+        constexpr const char* reverseLabels[]{"Backward","Arri\xe8re","R\xfc" "ckw\xe4rts","Indietro","Hacia atr\xe1s","Bak\xe5t"};
+        constexpr const char* forwardMirrorLabels[]{"Forward Mirrored","Invers\xe9 avant","Vorw\xe4rts gespiegelt","Riflesso anteriore","Reflejado hacia delante","Spegelv\xe4nd fram\xe5t"};
+        constexpr const char* reverseMirrorLabels[]{"Backward Mirrored","Invers\xe9 arri\xe8re","R\xfc" "ckw\xe4rts gespiegelt","Riflesso posteriore","Reflejado hacia atr\xe1s","Spegelv\xe4nd bak\xe5t"};
+        const auto language=static_cast<std::size_t>(std::clamp(ui->language->currentLanguage,0,5));
+        auto* continuation=static_cast<FlailerTextChunk*>(resources.FindObject(screenKey,hashString("MENUITEM_2"),1));
+        Require(continuation,"Imported direction has no native continuation row");
+        authoredContinuationRow=std::make_unique<FlailerTextChunk>(*continuation);
+        authoredContinuationRow->text=authoredContinuationRow->ownedText.data();
+        authoredContinuationRow->strip=nullptr;
+        if(screens && screens->active) {
+            auto& root=screens->active->screenRoot;
+            for(auto* child=root.next;child!=&root;child=child->next)
+                if(child->menu)if(auto* item=child->menu->FindItem(hashString("MENUITEM_2"))) {
+                    authoredContinuationMenus.push_back({item,item->flags});
+                    item->ClearMenuItemState(1u);
+                }
+        }
+        for(const auto key:TimeOfDayIcons)resources.SetObjectVisibility(screenKey,key,0);
+        for(int row=1;row<=5;++row) {
+            const auto menuKey=FormattedKey("MENUITEM_%d",row);
+            resources.SetObjectVisibility(screenKey,menuKey,row==1?1:0);
+            resources.SetObjectVisibility(screenKey,FormattedKey("TOD_BACKING_%d",row),row==1?1:0);
+        }
+        const auto selectedKey=FormattedKey("MENUITEM_%d",1);
+        const auto* caption=(track->direction&2) ? ((track->direction&1) ? reverseMirrorLabels[language]:forwardMirrorLabels[language]):
+            ((track->direction&1) ? reverseLabels[language]:forwardLabels[language]);
+        // The source has four complete direction values. Keep its word order
+        // while fitting mirrored values to two native-font lines, rather than
+        // leaving an empty multi-row weather list around a single label.
+        std::string firstLine=caption,secondLine;
+        if(track->direction&2) {
+            float narrowest=std::numeric_limits<float>::infinity();
+            for(std::size_t split=0;split<std::strlen(caption);++split)if(caption[split]==' ') {
+                const std::string before(caption,split),after(caption+split+1);
+                auto measure=*firstRow;measure.languageId=0;measure.text=before.c_str();
+                const float widthBefore=resources.ScaledTextWidth(measure,ui->language);
+                measure.text=after.c_str();const float width=std::max(widthBefore,resources.ScaledTextWidth(measure,ui->language));
+                if(width<narrowest){narrowest=width;firstLine=before;secondLine=after;}
+            }
+        }
+        resources.SetLocalizedText(screenKey,selectedKey,firstLine.c_str());
+        resources.SetObjectVisibility(screenKey,0x724e34b0u,0);
+        if(screens) {
+            Require(screens->active,"Track direction has no active native menu");screens->active->SetActiveMenuItem(selectedKey);
+            auto& root=screens->active->screenRoot;
+            for(auto* child=root.next;child!=&root;child=child->next)if(child->menu)
+                if(auto* item=child->menu->FindItem(selectedKey))item->SetMenuItemState(2u);
+        }
+        const float lineHeight=resources.ScaledTextHeight(*firstRow);
+        // Reserve the same native two-line value field in every direction.
+        // Empty continuation text changes visibility, never its coordinates.
+        firstRow->SetTopLeftY(authoredRowY);
+        continuation->CopyAttributesFrom(*firstRow);
+        continuation->SetTopLeftY(authoredRowY+lineHeight);
+        resources.SetLocalizedText(screenKey,hashString("MENUITEM_2"),secondLine.c_str());
+        continuation->visible=secondLine.empty()?0:1;
+        auto* icon=resources.FindObject(screenKey,0x724e34b0u,2);
+        auto* up=static_cast<FlailerBitmapChunk*>(resources.FindObject(screenKey,0xedf2e4eeu,2));
+        auto* down=static_cast<FlailerBitmapChunk*>(resources.FindObject(screenKey,0x20d73d01u,2));
+        Require(icon && up && down,"Compact direction value lost its native icon/arrow owners");
+        auto padding=*firstRow;padding.text=" ";padding.languageId=0;
+        const float gap=resources.ScaledTextWidth(padding,ui->language);
+        Require(gap>0.0f,"Direction value has no native space padding");
+        // Arrows belong to the fixed first-row anchor, not the current
+        // caption's one/two-line extent or measured word widths.
+        const float top=authoredRowY+(lineHeight-
+            resources.ScaledBitmapHeight(*up)-gap-resources.ScaledBitmapHeight(*down))*.5f;
+        up->SetTopLeftX(icon->topLeftX);down->SetTopLeftX(icon->topLeftX);
+        up->SetTopLeftY(top);down->SetTopLeftY(top+resources.ScaledBitmapHeight(*up)+gap);
+        up->visible=1;down->visible=1;importedLayoutActive=true;
+        return 1;
+    }
     std::int32_t item=1;
     for (std::int32_t time=0;time<5;++time) {
         const bool available=track->GetTimeOfDay(time)!=nullptr;
@@ -996,9 +1232,14 @@ std::int32_t DataSelectTrackScreen::CalculateTrackNumberToLoad(const TrackInfoRe
 {
     // PAL includes record zero in its search; GetTrackInfo(0) is null. The
     // native catalogue stores one-based records and preserves authored holes.
-    for (const auto& track:tracks.Records())
-        if (!!track.name[0] && track.baseNumber==baseTrackNumber && track.timeOfDay==timeOfDay)
-            return track.number;
+    const TrackInfo* first=nullptr;
+    for(const auto& track:tracks.Records()) {
+        if(!MatchesTrackDirection(track,baseTrackNumber,direction))continue;
+        if(track.timeOfDay==timeOfDay)return track.number;
+        if(!first)first=&track;
+    }
+    const auto* base=tracks.Find(baseTrackNumber);
+    if(base && base->nativeAddonFlags)return first ? first->number:0;
     return baseTrackNumber;
 }
 
@@ -1044,10 +1285,25 @@ void SelectTrackScreen::StopLapSelector()
 bool IsTrackUnavailable(const FrontendPlayerManager& frontend,
     const TrackInfoResources& tracks,std::int32_t track,std::int32_t direction)
 {
-    (void)direction;
-    if (frontend.gameType!=5 && frontend.gameType!=7)return false;
     const auto* descriptor=tracks.Find(track);
     Require(descriptor,"Track availability query has no actual selected track");
+    if(descriptor->nativeAddonFlags) {
+        if(frontend.gameType<3 || frontend.gameType>7)return true;
+        const auto* base=tracks.Find(descriptor->baseNumber);
+        Require(base,"Addon track availability has no base course");
+        if((direction&1) && (base->nativeAddonFlags&2u))return true;
+        const bool needsPolice=frontend.copsEnabled || frontend.gameType==7;
+        const bool needsCircuit=frontend.gameType==5 || frontend.gameType==7;
+        for(const auto& variant:tracks.Records()) {
+            if(!MatchesTrackDirection(variant,base->number,direction))continue;
+            if(needsPolice && !(variant.nativeAddonFlags&4u))continue;
+            if(needsCircuit && variant.routeKind)continue;
+            return false;
+        }
+        return true;
+    }
+    if(direction && (descriptor->nativeAddonFlags&2u))return true;
+    if (frontend.gameType!=5 && frontend.gameType!=7)return false;
     return descriptor->routeKind!=0;
 }
 
@@ -1058,7 +1314,9 @@ void SelectTrackScreen::StartRace(const FrontendRaceSetupBindings& bindings)
     // Source copies all four selection words to the same FRED+154 record.
     frontend->trackSelection=data;
     auto& race=*bindings.parameters;
-    race.reverse=tracks->current->direction;
+    const bool imported=tracks->current->baseInfo->nativeAddonFlags!=0;
+    race.reverse=imported ? (tracks->current->direction&1):tracks->current->direction;
+    race.nativeImportedMirror=imported ? ((tracks->current->direction>>1)&1):0;
     race.pointToPoint=tracks->current->baseInfo->routeKind;
     const auto index=static_cast<std::uint32_t>(frontend->gameType)-3u;
     if (index<trackRaceSetups.size()) {
@@ -1119,13 +1377,14 @@ TrackSelectionStorage::TrackSelectionStorage(const TrackInfoResources& resources
         for (std::int32_t number:visibleBaseTracks) {
             const auto* base=resources.Find(number);
             Require(base && base->number==base->baseNumber,"Visible track is not an authored base track");
+            if(direction && (base->nativeAddonFlags&2u))continue;
             auto track=std::make_unique<SelectableTrack>();
             track->baseInfo=base;track->direction=direction;
             track->horizontalThumbnail=static_cast<float>(manager_.ownedTracks.size())*spacing;
             track->timeRoot.next=track->timeRoot.previous=&track->timeRoot;
             float timeOffset=0.0f;
             for (const auto& record:resources.Records()) {
-                if (!record.name[0] || record.baseNumber!=base->number) continue;
+                if(!MatchesTrackDirection(record,base->number,direction))continue;
                 auto time=std::make_unique<TimeOfDayTrack>(timeOffset,&record);
                 timeOffset+=50.0f;
                 time->previous=track->timeRoot.previous;time->next=&track->timeRoot;
@@ -1135,6 +1394,7 @@ TrackSelectionStorage::TrackSelectionStorage(const TrackInfoResources& resources
             }
             track->timeMenuHeight=timeOffset;
             track->thumbnailKey=FormattedKey(direction ? "TN_TRACK%dR" : "TN_TRACK%d",base->number);
+            if(!track->currentTime && base->nativeAddonFlags)continue;
             Require(track->currentTime,"Visible track has no authored time of day");
             track->previous=manager_.last;
             if (manager_.last) manager_.last->next=track.get();

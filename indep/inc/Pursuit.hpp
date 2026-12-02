@@ -44,6 +44,7 @@ typedef struct PursuitRoadBlockSite {
     uint32_t authoredOption6C;
     int32_t initiallyActive;
     char name[17];
+    const struct TrackSourceMarker* sourceMarker;
 } PursuitRoadBlockSite;
 
 typedef struct PursuitRoadBlock {
@@ -72,6 +73,7 @@ typedef struct PursuitSpeedTrapSite {
     float position[2];
     int32_t authoredFlagFirst;
     int32_t authoredFlagSecond;
+    const struct TrackSourceMarker* sourceMarker;
 } PursuitSpeedTrapSite;
 
 /* This is the same bidirectional entry/trap owner formerly declared in
@@ -548,14 +550,24 @@ WorldServicesResult pursuitGroupRoadBlockSpacing(const PursuitCollisionGroup* gr
 WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,PursuitRoadBlock* block,
     PursuitCollisionGroup* group,int32_t* carCount);
 WorldServicesResult pursuitManagerLoadRoadBlockSites(PursuitManager* manager,const uint8_t* track,size_t size,
-    const CarRecoveryPointRegistry* road,TerrainTopology* terrain);
+    const CarRecoveryPointRegistry* road,TerrainTopology* terrain,const struct TrackScenarioCatalog* sourceCourse=nullptr);
 WorldServicesResult pursuitManagerInitializeRoadBlocks(PursuitManager* manager,
     const CarRecoveryPointRegistry* road,TerrainTopology* terrain);
 WorldServicesResult pursuitManagerDisposeRoadBlockSites(PursuitManager* manager);
 PursuitRoadBlock* pursuitManagerRoadBlockBySite(const PursuitManager* manager,int32_t authoredIndex);
+// Imported finite-floor adaptation; immutable catalogue inputs, not another
+// recovery pose or snapshot owner. False means no grounded connected span.
+bool pursuitManagerRoadBlockWidthInputs(const PursuitManager* manager,int32_t authoredIndex,float widths[2]);
 WorldServicesResult pursuitPositionClear(const World* world,const float position[2],int32_t* clear);
 WorldServicesResult trackGraphFindRoadBlock(const TrackGraph* graph,PursuitManager* manager,
     Car* car,float minimumDistance,float maximumDistance,int32_t forward,PursuitRoadBlock** result);
+// PC source sites retain full native table indices, independently of the
+// six-bit annotation slots in a console RecoveryPose.
+WorldServicesResult trackGraphResetSourcePoliceSites(TrackGraph* graph);
+WorldServicesResult trackGraphBindSourcePoliceSite(TrackGraph* graph,
+    const CarRecoverySelection* road,int32_t siteIndex,int32_t roadBlock);
+WorldServicesResult pursuitManagerBindSourceTrackGraph(PursuitManager* manager,
+    TrackGraph* graph,const CarRecoveryPointRegistry* road);
 WorldServicesResult pursuitManagerFindCopsForRoadBlock(PursuitManager* manager,
     PursuitCollisionEntry* output[2],int32_t requested,int32_t* count);
 WorldServicesResult pursuitManagerRequestBlock(PursuitManager* manager,PursuitCollisionGroup* group,
@@ -638,6 +650,8 @@ struct PursuitConstructionBindings {
     const uint8_t* trackBytes{};
     size_t trackSize{};
     WorldObjectRegistry* objects{};
+    const TrackScenarioCatalog* sourceCourse{};
+    const NativeTrackWorldFrame* trackWorldFrame{};
 };
 PursuitCollisionEntry* PursuitCreateCop(PursuitManager& manager,RaceDriverInfo* driver,bool playerCop);
 void PursuitConstructOwnedCop(PursuitManager& manager,PursuitCollisionEntry& entry,

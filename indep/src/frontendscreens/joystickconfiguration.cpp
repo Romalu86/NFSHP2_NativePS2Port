@@ -246,13 +246,28 @@ void JoystickConfigScreen::DrawScreen()
     if(!joystickIsPluggedIn(&Input(s_),port_))return;
     const auto device=s_.pcHost?s_.pcHost->GamepadPromptDevice(port_):platform::NativePromptDevice::Original;
     const auto print=[&](std::uint32_t key,std::uint32_t character) {
+        if(device==platform::NativePromptDevice::Original) {
+            if(auto* label=static_cast<FlailerTextChunk*>(resources.FindObject(screen_,key,1)))label->nativeActionLabels={};
+            resources.Printf(screen_,key,"%c",static_cast<int>(character));return;
+        }
         if(auto* label=static_cast<FlailerTextChunk*>(resources.FindObject(screen_,key,1));
             label && (!label->nativePhysicalButtonLabel || label->nativePhysicalButtonDevice!=device)) {
             label->nativePhysicalButtonLabel=true;
             label->nativePhysicalButtonDevice=device;
             label->DeleteFlailerStrip();
         }
-        resources.Printf(screen_,key,"%c",static_cast<int>(character));
+        const auto* settings=s_.pcHost?s_.pcHost->PcSettings():nullptr;
+        const auto prompt=settings?platform::NativePhysicalButtonPromptText(settings->input,port_,character,device):
+            std::string(1,static_cast<char>(character));
+        if(settings)if(auto* label=static_cast<FlailerTextChunk*>(resources.FindObject(screen_,key,1))) {
+            const auto font=hashString("FONT_A");
+            if(label->fontKey!=font){label->fontKey=font;label->DeleteFlailerStrip();}
+        }
+        if(auto* label=static_cast<FlailerTextChunk*>(resources.FindObject(screen_,key,1))) {
+            if(label->nativeActionLabels[0]!=prompt || label->nativePromptColumns!=1)label->DeleteFlailerStrip();
+            label->nativeActionLabels[0]=prompt;label->nativePromptColumns=1;
+        }
+        resources.SetLocalizedText(screen_,key,prompt.empty()?"":"\x9a");
     };
     const auto secondary=[&](std::uint32_t key,std::uint32_t label,std::uint32_t character) {
         resources.SetObjectVisibility(screen_,key,character?1:0);

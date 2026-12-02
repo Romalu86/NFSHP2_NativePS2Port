@@ -93,8 +93,32 @@ void carMovementRefreshRecoveryPose(CarMovement* movement)
     const CarRecoveryPointRegistry* registry = movement->bindings.recoveryPoints;
     if (!driver || driver->profile == 0) return;
     if (!registry) { movement->result = CAR_MOVEMENT_MISSING_RECOVERY_DATA; return; }
+    // PC recovery points can be sparse and can cross another road layer.
+    // This caller owns a complete VehicleState position, unlike public XY
+    // queries. Use its source metric/full scan; retain the native flag word.
+    uint32_t searchFlags=34u;
+    if(registry->route && (registry->route->sourceRoadFlags&2u))searchFlags|=CAR_RECOVERY_USE_ELEVATION;
     const float* position = movement->bindings.state->position;
-    if (driver->recoveryPose) {
+    bool sourceGroundOwner=false;
+    const auto* route=registry->route;
+    if(route && (route->sourceRoadFlags&2u) && route->nativePreparedPaths && route->nativePreparedInputVersion>=52u &&
+       (driver->profile==CAR_DRIVER_REAL || driver->profile==CAR_DRIVER_COP)) {
+        const CarRecoveryGroup* group=nullptr;
+        if(driver->recoveryPose) {
+            for(size_t index=0;index<registry->groupCount;++index)
+                if(registry->groups[index].id==driver->recoveryPose->groupId){group=&registry->groups[index];break;}
+            if(!group){movement->result=CAR_MOVEMENT_INVALID_BINDING;return;}
+        }
+        const auto* pose=driver->recoveryPose;
+        auto* terrain=movement->bindings.environment?movement->bindings.environment->contact.terrain:nullptr;
+        sourceGroundOwner=trackSourceGroundRoad(route,registry,position,terrain,&group,&pose)!=0;
+        // The heli's native workstation and the tracked input must borrow
+        // the same real physical road as this car, including banked decks.
+        // Only its existing recovery pose is published; no flight state or
+        // new route cache is introduced here.
+        if(sourceGroundOwner)driver->recoveryPose=pose;
+    }
+    if (!sourceGroundOwner && driver->recoveryPose) {
         const CarRecoveryGroup* group = NULL;
         for (size_t index = 0; index < registry->groupCount; ++index)
             if (registry->groups[index].id == driver->recoveryPose->groupId) {
@@ -103,7 +127,7 @@ void carMovementRefreshRecoveryPose(CarMovement* movement)
             }
         if (!group) { movement->result = CAR_MOVEMENT_INVALID_BINDING; return; }
         driver->recoveryPose = carRecoveryFindInGroup(registry, group, position, 24.0f,
-                                                      movement->routeLocation.distance, 34u);
+                                                      movement->routeLocation.distance, searchFlags);
         const CarRecoveryPose* pose = driver->recoveryPose;
         if (pose) {
             const float x = position[0] - pose->position[0];
@@ -115,9 +139,9 @@ void carMovementRefreshRecoveryPose(CarMovement* movement)
             if (5.0f < outside) driver->recoveryPose = NULL;
         }
     }
-    if (!driver->recoveryPose) {
+    if (!sourceGroundOwner && !driver->recoveryPose) {
         CarRecoverySelection selection;
-        if (carRecoverySelectPose(&selection, registry, position, 0, 34u, movement->routeLocation.distance))
+        if (carRecoverySelectPose(&selection, registry, position, 0, searchFlags, movement->routeLocation.distance))
             driver->recoveryPose = selection.pose;
     }
     driver->recoveryDelay = 0.10000000149011612f;

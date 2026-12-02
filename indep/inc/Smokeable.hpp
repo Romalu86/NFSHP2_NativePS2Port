@@ -32,6 +32,16 @@ typedef struct CollisionObjectEffectGroup {
 
 /* Decoded final-game resources are borrowed. Geometry has already been
  * recentered with centerOfMass. Fragments refer to actual resource records. */
+struct CollisionSourceAudioDefinition {
+    const char* bankName;
+    int32_t materialCode;
+    uint32_t eventCount;
+    int32_t events[4];
+    int32_t cutoff,falloffRadius,maximum;
+    float gain;
+    uint32_t flags;
+};
+
 struct CollisionBreakableDefinition {
     const char* name;
     const RigidBodyInfo* body;
@@ -52,6 +62,8 @@ struct CollisionBreakableDefinition {
     const uint32_t* movingEffectGroups;
     size_t movingEffectGroupCount;
     int32_t retainWhenDistant;
+    // Optional PCM1 descriptor, owned by this same immutable resource catalogue.
+    const CollisionSourceAudioDefinition* sourceAudio;
 };
 
 typedef struct CollisionPlacedObject {
@@ -62,6 +74,16 @@ typedef struct CollisionPlacedObject {
     // The separate StaticCollisionBody orientation belongs to this placement,
     // not to its render input or a writable global identity shared by bodies.
     float staticOrientation[16];
+    /* Explicit imported PCT1 placement: the source rigid hull rotates with
+     * its render frame and its recentered geometry uses the same world COM
+     * as subsequent native dynamic promotion. Retail VirginSmokeable keeps
+     * its original identity orientation and render-origin position. */
+    float staticPosition[4];
+    float staticMinimumZ,staticMaximumZ;
+    int32_t sourcePlacementOrientation;
+    // Optional source PGP1: unresolved original ground projection keeps
+    // its marker model visible, without a physical activation owner.
+    int32_t sourceGroundPending;
     float minimum[2];
     float maximum[2];
     uint32_t modelKey;
@@ -213,6 +235,7 @@ CollisionSystemResult collisionSmokeableDelete(CollisionSystem* system, int16_t 
 void collisionBreakablePrepare(CollisionBreakable* object);
 int32_t collisionBreakableRestClass(const CollisionBreakable* object);
 void collisionBreakableWake(CollisionBreakable* object);
+void collisionBreakableActivateFromEnergy(CollisionBreakable* object,const RigidBody* other);
 void collisionBreakableSleep(CollisionBreakable* object);
 void collisionBreakableStartActivationEffects(CollisionBreakable* object);
 float collisionBreakableImpulseFraction(CollisionBreakable* object, const float impulse[4], const float lever[4]);

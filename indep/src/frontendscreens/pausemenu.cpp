@@ -715,7 +715,7 @@ void PauseRaceObjective::HandleEvent(ScreenMessage message,ScreenCallbackData& d
             if (joystickIsPluggedIn(&input,0))pauseObjectiveButtonChar=joystickGetButtonChar(&input,0,126);
             const auto* format=FigureOutRaceObjective(services_,0);
             Require(format,"Pause objective has no source text");
-            const auto text=FormatLocalizedButtonText(format,pauseObjectiveButtonChar,512);
+            const auto text=FormatRaceControlHints(services_,screen_,0xAEFE36D8u,format,pauseObjectiveButtonChar);
             ui.render->RenderTextIntoRectangle(*ui.resources,screen_,0xAEFE36D8u,0xCCCF9A75u,text.c_str(),1.0f);
         } else {
             const auto* first=FigureOutRaceObjective(services_,0);const auto* second=FigureOutRaceObjective(services_,1);
@@ -1082,7 +1082,7 @@ public:
             auto& input=PauseInput(services_);auto& ui=PauseUi(services_);
             if (joystickIsPluggedIn(&input,0))buttonChar_=joystickGetButtonChar(&input,0,126);
             const auto* format=Instruction(page_);Require(format && ui.render,"Pause control page has no source text/render owner");
-            const auto text=FormatLocalizedButtonText(format,buttonChar_,512);
+            const auto text=FormatRaceControlHints(services_,screen_,0xAEFE36D8u,format,buttonChar_);
             ui.render->RenderTextIntoRectangle(*ui.resources,screen_,0xAEFE36D8u,0xCCCF9A75u,text.c_str(),1.0f);
             ui.resources->SetObjectVisibility(screen_,0xAF6F1CDCu,1);ui.resources->SetObjectVisibility(screen_,0x0019DE3Eu,1);
         }

@@ -82,7 +82,7 @@ using FrontendRaceRuntimeSettings=::RaceRuntimeSettings;
 
 struct FrontendCarAvailability {
     std::int32_t status{};
-    std::array<std::uint8_t,10> skinNumbers{};
+    std::array<std::uint8_t,16> skinNumbers{};
     std::int32_t skinCount{};
     std::int32_t allowDashboardTextures{};
 };
@@ -134,7 +134,7 @@ struct FrontendMusicSettings {
 struct FrontendPlayerInfo {
     const CarInfoResource* cars{};
     const LanguageManager* language{};
-    std::array<FrontendCarAvailability,CarInfoResource::NativeCarCapacity> availability{};
+    std::vector<FrontendCarAvailability> availability=std::vector<FrontendCarAvailability>(CarInfoResource::CarCount);
     std::array<FrontendRideInfo,11> selectedRides{};
     PlayerSettings settings{};
     // Final FrontendPlayerInfo+6CC, accumulated profile points.
@@ -242,8 +242,13 @@ struct FrontendPlayerManager {
     std::array<std::int32_t,2> joystickConfigurations{{0,0}};
     void SetupRaceParametersAfterRaceSetup(const FrontendRaceSetupBindings& bindings);
     void InitWithDefaults(const FrontendRaceSetupBindings& bindings);
-    using NativeProfileImage=std::array<std::uint8_t,
-        GAME_SAVE_SIZE+(std::tuple_size_v<decltype(recordPlayerNames)>+2)*(PLAYER_NAME_CAPACITY-12)>;
+    static constexpr std::size_t LegacyExtendedProfileSize=
+        GAME_SAVE_SIZE+(std::tuple_size_v<decltype(recordPlayerNames)>+2)*(PLAYER_NAME_CAPACITY-12);
+    // The bounded native catalogue has127 scenario IDs. Keep transfer images
+    // on the heap when optional course records extend the original16 banks.
+    static constexpr std::size_t LegacyCourseProfileSize=LegacyExtendedProfileSize+127u*(4u+500u*8u)+16u;
+    static constexpr std::size_t NativeProfileCapacity=LegacyExtendedProfileSize+254u*(8u+500u*8u)+16u;
+    using NativeProfileImage=std::vector<std::uint8_t>;
     NativeProfileImage SerializeNativeProfile() const;
     bool DeserializeNativeProfile(const void* data,std::size_t bytes,std::string& error);
     // PC persistence stores named UTF-8 JSON. Legacy NFRED57 images are
@@ -319,8 +324,10 @@ struct FrontendPlayerManager;
 // TrackInfo is borrowed from the same mutable GLOBALB resource as the UI.
 class HighScoreTable final {
 public:
+    static constexpr std::size_t CourseCapacity=127;
     static constexpr std::size_t TotalRecordCount=7200;
     static constexpr std::size_t LapRecordCount=800;
+    static constexpr std::size_t MirrorCourseOffset=CourseCapacity;
     HighScoreTable(TrackInfoResources& tracks,const FrontendPlayerManager& frontend);
     HighScoreTable(const HighScoreTable&)=delete;
     HighScoreTable& operator=(const HighScoreTable&)=delete;
@@ -332,13 +339,23 @@ public:
         std::int32_t reverse,std::int32_t laps) const;
     RaceProfileTimes& LapView() noexcept { return lapView_; }
     const RaceProfileTimes& LapView() const noexcept { return lapView_; }
-    std::array<RaceProfileBestTime,TotalRecordCount>& TotalRecords() noexcept { return total_; }
-    const std::array<RaceProfileBestTime,TotalRecordCount>& TotalRecords() const noexcept { return total_; }
-    std::array<RaceProfileBestTime,LapRecordCount>& LapRecords() noexcept { return lap_; }
+    std::vector<RaceProfileBestTime>& TotalRecords() noexcept { return total_; }
+    const std::vector<RaceProfileBestTime>& TotalRecords() const noexcept { return total_; }
+    std::vector<RaceProfileBestTime>& LapRecords() noexcept { return lap_; }
+    struct AdditionalCourseRecords {
+        std::uint32_t baseNumber{};
+        std::uint32_t mirror{}; // Explicit PC record namespace; ordinary v1–4 remains0.
+        std::array<RaceProfileBestTime,450> total{};
+        std::array<RaceProfileBestTime,50> lap{};
+    };
+    std::vector<AdditionalCourseRecords> ExportAdditionalRecords() const;
+    void ImportAdditionalRecords(std::vector<AdditionalCourseRecords> records);
+    void ImportLegacyAdditionalRecords();
 private:
     TrackInfoResources& tracks_;
-    std::array<RaceProfileBestTime,TotalRecordCount> total_{};
-    std::array<RaceProfileBestTime,LapRecordCount> lap_{};
+    std::vector<RaceProfileBestTime> total_=std::vector<RaceProfileBestTime>(TotalRecordCount);
+    std::vector<RaceProfileBestTime> lap_=std::vector<RaceProfileBestTime>(LapRecordCount);
+    std::vector<AdditionalCourseRecords> retainedAdditionalRecords_;
     RaceProfileTimes lapView_{};
 };
 
@@ -459,6 +476,7 @@ class FlailerHighlightAnimation;
 class FlailerAnimationGroup;
 class FlailerAlphaAnimation;
 struct FlailerTextChunk;
+struct FlailerMenuItem;
 
 // The catalogue is decoded from final GLOBALB chunk 34201. Record numbers
 // include authored holes. This owner is separate from the loaded track world.
@@ -550,7 +568,18 @@ struct TrackTimeOfDayMenu {
     FlailerScreenList* screens{};
     std::uint32_t screenKey{};
     SelectableTrack* current{};
+    float authoredRowX{};
+    float authoredRowY{};
+    std::uint32_t authoredRowFormat{};
+    bool authoredRowCaptured{};
+    std::array<float,4> authoredDirectionArrowXY{};
+    bool importedLayoutActive{};
+    std::unique_ptr<FlailerTextChunk> authoredContinuationRow;
+    struct ContinuationMenuState {FlailerMenuItem* item{};std::uint32_t flags{};};
+    std::vector<ContinuationMenuState> authoredContinuationMenus;
     TrackTimeOfDayMenu(FlailerUiState& state,FlailerScreenList* list,std::uint32_t screen);
+    ~TrackTimeOfDayMenu();
+    void RestoreContinuationRow();
     std::int32_t SetSelectableTrack(SelectableTrack* track);
 };
 
@@ -725,6 +754,7 @@ struct CarSelector {
     void UpdateThumbnails();
     void HideThumbnailsForHelp();
     void UpdateInfoBarAtTop();
+    void UpdateVehicleCategory(std::int32_t direction=0);
     void SetLogo();
     void UpdateFadeGroups();
     void UpdateNebula();

@@ -15,6 +15,19 @@ static inline void wheelCopyFour(float output[4], const float input[4])
 #include <math.h>
 #include <string.h>
 
+// PC contacts borrow the body-centre source occurrence. Off-body wheel and
+// trail samples must not advance the vehicle's current/previous/next window.
+static float wheelContactElevation(TerrainSurface* terrain,const float point[4],
+    int32_t* materialIndex,float normal[4],bool* found)
+{
+    const auto* topology=terrain->topology;
+    if(topology->nativePreparedInputVersion>=54u && topology->importedBoundaryOrderCount &&
+       terrain->importedBoundaryOrdinal>=0 &&
+       static_cast<size_t>(terrain->importedBoundaryOrdinal)<topology->importedBoundaryOrderCount)
+        return terrainSurfaceElevationInWindow(terrain,point,materialIndex,normal,found);
+    return terrainSurfaceElevation(terrain,point,materialIndex,normal,found);
+}
+
 void wheelRestoreState(Wheel* wheel, const WheelState* state)
 {
     wheel->motion = *state;
@@ -301,7 +314,7 @@ void vehicleStateInitializeWheelContact(VehicleState* state, Wheel* wheel,
     wheel->velocity[2] = relative[0] * angular[1] - relative[1] * angular[0] + state->velocity[2];
     wheel->velocity[3] = relative[3] + state->velocity[3];
 
-    const float height = terrainSurfaceElevation(terrain, wheel->worldTransform + 12,
+    const float height = wheelContactElevation(terrain, wheel->worldTransform + 12,
                                                   &wheel->materialIndex, wheel->contactNormal, NULL);
     vehicleStateSetWheelContact(state, index, 1);
     vehicleStateSetWheelMaterial(state, index, wheel->materialIndex);
@@ -385,8 +398,8 @@ void wheelEffectsUpdate(const Wheel* wheel, const WheelContactContext* contact,
         first[axis] = wheel->worldTransform[12 + axis] + perpendicular[axis];
         second[axis] = wheel->worldTransform[12 + axis] - perpendicular[axis];
     }
-    const float firstHeight = terrainSurfaceElevation(contact->terrain, first, NULL, NULL, NULL);
-    const float secondHeight = terrainSurfaceElevation(contact->terrain, second, NULL, NULL, NULL);
+    const float firstHeight = wheelContactElevation(contact->terrain, first, NULL, NULL, NULL);
+    const float secondHeight = wheelContactElevation(contact->terrain, second, NULL, NULL, NULL);
     const float firstHalf = firstHeight * 0.5f, secondHalf = secondHeight * 0.5f;
     perpendicular[2] = firstHalf - secondHalf;
     float position[4] = {wheel->worldTransform[12], wheel->worldTransform[13],
@@ -512,7 +525,7 @@ float wheelQueryGroundDisplacement(Wheel* wheel, const WheelContactContext* cont
                                     float normal[4], int32_t* materialIndex,
                                     const float worldPoint[4], const float bodyOrientation[16])
 {
-    const float height = terrainSurfaceElevation(context->terrain, worldPoint, materialIndex, normal, NULL);
+    const float height = wheelContactElevation(context->terrain, worldPoint, materialIndex, normal, NULL);
     float surfacePoint[4] = {worldPoint[0], worldPoint[1], height, 0};
     const float displacement = terrainMaterialDisplacement(context->materials + *materialIndex, surfacePoint);
     wheel->surfaceOffset = displacement;

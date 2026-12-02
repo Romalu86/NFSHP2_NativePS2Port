@@ -213,7 +213,6 @@
     <ClCompile Include="..\bsound\src\bDriverPS2.cpp"><Filter>bsound\src</Filter></ClCompile>
     <ClCompile Include="..\src\logitechwheel.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="..\indep\src\clans.cpp"><Filter>indep\src</Filter></ClCompile>
-    <ClCompile Include="..\src\texturee.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="..\src\memorycard.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="..\src\dbfiles.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="..\indep\src\frontendscreens\memcardscreens.cpp"><Filter>indep\src\frontendscreens</Filter></ClCompile>

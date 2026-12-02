@@ -1,8 +1,82 @@
 #if defined(HP2_NATIVE_CONFIGURATOR_IMPLEMENTATION)
+// Native launcher file operations run on a worker; only the dialog thread
+// owns controls. Cancellation joins the worker before state is destroyed.
+class NativeFileProgress final {
+public:
+    using Operation=std::function<void(const NativeInstallCallback&)>;
+    NativeFileProgress(HWND owner,const wchar_t* title,Operation operation)
+        :owner_(owner),title_(title),operation_(std::move(operation)){}
+    bool Run() {
+        INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_PROGRESS_CLASS};
+        Require(InitCommonControlsEx(&controls)!=FALSE,"Could not initialize installation progress");
+        const auto result=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_NFSHP2_PROGRESS),owner_,Procedure,reinterpret_cast<LPARAM>(this));
+        if(worker_.joinable())worker_.join();
+        Require(result!=-1,"Could not show installation progress");
+        if(error_ && !cancel_.load())std::rethrow_exception(error_);
+        return result==IDOK;
+    }
+private:
+    static INT_PTR CALLBACK Procedure(HWND window,UINT message,WPARAM first,LPARAM second) {
+        auto* self=reinterpret_cast<NativeFileProgress*>(GetWindowLongPtrW(window,DWLP_USER));
+        if(message==WM_INITDIALOG) {
+            self=reinterpret_cast<NativeFileProgress*>(second);SetWindowLongPtrW(window,DWLP_USER,second);
+            SetWindowTextW(window,self->title_);SendDlgItemMessageW(window,IDC_NFSHP2_PROGRESS,PBM_SETRANGE32,0,1000);
+            try {self->worker_=std::thread([self] {
+                try {self->operation_([self](const NativeInstallProgress& progress) {
+                    {std::lock_guard<std::mutex> lock(self->mutex_);self->progress_=progress;}
+                    return !self->cancel_.load();
+                });}catch(...) {self->error_=std::current_exception();}
+                self->done_.store(true,std::memory_order_release);
+            });SetTimer(window,1,50,nullptr);}catch(...) {self->error_=std::current_exception();EndDialog(window,IDCANCEL);}
+            return TRUE;
+        }
+        if(!self)return FALSE;
+        if(message==WM_CLOSE || (message==WM_COMMAND && LOWORD(first)==IDCANCEL)) {
+            self->cancel_.store(true);EnableWindow(GetDlgItem(window,IDCANCEL),FALSE);
+            SetDlgItemTextW(window,IDC_NFSHP2_DATA_NOTICE,L"Finishing the current file operation...");return TRUE;
+        }
+        if(message==WM_TIMER) {
+            NativeInstallProgress progress;{std::lock_guard<std::mutex> lock(self->mutex_);progress=self->progress_;}
+            SetDlgItemTextW(window,IDC_NFSHP2_DATA_STATUS,NativeWideText(progress.filename).c_str());
+            const auto value=progress.total?static_cast<int>((static_cast<long double>(progress.completed)*1000)/progress.total):0;
+            SendDlgItemMessageW(window,IDC_NFSHP2_PROGRESS,PBM_SETPOS,value,0);
+            const auto label=std::to_wstring(progress.file)+L" / "+std::to_wstring(progress.files)+L" files   "+std::to_wstring(progress.completed/(1024*1024))+L" / "+std::to_wstring(progress.total/(1024*1024))+L" MiB";
+            if(!self->cancel_.load())SetDlgItemTextW(window,IDC_NFSHP2_DATA_NOTICE,label.c_str());
+            if(self->done_.load(std::memory_order_acquire)) {self->worker_.join();KillTimer(window,1);EndDialog(window,self->error_?IDCANCEL:IDOK);}
+            return TRUE;
+        }
+        return FALSE;
+    }
+    HWND owner_{};const wchar_t* title_;Operation operation_;std::thread worker_;std::mutex mutex_;
+    NativeInstallProgress progress_;std::exception_ptr error_;std::atomic<bool> done_{},cancel_{};
+};
+std::filesystem::path PickNativeGameData(HWND,int);
+void NativeChangeAddon(HWND owner,const std::string& id) {
+    const auto root=nativeExecutablePath().parent_path();
+    const auto installed=installedNativeAddons(root);
+    const bool enabled=std::any_of(installed.begin(),installed.end(),[&](const auto& entry){return entry.id==id;});
+    NativeFileProgress operation(owner,enabled?L"NFSHP2 - Disable addon":L"NFSHP2 - Enable addon",[&](const NativeInstallCallback& callback) {
+        if(enabled)disableNativeAddon(root,id,callback);
+        else {
+            const auto available=availableNativeAddons(root);
+            const auto package=std::find_if(available.begin(),available.end(),[&](const auto& entry){return entry.id==id;});
+            Require(package!=available.end(),"Addon distribution is missing: "+id);
+            enableNativeAddon(root,*package,callback);
+        }
+    });(void)operation.Run();
+}
+bool NativeAddonEnabled(const std::string& id) {
+    const auto entries=installedNativeAddons(nativeExecutablePath().parent_path());
+    return std::any_of(entries.begin(),entries.end(),[&](const auto& entry){return entry.id==id;});
+}
+
 // Native Windows launcher, included at the existing platform boundary.
 // Included by the native Windows platform owner, inside namespace hp2.
 // All controls edit the same NativePcSettings serialized by Config.cpp.
 class NativeConfigurator final {
+#ifdef HP2_PLATFORM_REGRESSION
+    friend struct NativePlatformRegression;
+#endif
 public:
     NativeConfigurator(NativePcSettings& settings,const NativeProcessLaunch& launch,std::filesystem::path file)
         :settings_(settings),draft_(settings),launch_(launch),file_(std::move(file)){}
@@ -64,11 +138,9 @@ public:
 private:
     enum Id:int {
         Tab=100,Monitor,Adapter,Resolution,Fullscreen,SkipMovies,
-        Filter,Antialiasing,Anisotropy,DrawDistance,MirrorDistance,OriginalGraphics,
-        RenderScale,AspectRatio,Scaling,Detail,Reflections,Brightness,Contrast,Gamma,
         Debug,Unlock,RacerNitro,TrafficVehicles,DisableCatchUp,CockpitView,
         RestoreCutTraffic,RandomNfsOpponents,StrongerOpponents,RestoredCarContent,OpenProfile,
-        Status,Save,Defaults
+        PcVehicleContent,RemoveInstallation,Status,Save,Defaults,PcTrackContent
     };
     static constexpr DWORD WindowStyle=NativeFixedWindowStyle|WS_CLIPCHILDREN|WS_CLIPSIBLINGS;
     int Scale(int value) const {return MulDiv(value,dpi_,96);}
@@ -101,11 +173,6 @@ private:
     {Control(page,L"BUTTON",text,WS_TABSTOP|BS_PUSHBUTTON,x,y,width,height,id);}
     void CheckBox(int page,int id,const wchar_t* text,int x,int y,int width)
     {Control(page,L"BUTTON",text,WS_TABSTOP|BS_AUTOCHECKBOX,x,y,width,24,id);}
-    void Edit(int page,int id,int x,int y,int width)
-    {
-        const auto child=Control(page,L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,x,y,width,25,id);
-        SendMessageW(child,EM_SETLIMITTEXT,64,0);
-    }
     void SetText(int id,const std::wstring& value) const {SetDlgItemTextW(window_,id,value.c_str());}
     std::wstring Text(int id) const
     {
@@ -121,45 +188,17 @@ private:
     int Selected(int id) const {return static_cast<int>(SendDlgItemMessageW(window_,id,CB_GETCURSEL,0,0));}
     void AddCombo(int id,const std::wstring& value) const {SendDlgItemMessageW(window_,id,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(value.c_str()));}
     void StatusText(const std::wstring& value) const {SetText(Status,value);}
-    static std::wstring Number(double value)
-    {
-        std::wostringstream stream;stream.imbue(std::locale::classic());stream.precision(4);stream<<value;return stream.str();
-    }
-    static std::wstring DistanceNumber(float value)
-    {
-        std::wostringstream stream;stream.imbue(std::locale::classic());
-        stream.precision(std::numeric_limits<float>::max_digits10);stream<<value;return stream.str();
-    }
-    static std::wstring AspectLabel(std::pair<int,int> ratio)
-    {
-        if(!ratio.first)return L"Automatic";
-        return std::to_wstring(ratio.first)+L":"+std::to_wstring(ratio.second);
-    }
-    double Numeric(int id,const char* name,double minimum,double maximum) const
-    {
-        auto value=Text(id);std::replace(value.begin(),value.end(),L',',L'.');
-        std::wistringstream stream(value);stream.imbue(std::locale::classic());double number{};wchar_t extra{};
-        if(!(stream>>number) || stream>>extra || !std::isfinite(number) || number<minimum || number>maximum)
-            throw std::invalid_argument(std::string(name)+" must be between "+std::to_string(minimum)+" and "+std::to_string(maximum));
-        return number;
-    }
-    int WholeNumber(int id,const char* name,int minimum,int maximum) const
-    {
-        const auto number=Numeric(id,name,minimum,maximum);
-        if(std::floor(number)!=number)throw std::invalid_argument(std::string(name)+" must be a whole number");
-        return static_cast<int>(number);
-    }
     void CreateControls()
     {
         auto* title=Control(-1,L"STATIC",L"Need for Speed Hot Pursuit 2",SS_LEFT|SS_NOPREFIX,22,20,750,30);
         SendMessageW(title,WM_SETFONT,reinterpret_cast<WPARAM>(headingFont_),TRUE);
         auto* tabs=Control(-1,WC_TABCONTROLW,L"",WS_TABSTOP,18,67,764,417,Tab);
-        constexpr const wchar_t* titles[]{L"Display",L"Graphics",L"Advanced Settings"};
+        constexpr const wchar_t* titles[]{L"Display",L"Advanced Settings"};
         for(std::size_t i=0;i<std::size(titles);++i) {
             TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=const_cast<wchar_t*>(titles[i]);
             SendMessageW(tabs,TCM_INSERTITEMW,static_cast<WPARAM>(i),reinterpret_cast<LPARAM>(&item));
         }
-        CreateDisplay();CreateGraphics();CreateAdvanced();
+        CreateDisplay();CreateAdvanced();
         Label(-1,L"",24,489,748,30,Status);
         Button(-1,Defaults,L"Defaults",22,522,139);
         Button(-1,Save,L"Save",432,522,108);
@@ -181,29 +220,9 @@ private:
         CheckBox(0,Fullscreen,L"Fullscreen",230,247,248);
         CheckBox(0,SkipMovies,L"Skip intro movies",500,247,248);
     }
-    void CreateGraphics()
-    {
-        Label(1,L"Render Scale",38,123,174);Combo(1,RenderScale,220,118,158,{L"Native",L"1x",L"2x",L"3x",L"4x",L"5x",L"6x",L"7x",L"8x"});
-        Label(1,L"Race Aspect Ratio",405,123,164);
-        Control(1,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWN|WS_VSCROLL,576,118,172,230,AspectRatio);
-        Label(1,L"Scaling",38,164,174);Combo(1,Scaling,220,159,158,{L"Smooth",L"Sharp"});
-        Label(1,L"Antialiasing",405,164,164);
-        Combo(1,Antialiasing,576,159,172,{L"Off",L"MSAA 2x",L"MSAA 4x",L"MSAA 8x",L"SMAA 2x",L"SMAA 4x"});
-        Label(1,L"Texture Filtering",38,205,174);
-        Combo(1,Filter,220,200,158,{L"Original",L"Bilinear",L"Trilinear",L"Anisotropic"});
-        Label(1,L"Anisotropic Filtering",405,205,164);Combo(1,Anisotropy,576,200,172,{L"2x",L"4x",L"8x",L"16x"});
-        Label(1,L"Draw Distance (x)",38,246,174);Edit(1,DrawDistance,220,241,158);
-        Label(1,L"Mirror Distance (x)",405,246,164);Edit(1,MirrorDistance,576,241,172);
-        Label(1,L"Level of Detail",38,287,174);Combo(1,Detail,220,282,158,{L"Original",L"Maximum"});
-        Label(1,L"Reflections",405,287,164);Combo(1,Reflections,576,282,172,{L"Original",L"Advanced",L"High"});
-        Label(1,L"Brightness",38,328,174);Edit(1,Brightness,220,323,158);
-        Label(1,L"Contrast (%)",405,328,164);Edit(1,Contrast,576,323,172);
-        Label(1,L"Gamma",38,369,174);Edit(1,Gamma,220,364,158);
-        Button(1,OriginalGraphics,L"Original graphics preset",505,433,243);
-    }
     void CreateAdvanced()
     {
-        constexpr int page=2;
+        constexpr int page=1;
         CheckBox(page,Debug,L"Enable debug menu and debug cameras",40,123,342);
         CheckBox(page,Unlock,L"Unlock obtainable cars, tracks and events",400,123,348);
         CheckBox(page,RacerNitro,L"Enable player nitro in ordinary races",40,163,342);
@@ -214,9 +233,12 @@ private:
         CheckBox(page,CockpitView,L"Cockpit view for supported cars",400,243,348);
         CheckBox(page,StrongerOpponents,L"More challenging opponents",40,283,342);
         CheckBox(page,RestoredCarContent,L"Restored cars and paints (player / AI)",400,283,348);
-        Label(page,L"Saves and settings",40,329,565);
-        Control(page,L"STATIC",launch_.profileDirectory.c_str(),SS_PATHELLIPSIS|SS_NOPREFIX,40,354,560,24);
-        Button(page,OpenProfile,L"Open folder",616,349,132);
+        CheckBox(page,PcVehicleContent,L"PC Vehicle Addon Pack",40,323,342);
+        CheckBox(page,PcTrackContent,L"PC Tracks Addon Pack",40,363,342);
+        Button(page,RemoveInstallation,L"Uninstall game files...",400,323,348);
+        Label(page,L"Saves and settings",40,419,565);
+        Control(page,L"STATIC",launch_.profileDirectory.c_str(),SS_PATHELLIPSIS|SS_NOPREFIX,40,444,560,24);
+        Button(page,OpenProfile,L"Open folder",616,439,132);
     }
 
     struct Loading final {
@@ -262,10 +284,6 @@ private:
         for(const auto& [width,height]:resolutionModes_)
             AddCombo(Resolution,std::to_wstring(width)+L" x "+std::to_wstring(height));
         Select(Resolution,static_cast<int>((current==resolutionModes_.end()?resolutionModes_.end()-1:current)-resolutionModes_.begin()));
-        const auto aspect=Text(AspectRatio);
-        SendDlgItemMessageW(window_,AspectRatio,CB_RESETCONTENT,0,0);
-        for(const auto& ratio:nativeAspectChoices(resolutionModes_))AddCombo(AspectRatio,AspectLabel(ratio));
-        if(!aspect.empty())SetText(AspectRatio,aspect);
     }
     void ReadResolution(NativePcSettings& settings)
     {
@@ -302,32 +320,31 @@ private:
         }
         Select(Adapter,chosen);
     }
-    void LoadGraphics()
-    {
-        Loading guard(loading_);
-        Select(Filter,static_cast<int>(draft_.textureFilter));
-        const auto aa=static_cast<int>(draft_.antialiasing);Select(Antialiasing,aa<2?0:aa-1);
-        Select(Anisotropy,draft_.anisotropy==2?0:draft_.anisotropy==4?1:draft_.anisotropy==8?2:3);
-        EnableWindow(GetDlgItem(window_,Anisotropy),draft_.textureFilter==NativeTextureFilter::Anisotropic);
-        Select(RenderScale,draft_.renderScale);SetText(AspectRatio,AspectLabel(draft_.raceAspect));Select(Scaling,draft_.sharpScaling?1:0);
-        Select(Detail,draft_.render.maximumDetail?1:0);Select(Reflections,draft_.render.reflections);
-        SetText(Brightness,std::to_wstring(draft_.render.brightness));SetText(Contrast,std::to_wstring(draft_.render.contrast));
-        SetText(Gamma,Number(draft_.render.gamma/100.0));
-        SetText(DrawDistance,DistanceNumber(draft_.render.drawDistanceScale));SetText(MirrorDistance,DistanceNumber(draft_.render.mirrorDistanceScale));
-    }
     void LoadControls()
     {
         Loading guard(loading_);
         RefreshMonitorsList();RefreshAdaptersList();
         CheckValue(Fullscreen,draft_.fullscreen);
         CheckValue(SkipMovies,draft_.skipMovies);
-        LoadGraphics();
         CheckValue(Debug,draft_.debugTools);CheckValue(Unlock,draft_.unlockAll);
         CheckValue(RacerNitro,draft_.gameplay.racerNitro);CheckValue(TrafficVehicles,draft_.gameplay.trafficVehicles);
         CheckValue(StrongerOpponents,draft_.gameplay.strongerOpponents);
-        CheckValue(RestoredCarContent,draft_.gameplay.restoredCarContent);
+        CheckValue(RestoredCarContent,NativeAddonEnabled("restored"));
+        CheckValue(PcVehicleContent,NativeAddonEnabled("pc-vehicles"));
+        CheckValue(PcTrackContent,NativeAddonEnabled("pc-alpine"));
         CheckValue(DisableCatchUp,draft_.gameplay.disableCatchUp);CheckValue(CockpitView,draft_.gameplay.cockpitView);
         CheckValue(RestoreCutTraffic,draft_.gameplay.restoreCutTraffic);CheckValue(RandomNfsOpponents,draft_.gameplay.randomNfsEditionOpponents);
+    }
+    void RefreshAddonControls()
+    {
+        // Installing files is immediate; all other edits still belong to the
+        // controls until Save/Play. Do not reload them from the saved draft.
+        Loading guard(loading_);
+        const bool restored=NativeAddonEnabled("restored");
+        const bool pc=NativeAddonEnabled("pc-vehicles");
+        CheckValue(RestoredCarContent,restored);CheckValue(PcVehicleContent,pc);
+        CheckValue(PcTrackContent,NativeAddonEnabled("pc-alpine"));
+        draft_.gameplay.restoredCarContent=restored;
     }
     NativePcSettings ReadControls()
     {
@@ -340,25 +357,6 @@ private:
         if(adapter<0 || static_cast<std::size_t>(adapter)>=adapterKeys_.size())throw std::invalid_argument("Select a video adapter");
         result.videoAdapter=adapterKeys_[static_cast<std::size_t>(adapter)];
         result.fullscreen=Checked(Fullscreen);result.skipMovies=Checked(SkipMovies);
-        const auto filter=Selected(Filter),aa=Selected(Antialiasing),af=Selected(Anisotropy);
-        if(filter<0 || filter>3 || aa<0 || aa>5 || af<0 || af>3)
-            throw std::invalid_argument("Select supported graphics options");
-        result.textureFilter=static_cast<NativeTextureFilter>(filter);result.antialiasing=static_cast<NativeAntialiasing>(aa==0?0:aa+1);
-        result.anisotropy=2<<af;
-        result.render.drawDistanceScale=static_cast<float>(Numeric(DrawDistance,"World draw distance",1,4));
-        result.render.mirrorDistanceScale=static_cast<float>(Numeric(MirrorDistance,"Rear mirror distance",0.5,4));
-        result.renderScale=Selected(RenderScale);result.raceAspect={};
-        if(Text(AspectRatio)!=L"Automatic") {
-            std::wistringstream aspect(Text(AspectRatio));wchar_t colon{},extra{};
-            if(!(aspect>>result.raceAspect.first>>colon>>result.raceAspect.second) || colon!=L':' || aspect>>extra ||
-                result.raceAspect.first<=0 || result.raceAspect.second<=0)
-                throw std::invalid_argument("Enter an aspect ratio such as 21:9, or select Automatic");
-        }
-        result.sharpScaling=Selected(Scaling)==1;result.render.maximumDetail=Selected(Detail)==1;
-        result.render.reflections=Selected(Reflections);
-        result.render.brightness=WholeNumber(Brightness,"Brightness",-50,50);
-        result.render.contrast=WholeNumber(Contrast,"Contrast",50,150);
-        result.render.gamma=static_cast<int>(std::lround(Numeric(Gamma,"Gamma",0.5,2.0)*100.0));
         result.debugTools=Checked(Debug);result.unlockAll=Checked(Unlock);
         result.gameplay.racerNitro=Checked(RacerNitro);result.gameplay.trafficVehicles=Checked(TrafficVehicles);
         result.gameplay.strongerOpponents=Checked(StrongerOpponents);
@@ -393,9 +391,6 @@ private:
         if(notification==BN_CLICKED && id==IDCANCEL) {
             done_=true;DestroyWindow(window_);return;
         }
-        if(id==Filter && notification==CBN_SELCHANGE) {
-            EnableWindow(GetDlgItem(window_,Anisotropy),Selected(Filter)==static_cast<int>(NativeTextureFilter::Anisotropic));return;
-        }
         if(id==Monitor && notification==CBN_SELCHANGE) {
             const auto chosen=Selected(Monitor);
             if(chosen>=0 && static_cast<std::size_t>(chosen)<monitorKeys_.size())draft_.monitorDevice=monitorKeys_[static_cast<std::size_t>(chosen)];
@@ -412,11 +407,19 @@ private:
             return;
         }
         if(notification!=BN_CLICKED)return;
-        if(id==OriginalGraphics) {
-            draft_.textureFilter=NativeTextureFilter::Authored;draft_.antialiasing=NativeAntialiasing::Off;
-            draft_.anisotropy=16;draft_.render=NativeRenderSettings{};
-            draft_.renderScale=0;draft_.raceAspect={};draft_.sharpScaling=false;LoadGraphics();
-            StatusText(L"Original graphics preset selected. Press Save or Play to keep it.");return;
+        if(id==RestoredCarContent || id==PcVehicleContent || id==PcTrackContent) {
+            try {NativeChangeAddon(window_,id==RestoredCarContent?"restored":id==PcVehicleContent?"pc-vehicles":"pc-alpine");}
+            catch(...) {RefreshAddonControls();throw;}
+            RefreshAddonControls();return;
+        }
+        if(id==RemoveInstallation) {
+            if(MessageBoxW(window_,L"Remove the game, installed addons and desktop shortcut? Saves will be kept. Files that existed before installation are preserved.",L"NFSHP2 - Uninstall",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;
+            if(deferNativeGameUninstall(nativeExecutablePath().parent_path())) {
+                done_=true;startGame_=false;DestroyWindow(window_);return;
+            }
+            NativeFileProgress removal(window_,L"NFSHP2 - Uninstall",[&](const NativeInstallCallback& callback){uninstallNativeGame(nativeExecutablePath().parent_path(),callback);});
+            if(removal.Run()) {done_=true;startGame_=false;DestroyWindow(window_);}
+            return;
         }
         if(id==Defaults) {
             NativePcSettings defaults;
@@ -425,6 +428,12 @@ private:
             defaults.vsync=draft_.vsync;
             defaults.showFps=draft_.showFps;
             defaults.input=draft_.input;
+            // These settings are owned by the in-game graphics menu.
+            defaults.textureFilter=draft_.textureFilter;
+            defaults.antialiasing=draft_.antialiasing;
+            defaults.anisotropy=draft_.anisotropy;
+            defaults.render=draft_.render;
+            defaults.raceAspect=draft_.raceAspect;
             draft_=std::move(defaults);
             LoadControls();StatusText(L"Defaults selected. Press Save or Play to save them.");return;
         }
@@ -473,7 +482,7 @@ private:
     NativePcSettings& settings_;NativePcSettings draft_;const NativeProcessLaunch& launch_;std::filesystem::path file_;
     HWND window_{};HFONT font_{},headingFont_{};ATOM class_{};int dpi_{96};
     std::exception_ptr creationFailure_;
-    std::array<std::vector<HWND>,3> pages_;
+    std::array<std::vector<HWND>,2> pages_;
     std::vector<NativeWindowsMonitor> monitors_;std::vector<std::string> monitorKeys_;
     std::vector<std::pair<int,int>> resolutionModes_;
     std::vector<std::string> adapterKeys_;
@@ -493,7 +502,10 @@ std::unique_ptr<GameResources> OpenNativeGameData(const NativeProcessLaunch& lau
 
 std::unique_ptr<GameResources> FindNativeGameData(const std::filesystem::path& executable,NativeProcessLaunch& launch)
 {
-    ResolveNativeGameData(executable,launch);
+    const auto root=executable.parent_path();
+    Require(nativeGameInstalled(root),"Game files are not installed beside this launcher");
+    Require(launch.dataSource.empty() || std::filesystem::equivalent(launch.dataSource,root),"Start the launcher from the installation folder");
+    launch.dataSource=root;launch.archiveData=false;
     return OpenNativeGameData(launch);
 }
 
@@ -514,7 +526,7 @@ std::filesystem::path PickNativeGameData(HWND owner,int choice)
     flags|=FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR;
     flags=folder?(flags&~FOS_FILEMUSTEXIST)|FOS_PICKFOLDERS:flags|FOS_FILEMUSTEXIST;
     Require(SUCCEEDED(dialog->SetOptions(flags)),"Could not configure the game-data picker");
-    const auto* title=folder?L"Choose the extracted game folder":iso?L"Choose the original PS2 ISO":L"Choose ZZDATA.BIN";
+    const auto* title=folder?L"Choose the installation folder (Cancel: use ISO folder)":iso?L"Choose the original PS2 ISO":L"Choose ZZDATA.BIN";
     Require(SUCCEEDED(dialog->SetTitle(title)),"Could not set the game-data picker title");
     if(!folder) {
         const COMDLG_FILTERSPEC filter=iso?COMDLG_FILTERSPEC{L"PS2 disc image (*.iso)",L"*.iso"}:
@@ -535,56 +547,36 @@ std::filesystem::path PickNativeGameData(HWND owner,int choice)
     return std::filesystem::path(path).lexically_normal();
 }
 
-std::unique_ptr<GameResources> OpenSelectedGameData(const std::filesystem::path& path,int choice,NativeProcessLaunch& launch)
-{
-    auto candidate=launch;
-    candidate.dataSource=path;
-    candidate.archiveData=choice==IDC_NFSHP2_PICK_ARCHIVE;
-    if(choice==IDC_NFSHP2_PICK_EXTRACTED)
-        Require(LooseGameDirectory(path),"Choose the folder containing the extracted GLOBAL folder");
-    if(choice==IDC_NFSHP2_PICK_ISO)
-        Require(UpperPathAscii(path.extension().u8string())==".ISO" && OrdinaryFile(path),"Choose the original PS2 ISO file");
-    auto files=OpenNativeGameData(candidate);
-    launch=std::move(candidate);
-    return files;
-}
-
 struct NativeGameDataDialog {
     NativeProcessLaunch& launch;
     std::unique_ptr<GameResources> files;
-
-    static INT_PTR CALLBACK Procedure(HWND window,UINT message,WPARAM first,LPARAM second)
-    {
-        if(message==WM_INITDIALOG) {
-            SetWindowLongPtrW(window,DWLP_USER,second);
-            SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(
-                LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_NFSHP2_APPLICATION))));
-            return TRUE;
-        }
+    static INT_PTR CALLBACK Procedure(HWND window,UINT message,WPARAM first,LPARAM second) {
+        if(message==WM_INITDIALOG) {SetWindowLongPtrW(window,DWLP_USER,second);return TRUE;}
+        if(message==WM_CLOSE) {EndDialog(window,IDCANCEL);return TRUE;}
         if(message!=WM_COMMAND || HIWORD(first)!=BN_CLICKED)return FALSE;
         const int choice=LOWORD(first);
         if(choice==IDCANCEL) {EndDialog(window,IDCANCEL);return TRUE;}
-        if(choice!=IDC_NFSHP2_PICK_ARCHIVE && choice!=IDC_NFSHP2_PICK_EXTRACTED && choice!=IDC_NFSHP2_PICK_ISO)return FALSE;
+        if(choice!=IDC_NFSHP2_PICK_ISO)return FALSE;
         auto& state=*reinterpret_cast<NativeGameDataDialog*>(GetWindowLongPtrW(window,DWLP_USER));
         try {
-            const auto path=PickNativeGameData(window,choice);
-            if(path.empty())return TRUE;
-            state.files=OpenSelectedGameData(path,choice,state.launch);
-            EndDialog(window,IDOK);
-        } catch(const std::exception& error) {
-            SetDlgItemTextW(window,IDC_NFSHP2_DATA_STATUS,NativeWideText(error.what()).c_str());
-        }
+            const auto image=PickNativeGameData(window,IDC_NFSHP2_PICK_ISO);if(image.empty())return TRUE;
+            auto destination=PickNativeGameData(window,IDC_NFSHP2_PICK_EXTRACTED);
+            if(destination.empty())destination=image.parent_path();
+            NativeFileProgress progress(window,L"NFSHP2 - Installing game",[&](const NativeInstallCallback& callback) {
+                GameResources source(image);
+                Require(source.TryOpenPhysical("GLOBAL/GLOBALB.LZC").has_value() || source.TryOpenPhysical("GLOBAL/GLOBALB.BUN").has_value(),"ISO has no game catalogue");
+                installNativeGameIso(image,destination,nativeExecutablePath(),callback);
+            });if(!progress.Run())return TRUE;
+            state.launch.dataSource=std::filesystem::absolute(destination).lexically_normal();state.launch.archiveData=false;
+            state.files=OpenNativeGameData(state.launch);EndDialog(window,IDOK);
+        }catch(const std::exception& error) {MessageBoxW(window,NativeWideText(error.what()).c_str(),L"NFSHP2 - Installation",MB_OK|MB_ICONERROR);}
         return TRUE;
     }
 };
-
-std::unique_ptr<GameResources> SelectNativeGameData(NativeProcessLaunch& launch)
-{
+std::unique_ptr<GameResources> SelectNativeGameData(NativeProcessLaunch& launch) {
     NativeGameDataDialog state{launch,{}};
-    const auto result=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_NFSHP2_GAME_DATA),nullptr,
-        NativeGameDataDialog::Procedure,reinterpret_cast<LPARAM>(&state));
-    Require(result!=-1,"Could not open the game-data selection window");
-    return std::move(state.files);
+    const auto result=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_NFSHP2_GAME_DATA),nullptr,NativeGameDataDialog::Procedure,reinterpret_cast<LPARAM>(&state));
+    Require(result!=-1,"Could not open the installer");return std::move(state.files);
 }
 
 #else
@@ -736,8 +728,6 @@ void validateNativePcSettings(const NativePcSettings& settings)
         settings.render.contrast<50 || settings.render.contrast>150 ||
         settings.render.gamma<50 || settings.render.gamma>200)
         throw std::invalid_argument("Invalid PC picture preference");
-    if(settings.renderScale<0 || settings.renderScale>8)
-        throw std::invalid_argument("Render scale must be native or 1..8");
     if(settings.monitorDevice.size()>512 || settings.monitorDevice.find_first_of("\r\n\t")!=std::string::npos)
         throw std::invalid_argument("Invalid monitor identifier");
     if(!settings.videoAdapter.empty() && (settings.videoAdapter.size()!=32 ||
@@ -802,8 +792,10 @@ NativePcSettings loadNativePcSettings(const std::filesystem::path& file)
         else if(key=="monitor")settings.monitorDevice=value;
         else if(key=="video_adapter")settings.videoAdapter=value;
         else if(key=="frame_limit")settings.frameLimit=PcSettingInteger(value,key);
-        else if(key=="render_scale")settings.renderScale=PcSettingInteger(value,key);
-        else if(key=="sharp_scaling")settings.sharpScaling=PcSettingBoolean(value,key);
+        // Retired image-scaling preferences are read only to migrate existing
+        // settings. Rendering now always uses the selected native pixel extent.
+        else if(key=="render_scale")(void)PcSettingInteger(value,key);
+        else if(key=="sharp_scaling")(void)PcSettingBoolean(value,key);
         else if(key=="master_volume")settings.masterVolume=PcSettingInteger(value,key);
         else if(key=="race_aspect") {
             const auto colon=value.find(':');
@@ -954,7 +946,6 @@ void saveNativePcSettings(const std::filesystem::path& file,const NativePcSettin
         <<"\nfullscreen="<<settings.fullscreen<<"\nvsync="<<settings.vsync
         <<"\nshow_fps="<<settings.showFps
         <<"\nmonitor="<<settings.monitorDevice<<"\nvideo_adapter="<<settings.videoAdapter<<"\nframe_limit="<<settings.frameLimit
-        <<"\nrender_scale="<<settings.renderScale<<"\nsharp_scaling="<<settings.sharpScaling
         <<"\nmaster_volume="<<settings.masterVolume
         <<"\nfullscreen_width="<<settings.fullscreenSize.first<<"\nfullscreen_height="<<settings.fullscreenSize.second
         <<"\nrace_aspect="<<settings.raceAspect.first<<':'<<settings.raceAspect.second

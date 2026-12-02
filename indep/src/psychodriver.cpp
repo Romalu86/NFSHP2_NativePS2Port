@@ -3,8 +3,12 @@
 #include "indep/inc/Collision.hpp"
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/CarInfo.hpp"
+#include "indep/inc/World.hpp"
+#include "indep/inc/CarDriver.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/Table.hpp"
+#include "indep/inc/DrivingChoice.hpp"
+#include "indep/inc/TrafficDriver.hpp"
 #include "bware/inc/bMath.hpp"
 
 #include <string.h>
@@ -12,7 +16,36 @@
 void aiControlsSetCommand(AIControls* controls,const DriverCommand* command)
 {
     if (!command || command->count<0 || command->count>DRIVER_COMMAND_CAPACITY) return;
-    driverCommandCopy(&controls->command,command);driverCommandResample(&controls->command);
+    driverCommandCopy(&controls->command,command);
+    const auto* movement=controls->bindings.movement;
+    const auto* driver=movement && movement->bindings.owner ?
+        static_cast<const CarDriver*>(movement->bindings.owner->controller):nullptr;
+    const bool sourceTraffic=movement && movement->bindings.route &&
+        (movement->bindings.route->sourceRoadFlags&2u) && driver && driver->kind==CAR_DRIVER_TRAFFIC &&
+        (!movement->bindings.route->nativePreparedPaths || trafficDriverSourceNavigation58(driver->owner.traffic));
+    const bool sourceRacer=movement && movement->bindings.route &&
+        (movement->bindings.route->sourceRoadFlags&2u) &&
+        (!movement->bindings.route->nativePreparedPaths || movement->bindings.route->nativePreparedInputVersion>=52u) &&
+        driver && driver->kind==CAR_DRIVER_AI;
+    if(!sourceTraffic && !sourceRacer)driverCommandResample(&controls->command);
+    else {
+        // Equal-distance replacement moves interior source bends and leaves
+        // their road/speed references attached to different coordinates.
+        // Imported traffic already provides its physical piecewise-linear
+        // command; distance lookups consume that exact irregular spacing.
+        // PC racer commands likewise own their source bends and the
+        // explicit passing point at lastSpeedPoint. Moving either leaves
+        // their road/speed indices attached to different world coordinates.
+        hp2::Require(controls->command.count==command->count,
+            "Imported actuator changed its source command count");
+        for(int32_t i=0;i<command->count;++i)
+            hp2::Require(memcmp(controls->command.points[i].position,command->points[i].position,sizeof(command->points[i].position))==0 &&
+                controls->command.points[i].targetSpeed==command->points[i].targetSpeed &&
+                controls->command.points[i].road.group==command->points[i].road.group &&
+                controls->command.points[i].road.pose==command->points[i].road.pose &&
+                controls->command.points[i].laneIndex==command->points[i].laneIndex,
+                "Imported actuator moved a source bend or its speed/road owner");
+    }
 }
 
 void aiControlsSetTargetPoint(AIControls* controls,const float point[2]) {controls->targetPoint[0]=point[0];controls->targetPoint[1]=point[1];}
@@ -146,8 +179,9 @@ int32_t aiControlsHandlingMode(const AIControls* controls)
     }
 }
 
-void aiControlsUpdateTargetPoint(AIControls* controls)
+static int32_t aiControlsUpdateTargetPointOwned(AIControls* controls)
 {
+    int32_t requiresPhysical=0;
     const VehicleState* state=controls->bindings.movement->bindings.state;
     const int32_t handling=aiControlsHandlingMode(controls);
     float distance;
@@ -157,13 +191,96 @@ void aiControlsUpdateTargetPoint(AIControls* controls)
         distance=sampledCurveEvaluate(&lookAheadCurve,state->forwardSpeed);
         if (state->pursuitMode==1) distance*=1.2f;
     }
-    float point[4];
+    float point[4]{0,0,state->position[2],1};
     if (controls->command.count<2) {
         if (state->forwardSpeed<5) driverPointAlongHeading(point,state,distance);
         else driverPointAlongVelocity(point,state,distance);
-    } else driverCommandPointAtDistance(&controls->command,state,controls->bindings.clock->worldTimer,distance,point);
+    } else {
+        const auto* movement=controls->bindings.movement;
+        const auto* driver=movement && movement->bindings.owner ?
+            static_cast<const CarDriver*>(movement->bindings.owner->controller):nullptr;
+        const bool sourceRacer=movement && movement->bindings.route &&
+            (movement->bindings.route->sourceRoadFlags&2u) &&
+            (!movement->bindings.route->nativePreparedPaths || movement->bindings.route->nativePreparedInputVersion>=52u) &&
+            driver && driver->kind==CAR_DRIVER_AI;
+        const bool sourceTraffic=movement && movement->bindings.route &&
+            (movement->bindings.route->sourceRoadFlags&2u) && driver && driver->kind==CAR_DRIVER_TRAFFIC &&
+            (!movement->bindings.route->nativePreparedPaths || trafficDriverSourceNavigation58(driver->owner.traffic));
+        const bool sourceRacerManeuver=sourceRacer &&
+            controls->command.lastSpeedPoint>0 && controls->command.lastSpeedPoint<controls->command.count;
+        bool maneuverAhead=false;
+        if(sourceRacerManeuver) {
+            const int32_t anchor=controls->command.lastSpeedPoint;
+            const float* endpoint=controls->command.points[anchor].position;
+            const float* previous=controls->command.points[anchor-1].position;
+            const float incomingX=endpoint[0]-previous[0],incomingY=endpoint[1]-previous[1];
+            maneuverAhead=(endpoint[0]-state->position[0])*incomingX+
+                (endpoint[1]-state->position[1])*incomingY>0.0f;
+            if(maneuverAhead) {
+                // lastSpeedPoint is the target builder's explicit passing
+                // endpoint. A sparse following road sample can otherwise
+                // put the ordinary lookahead beyond this corner before the
+                // car has reached it. Borrow only the maneuver prefix;
+                // preserve the command and original lookahead distance.
+                DriverCommand prefix=controls->command;prefix.count=anchor+1;
+                driverCommandImportedTrafficPointAtDistance(&prefix,state,
+                    controls->bindings.clock->worldTimer,distance,point);
+            }
+        }
+        if(!maneuverAhead) {
+            if(sourceTraffic || sourceRacer)
+                driverCommandImportedTrafficPointAtDistance(&controls->command,state,controls->bindings.clock->worldTimer,distance,point);
+            else driverCommandPointAtDistance(&controls->command,state,controls->bindings.clock->worldTimer,distance,point);
+        }
+    }
+    auto* movement=controls->bindings.movement;
+    auto* driver=movement && movement->bindings.owner?movement->bindings.owner->Driver():nullptr;
+    const auto* route=movement->bindings.route;
+    const bool preparedSource=driver && driver->kind==CAR_DRIVER_AI && (route->sourceRoadFlags&2u) &&
+        route->nativePreparedPaths && route->nativePreparedInputVersion>=58u;
+    const bool preparedTraffic=driver && driver->kind==CAR_DRIVER_TRAFFIC && trafficDriverSourceNavigation58(driver->owner.traffic);
+    if(preparedTraffic || (driver && driver->kind==CAR_DRIVER_AI && (preparedSource ||
+       (driver->owner.ai->base.sourcePolicy && !route->nativePreparedPaths)))) {
+        auto* source=preparedTraffic?&driver->owner.traffic->base:&driver->owner.ai->base;
+        if((preparedTraffic || driverAISourcePathUpdate(source)) && source->currentGoal &&
+            (driverAIGoalUsesRoad(source->currentGoal->kind) ||
+             ((preparedSource || preparedTraffic) && driverAIGoalUsesTarget(source->currentGoal->kind)))) {
+            DriverSourcePathView view{};trackSourcePathView(preparedTraffic?&driver->owner.traffic->source.path:&source->sourcePath,&view);
+            // The actual command already contains the selected PS2 road
+            // goal/lane on authored source geometry. Replacing it with the
+            // common source preference erases alternate-lane intent before
+            // obstacle scoring and makes distinct native goals converge.
+            DriverSourceCorridorRequest request{};request.movement=movement;
+            request.simulation=source->environment->simulation;request.path=&view;
+            for(int axis=0;axis<3;++axis)request.wanted[axis]=point[axis];
+            request.wantedSpeed=controls->targetSpeed;request.horizon=5;
+            request.bestPenalty=3;request.wallsPenalty=-30;request.sidePenalty=1;
+            request.bodyPenalty=-30;request.carPenalty=-10;request.sideRestrictionPenalty=-6;
+            request.nearCarMargin=state->forwardSpeed*.2f*.44703f;request.spikesEnabled=1;
+            const auto* world=source->environment->simulation->world;
+            request.sideEnabled=world->totalCars>world->thirdGroupEnd;
+            if(preparedTraffic) {
+                request.horizon=10;request.sidePenalty=-30;request.bodyPenalty=-50;
+                request.sideRestrictionPenalty=-15;request.nearCarMargin=50;request.traffic=1;request.sideEnabled=1;
+            }
+            DriverSourceCorridorResult result{};
+            (void)driverLaneSourceCorridor(&request,&result);
+            requiresPhysical=result.requiresPhysical;
+            if((preparedSource || preparedTraffic)?result.requiresPhysical:controls->command.lastSpeedPoint<0)
+                for(int axis=0;axis<3;++axis)point[axis]=result.target[axis];
+            // PS2 high-level actions and pace retain ownership of targetSpeed;
+            // the source adapter supplies finite road/obstacle geometry only.
+        }
+    }
     controls->targetPoint[0]=point[0];controls->targetPoint[1]=point[1];
+    return requiresPhysical;
 }
+
+void aiControlsUpdateTargetPoint(AIControls* controls)
+{ (void)aiControlsUpdateTargetPointOwned(controls); }
+
+int32_t aiControlsSourceRequiresPhysics(AIControls* controls)
+{ return aiControlsUpdateTargetPointOwned(controls); }
 
 void aiControlsComputePedals(const AIControls* controls,float* throttle,float* brake)
 {
@@ -242,8 +359,14 @@ void aiControlsUpdate(AIControls* controls,float elapsed)
     if (frontContact) {
         const float limit=limitedHandling ? clamp(sampledCurveEvaluate(&steeringLimitCurve,signedSpeed),0,45):45;
         const Car* owner=movement->bindings.owner;
-        const bool restoredTraffic=limitedHandling && owner && owner->driverInfo &&
-            hp2::IsRestoredTrafficModel(owner->driverInfo->appearance.modelCode);
+        int32_t steeringModel=owner && owner->driverInfo ? owner->driverInfo->appearance.modelCode:-1;
+        if(limitedHandling && movement->frame && movement->frame->environment.world) {
+            const auto& bindings=hp2::WorldCarBindings(*movement->frame->environment.world);
+            if(bindings.render && bindings.render->cars && steeringModel>=0) {
+                steeringModel=bindings.render->cars->OriginalModel(static_cast<size_t>(steeringModel));
+            }
+        }
+        const bool restoredTraffic=limitedHandling && hp2::IsRestoredTrafficModel(steeringModel);
         const float steeringScale=movement->info.steeringRangeDegrees;
         // The previous command is already scaled at output. Undo that scale
         // before rate limiting the restored traffic, so a 1.5x BUS steering

@@ -3,6 +3,7 @@
 #include "indep/inc/Race.hpp"
 #include "Texture.hpp"
 #include "bware/inc/bChunk.hpp"
+#include "bware/inc/bFile.hpp"
 #include "bware/inc/bWare.hpp"
 #include "indep/inc/FMenus.hpp"
 #include "indep/inc/DemoDisc.hpp"
@@ -43,10 +44,12 @@
 #include "indep/inc/TrackRoute.hpp"
 #include "indep/src/speech/mgr.hpp"
 #include <array>
+#include <algorithm>
 #include <vector>
 #include <string>
 #include "bware/inc/bWare.hpp"
 #include <cstring>
+#include <cstdio>
 
 namespace hp2::frontend {
 
@@ -271,6 +274,7 @@ ResourceFileBindings TrackFileBindings(ApplicationFrontendFlow& flow,const GameF
     Require(TrackBound(bindings),"Track flow has no canonical resource, selection or audio owners");
     auto file=*bindings.track->fileBindings;
     file.kind=kind;file.frontend=bindings.frontend->bindings.get();
+    if(kind==ResourceFileKind::TrackCommon)file.trackWorldFrame=nullptr;
     file.flow=&flow;file.gameFlow=&bindings;
     return file;
 }
@@ -304,6 +308,7 @@ struct GameFlowTrackResources::Storage {
         trackRouteEditorSettingsInitialize(&editorSettings);
     }
     GameFlowTrackProcessBindings process;
+    NativeTrackWorldFrame worldFrame{};
     CarDriverVisualAnimationDefinitions animations{};
     CollisionSpace collisionSpace{};
     // PAL InitCollisionBody:256 witnesses; InitContact:48 contacts;
@@ -561,10 +566,24 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
             "Track activation has no canonical unlock records");
     const auto& track=phase.trackFile->Resources();const auto& common=phase.commonFile->Resources();
     const auto& global=process.globalFile->Resources();
+    const auto* selectedScenario=global.track->Find(parameters.selectedScenario);
+    Require(selectedScenario,"Track activation has no selected global catalogue record");
+    parameters.nativeTrackWeightPlusOne=selectedScenario->nativeAddonFlags ? selectedScenario->nativeVehicleWeightColumn+1 : 0;
     Require(track.track && track.terrain && track.route && track.recovery && track.scenery && track.navigation &&
         track.events && track.collisionObjects && common.collisionObjects && common.animations &&
         menus.frontend->highScores && menus.raceSetup->currentEvent,
         "Track activation is missing an actual decoded runtime or profile dependency");
+    if(parameters.nativeTrackWeightPlusOne && parameters.nativeImportedTrafficFrame==3 &&
+        !TrackHasNativeTrafficWaypoints(track.track->Authored())) {
+        // Record the input that was actually loaded. A fresh race on a map
+        // without authoring must keep using the primary table if that map
+        // receives waypoints later. A recorded authored arrangement cannot
+        // silently borrow an older resource missing its required data.
+        const auto* recording=menus.raceSetup->demoReplay;
+        Require(!recording || !recording->active || !recording->HasLoadedResource(),
+            "Replay requires this track's authored traffic waypoint data");
+        parameters.nativeImportedTrafficFrame=2;
+    }
     auto& resources=phase.files.Registry();auto& models=resources.Models();
     auto& sound=*phase.fileBindings->sound;auto& particles=process.resources->FX().Particles();
     auto& effects=process.resources->FX().Emitters();
@@ -624,6 +643,7 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
         own.collisionInitialized=true;
         own.collisions.terrainShapes=own.terrainShapes.data();
         own.collisions.terrainCapacity=own.terrainShapes.size();
+        if(track.terrain->Topology().importedGroundCount)collisionSystemEnableImportedStorage(&own.collisions);
         Require(!process.impactAudio->collisions || process.impactAudio->collisions==&own.collisions,
             "Collision audio borrows another track's collision timer");
         own.collisions.contactAudio=process.impactAudio;
@@ -636,11 +656,14 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
         PhysicsPoolStatus poolStatus;
         own.physicsPools=physicsObjectsCreatePools(WORLD_MAX_CARS,&poolStatus);
         Require(own.physicsPools && poolStatus==PHYSICS_POOL_OK,"Track physics pool allocation failed");
-        own.sky=std::make_unique<SkyResources>(models,track.scenery->Native());
+        own.sky=std::make_unique<SkyResources>(models,track.scenery->Native(),track.track->CurrentInfo(),track.track->WorldFrame());
         // rain_Load12A148 and InitDebugTopology203CE0 are exact JR RA/NOP.
-        own.sunLoaded=true;resources.Sun().LoadTrack(resources);
+        if(!track.track->CurrentInfo()->nativeAddonFlags || resources.Sun().HasSourceGlows()) {
+            own.sunLoaded=true;resources.Sun().LoadTrack(resources);
+        }
         own.visibleZones=std::make_unique<VisibleZoneResources>(models);
-        Require(track.recovery->Native().reverse==(parameters.reverse!=0),
+        const bool reverseGeometry=parameters.reverse && !(track.route->Native().sourceRoadFlags&4u);
+        Require(track.recovery->Native().reverse==static_cast<int32_t>(reverseGeometry),
             "Loaded road preprocessing uses another direction");
         own.mutableRoadGroups=track.recovery->MutableGroups();
         TrackRouteEditorContext editorContext{&track.recovery->Native(),own.mutableRoadGroups.data(),
@@ -657,7 +680,9 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
         worldEventsInitialize(&own.events,own.eventSlots.data(),own.eventSlots.size(),
             track.events->Containers(),track.events->ContainerCount());own.eventsInitialized=true;
         own.catalog={global.track->Catalog().scenarios,global.track->Catalog().scenarioCount,
-            track.track->Catalog().landmarks,track.track->Catalog().landmarkCount};
+            track.track->Catalog().landmarks,track.track->Catalog().landmarkCount,
+            track.track->Catalog().sourceMarkers,track.track->Catalog().sourceMarkerCount,
+            track.track->Catalog().pcCourseNumber,track.track->Catalog().pcLayoutNumber};
         own.movementRace.difficulty=&parameters.opponentDifficulty;
         own.movement.pools=own.physicsPools;own.movement.route=&track.route->Native();
         own.movement.recoveryPoints=&track.recovery->Native();own.movement.applicationState=&flow.currentState;
@@ -712,6 +737,8 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
         own.worldBindings.effects=&effects;own.worldBindings.audio=&own.audioEffects;own.worldBindings.audioRequests=sound.audio;
         own.worldBindings.messages=speech->messages;own.worldBindings.speech=speech;own.worldBindings.pursuit=&own.pursuitGroups;
         own.worldBindings.trackBytes=track.track->Authored().data();own.worldBindings.trackSize=track.track->Authored().size();
+        own.worldBindings.trackWorldFrame=&track.track->WorldFrame();
+        own.worldBindings.sourceCourse=&own.catalog;
         own.worldBindings.navigation=&track.navigation->Native();own.worldBindings.impactPresentationMode=process.impactPresentationMode;
         own.worldBindings.impactPresentationRequested=process.impactPresentationRequested;
         own.radialBlur.cameras=process.cameras;
@@ -738,6 +765,7 @@ void EndGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameFlo
         own.views.environment.airborneSettings=&own.airborneSettings;
         own.views.environment.recordedSettings=&own.recordedSettings;
         own.views.environment.settings=&own.viewSettings;
+        own.views.environment.sourceCourse=&own.catalog;
         own.playerCameras.services=process.cameras;own.playerCameras.input=&own.cameraInput;
         own.playerCameras.terrain=&track.terrain->Topology();own.playerCameras.simulation=&own.simulation;
         own.playerCameras.editor=own.editor.get();own.playerCameras.viewMovers=&own.views;own.playerCameras.race=&parameters;
@@ -936,11 +964,86 @@ void BeginGameFlowLoadingTrackSpecific(ApplicationFrontendFlow& flow,const GameF
     Require(!phase.files.FindResourceFile(3),"Previous specific track files are still live");
     phase.files.Registry().Models().fixupsBlocked=1;
     const auto number=std::to_string(phase.fileBindings->parameters->selectedScenario);
-    const auto a="TRACKS\\TRACKA"+number+".BUN";
+    auto a="TRACKS\\TRACKA"+number+".BUN";
     const auto b="TRACKS\\TRACKB"+number+".LZC";
     const auto hot="TRACKS\\TRACKB"+number+".BUN";
+    bool importedProvider=false;
+    // Native providers bind one geometry file explicitly, independently of
+    // the original tire sound bank. The34200/PCT1v2 prefix is available before queued
+    // A->B loading; no geometry is loaded globally and no second decoded
+    // TrackScenarioData or independent lifetime owner is constructed.
+    if(auto provider=phase.files.Files().TryOpenPhysical(hot)) {
+        auto prefix=provider->range.Read(0,static_cast<std::size_t>(
+            std::min<std::uint64_t>(provider->range.Size(),304u)));
+        if(prefix.size()>=4 && std::memcmp(prefix.data(),"COMP",4)==0) {
+            // Imported distributions can retain the same BUN path in the
+            // existing native COMP container. Decode this one preflight
+            // through its original GameResources owner before reading the
+            // same bounded PCT1 provider; queued resource loading is separate.
+            prefix=phase.files.Files().Load(hot);
+            if(prefix.size()>304u)prefix.resize(304u);
+        }
+        for(std::size_t at=0;at+8<=prefix.size();) {
+            const auto kind=ReadU32(prefix.data()+at),size=ReadU32(prefix.data()+at+4);
+            if(size>prefix.size()-at-8)break;
+            const auto* data=prefix.data()+at+8;
+            if(kind==0x34204u) {
+                TrackResourceInfo declaration{};DecodeNativeTrackProvider(data,size,declaration);
+                importedProvider=true;
+                if(declaration.nativeGeometryFile[0])a=declaration.nativeGeometryFile;
+            }
+            at+=8+size;
+        }
+    }
+    Require(phase.storage_ && phase.fileBindings->parameters &&
+        (phase.fileBindings->parameters->nativeImportedMirror==0 || phase.fileBindings->parameters->nativeImportedMirror==1),
+        "Track world frame has no canonical direction/mirror owner");
+    // This one phase-owned value is finalized before either A or B is queued.
+    // Resource files borrow it; no process-global direction is consulted by
+    // any decoder, cache, physics query or later deferred draw.
+    phase.storage_->worldFrame.reflectLegacyY=importedProvider &&
+        !phase.fileBindings->parameters->nativeImportedMirror;
+    phase.storage_->worldFrame.sourceMirrored=importedProvider &&
+        phase.fileBindings->parameters->nativeImportedMirror!=0;
+    {
+        const auto& selection=bindings.frontend->startup.menus->frontend->trackSelection;
+        char detail[512];
+        std::snprintf(detail,sizeof(detail),
+            "scenario=%d selected_base=%d selected_direction=%d reverse=%d mirror=%d imported_provider=%d reflect_legacy_y=%d source_mirrored=%d geometry=%s",
+            phase.fileBindings->parameters->selectedScenario,selection.baseTrackNumber,selection.direction,
+            phase.fileBindings->parameters->reverse,phase.fileBindings->parameters->nativeImportedMirror,
+            importedProvider?1:0,phase.storage_->worldFrame.reflectLegacyY?1:0,
+            phase.storage_->worldFrame.sourceMirrored?1:0,a.c_str());
+        platform::RecordSessionEvent("track.world_frame",detail);
+    }
+    Require(phase.fileBindings->parameters->nativeImportedTrafficFrame==0 ||
+        phase.fileBindings->parameters->nativeImportedTrafficFrame==1 ||
+        phase.fileBindings->parameters->nativeImportedTrafficFrame==2 ||
+        phase.fileBindings->parameters->nativeImportedTrafficFrame==3,
+        "Track traffic frame has no canonical versioned arrangement owner");
+    phase.storage_->worldFrame.nativeTrafficHandedness=phase.fileBindings->parameters->nativeImportedTrafficFrame!=0;
+    phase.storage_->worldFrame.nativeConditionalTrafficFrame=phase.fileBindings->parameters->nativeImportedTrafficFrame>=2;
+    phase.storage_->worldFrame.nativeAuthoredTrafficWaypoints=phase.fileBindings->parameters->nativeImportedTrafficFrame>=3;
+    Require(phase.fileBindings->parameters->nativeImportedGroundDensity==0 ||
+        phase.fileBindings->parameters->nativeImportedGroundDensity==1,
+        "Track ground view has no canonical versioned pose owner");
+    phase.storage_->worldFrame.nativeDenseGround=phase.fileBindings->parameters->nativeImportedGroundDensity!=0;
+    Require(phase.fileBindings->parameters->nativeImportedPreparedPaths==0 ||
+        phase.fileBindings->parameters->nativeImportedPreparedPaths==1,
+        "Track prepared paths have no canonical replay identity");
+    phase.storage_->worldFrame.nativePreparedPaths=phase.fileBindings->parameters->nativeImportedPreparedPaths!=0;
+    const auto* setup=bindings.frontend->startup.menus->raceSetup;
+    auto* recording=setup->demoReplay;
+    const bool loadedReplay=recording && recording->active && recording->HasLoadedResource();
+    const auto* snapshot=loadedReplay?recording->FirstSnapshot():nullptr;
+    Require(!loadedReplay || snapshot,"Prepared road version has no loaded replay snapshot");
+    phase.storage_->worldFrame.nativePreparedInputVersion=
+        snapshot?snapshot->nativeStateVersion:REPLAY_NATIVE_STATE_VERSION;
+    phase.fileBindings->trackWorldFrame=&phase.storage_->worldFrame;
     auto file=TrackFileBindings(flow,bindings,ResourceFileKind::TrackAuxiliary);
-    phase.files.LoadResourceFile(a.c_str(),3,0,file);
+    // The imported shared geometry may use the same standard COMP transport
+    // as B. The original uncompressed PAL A-file branch retains flags0.
+    phase.files.LoadResourceFile(a.c_str(),3,importedProvider?8:0,file);
     file.kind=ResourceFileKind::Track;
     phase.trackFile=phase.files.LoadResourceFile(b.c_str(),3,9,file,ResourceFileCompletion::TrackSpecificLoaded);
     phase.trackFile->ChangeFilenameForHotChunking(hot.c_str());
@@ -1006,8 +1109,34 @@ void GameFlowLoadingTrackSpecificPart3(ApplicationFrontendFlow& flow,const GameF
 
 void GameFlowLoadingTrackSpecificPart4(ApplicationFrontendFlow& flow,const GameFlowBindings& bindings)
 {
-    auto file=TrackFileBindings(flow,bindings,ResourceFileKind::TrackAuxiliary);
     auto& phase=*bindings.track;
+    Require(phase.trackFile && phase.trackFile->Resources().track,
+        "Track texture routing lost its current native provider");
+    const auto* info=phase.trackFile->Resources().track->CurrentInfo();
+    if(info && (info->nativeAddonFlags&2u)) {
+        // Explicit PCT1 common-provider adaptation: the addon owns one real
+        // native TPK, loaded before the track. There are no empty TEX files
+        // and no lookup in another installation. Keep every descriptor and
+        // linked image in that same canonical physical owner.
+        TexturePack* provider=nullptr;
+        auto& registry=phase.hudTextures.Registry();
+        for(auto* pack:registry.packs)if(pack->Name()=="PC_TRACK_TEXTURES_V1" &&
+            &pack->CatalogueRoot()==&phase.hudTextures.CatalogueRoot()) {
+            Require(!provider,"Track declares more than one common texture provider");
+            provider=pack;
+        }
+        Require(provider && provider->TextureCount(),"Track common texture provider is not bound");
+        for(std::size_t index=0;index<provider->TextureCount();++index) {
+            auto* texture=provider->GetNthTexture(static_cast<std::int32_t>(index));
+            Require(texture && texture->descriptor && texture->pack==provider &&
+                provider->GetLoadedTexture(texture->descriptor->key)==texture &&
+                texture->linkedTexture && texture->linkedTexture->pack==provider,
+                "Track common texture provider has an unbound canonical image");
+        }
+        GameFlowLoadingTrackSpecificPart5(flow,bindings);
+        return;
+    }
+    auto file=TrackFileBindings(flow,bindings,ResourceFileKind::TrackAuxiliary);
     const auto number=std::to_string(phase.fileBindings->parameters->selectedScenario);
     const auto track="TRACKS\\TEX"+number+"TRACK.BIN";
     const auto location="TRACKS\\TEX"+number+"LOCATION.BIN";

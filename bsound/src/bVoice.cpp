@@ -130,8 +130,11 @@ WorldAudioResult bVoiceMgr::SelectChannels(WorldAudioVoiceRef sample,uint16_t& f
     const auto& source=*sample.instance;
     if(source.sampleType==1)channels=1;
     else if(source.sampleType==3)channels=2;
-    else if(!source.sampleType && source.cue && source.cue->metadata && source.cue->metadataSize==52)
-        channels=static_cast<uint16_t>(hp2::audio::GetChannelNum(source.cue->metadata[0x21])+1u);
+    else if(!source.sampleType && source.bank && source.cue && source.cue->metadata && source.cue->metadataSize==52) {
+        try {channels=hp2::audio::NativeResidentCueChannels(*source.bank,*source.cue);}
+        catch(const std::exception& error){queue_->library->RecordSourceFailure(WORLD_AUDIO_RESOURCE_FAILURE,
+            "resident PCM channel declaration",error.what());return WORLD_AUDIO_RESOURCE_FAILURE;}
+    }
     else return WORLD_AUDIO_INVALID_BINDING;
     if(channels!=1 && channels!=2)return WORLD_AUDIO_INVALID_BINDING;
     std::array<bool,48> used{};size_t total=0;

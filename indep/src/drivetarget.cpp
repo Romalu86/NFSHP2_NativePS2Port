@@ -10,12 +10,24 @@
 #include <math.h>
 #include <string.h>
 #include <cmath>
+#include <algorithm>
+#include <limits>
+#include <array>
+#include <vector>
+#include <queue>
+#include <new>
+#include <functional>
 
 // Complete PAL21BA50..21BBAC. The source stores route/point indices in
 // parallel narrow arrays; native commands borrow exactly those road owners.
 void driverCommandSnapshot(DriverCommand* command,const CarRecoveryPointRegistry* registry,
     ReplaySnapshot* snapshot)
 {
+    const bool explicitBanks=registry && registry->route && (registry->route->sourceRoadFlags&16u);
+    if(explicitBanks && (snapshot->wireFormat!=REPLAY_SNAPSHOT_NATIVE || snapshot->nativeStateVersion<19u)) {
+        snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;
+        return;
+    }
     replaySnapshotBeginSection(snapshot,nullptr,"DriveTarget");
     replaySnapshotMoveUnsigned(snapshot,&command->roadFlags,1);
     replaySnapshotMoveInteger(snapshot,&command->count,1);
@@ -29,9 +41,9 @@ void driverCommandSnapshot(DriverCommand* command,const CarRecoveryPointRegistry
     for(int32_t i=0;i<command->count;++i) {
         auto& point=command->points[i];
         int16_t poseIndex=-1;
-        int8_t groupId=-1;
+        int32_t groupId=-1;
         if(!snapshot->restoring && point.road.group) {
-            groupId=static_cast<int8_t>(point.road.group->id);
+            groupId=point.road.group->id;
             if(point.road.pose) {
                 int32_t found=-1;
                 for(int32_t index=0;index<point.road.group->poseCount;++index)
@@ -43,7 +55,18 @@ void driverCommandSnapshot(DriverCommand* command,const CarRecoveryPointRegistry
         replaySnapshotMoveData(snapshot,point.position,12,-1,0);
         replaySnapshotMoveData(snapshot,&poseIndex,2,2,1);
         replaySnapshotMoveFloat(snapshot,&point.targetSpeed);
-        replaySnapshotMoveData(snapshot,&groupId,1,1,1);
+        // PCR1v2 admits authored groups128..254. Their signed one-byte
+        // value would become the absent-owner sentinel on restoration.
+        // Keep the original narrow payload for PAL/PCR1v1 commands.
+        if(explicitBanks) {
+            int16_t stored=static_cast<int16_t>(groupId);
+            replaySnapshotMoveData(snapshot,&stored,2,2,1);
+            if(snapshot->restoring)groupId=stored;
+        } else {
+            int8_t stored=static_cast<int8_t>(groupId);
+            replaySnapshotMoveData(snapshot,&stored,1,1,1);
+            if(snapshot->restoring)groupId=stored;
+        }
         replaySnapshotMoveInteger(snapshot,&point.laneIndex,1);
         if(snapshot->restoring) {
             point.road={nullptr,nullptr};
@@ -331,12 +354,70 @@ int32_t driverCommandPointAtDistance(DriverCommand* command,const VehicleState* 
     return segment;
 }
 
+int32_t driverCommandImportedTrafficPointAtDistance(DriverCommand* command,const VehicleState* vehicle,
+                                     int32_t nowTicks,float distance,float output[4])
+{
+    if(command->count>=2){
+        // PC closest_sample measures all three coordinates and tests the
+        // interiors of ordered segments independently of vehicle velocity.
+        // Use that metric on the actual native actuator polyline.
+        double nearest=std::numeric_limits<double>::infinity();
+        int32_t selected=0;float origin[4];
+        for(int32_t index=0;index<command->count;++index){
+            double squaredDistance=0;
+            for(int axis=0;axis<3;++axis){const double delta=static_cast<double>(command->points[index].position[axis])-vehicle->position[axis];squaredDistance+=delta*delta;}
+            if(squaredDistance<nearest){nearest=squaredDistance;selected=index;memcpy(origin,command->points[index].position,sizeof(origin));}
+        }
+        for(int32_t index=1;index<command->count;++index){
+            const float* first=command->points[index-1].position;const float* last=command->points[index].position;
+            double denominator=0,numerator=0;
+            for(int axis=0;axis<3;++axis){const double segment=static_cast<double>(last[axis])-first[axis];denominator+=segment*segment;numerator+=(static_cast<double>(vehicle->position[axis])-first[axis])*segment;}
+            if(!(0.0<numerator && numerator<denominator))continue;
+            const double fraction=numerator/denominator;float projected[4];double squaredDistance=0;
+            for(int axis=0;axis<3;++axis){const double point=first[axis]+fraction*(static_cast<double>(last[axis])-first[axis]);projected[axis]=static_cast<float>(point);const double delta=point-vehicle->position[axis];squaredDistance+=delta*delta;}projected[3]=1;
+            if(squaredDistance<nearest){nearest=squaredDistance;selected=index;memcpy(origin,projected,sizeof(origin));}
+        }
+        // Source lookahead excludes lateral distance from the car to its
+        // path. Borrow a local projected origin; never relocate the real car
+        // or replace the remaining bends with a car-to-future-knot chord.
+        VehicleState projected=*vehicle;projected.position=origin;
+        command->closestPoint=selected;command->closestTicks=nowTicks;
+        float available=driverCommandDistanceThree(command->points[selected].position,origin);
+        for(int32_t index=selected+1;index<command->count;++index)
+            available+=driverCommandDistanceThree(command->points[index-1].position,command->points[index].position);
+        if(distance>=available){
+            // A dense source road can span several native20 command windows.
+            // The next ordinary replan follows its retained road/pose owner.
+            // Until then, do not extrapolate beyond this window across bends
+            // which have not been published to the actuator yet.
+            memcpy(output,command->points[command->count-1].position,sizeof(float)*4);
+            return command->count-1;
+        }
+        return driverCommandPointAtDistance(command,&projected,nowTicks,distance,output);
+    }
+    if(command->count==1){memcpy(output,command->points[0].position,sizeof(float)*4);return 0;}
+    return driverCommandPointAtDistance(command,vehicle,nowTicks,distance,output);
+}
+
 float driverCommandSegmentTime(float distance,float firstSpeed,float secondSpeed)
 {
     if(fabsf(firstSpeed)<=0.0010000000474974513f&&fabsf(secondSpeed)<=0.0010000000474974513f)
         return 9999999.0f;
     const float mean=(firstSpeed+secondSpeed)*0.5f;
     return finiteRatio(distance,mean);
+}
+
+static int32_t driverCommandOwnedClosestPoint(DriverCommand* command,const DriverPhysicsVehicle* context)
+{
+    const auto* movement=context->movement;const int32_t now=movement->bindings.environment->clock->worldTimer;
+    const auto* driver=movement->bindings.owner ? movement->bindings.owner->Driver():nullptr;
+    if(movement->bindings.route && (movement->bindings.route->sourceRoadFlags&2u) &&
+       (!movement->bindings.route->nativePreparedPaths ||
+        (movement->bindings.route->nativePreparedInputVersion>=52u && driver && driver->kind==CAR_DRIVER_AI)) && command->count>=2){
+        float point[4];driverCommandImportedTrafficPointAtDistance(command,movement->bindings.state,now,0,point);
+        return command->closestPoint;
+    }
+    return driverCommandClosestPoint(command,movement->bindings.state,now);
 }
 
 void driverCommandAdvance(DriverCommand* command,const VehicleState* vehicle,
@@ -425,7 +506,7 @@ void driverCommandBlendPredictedPath(DriverCommand* command,const DriverPhysicsV
     const float* acceleration=vehicle->linearAcceleration;
     const float speed=vehicle->speed;
     float totalTime=0.0f;
-    int32_t index=driverCommandClosestPoint(command,vehicle,nowTicks);
+    int32_t index=driverCommandOwnedClosestPoint(command,context);
     if(speed<1.0f||index>=command->count)return;
     do{
         const float* previous=index==command->closestPoint?vehicle->position:command->points[index-1].position;
@@ -445,7 +526,13 @@ void driverCommandBlendPredictedPath(DriverCommand* command,const DriverPhysicsV
         const float originalY=command->points[index].position[1]*weight;
         const float predictedX=predicted[0]*predictedWeight;
         const float predictedY=predicted[1]*predictedWeight;
-        const float changed[4]={originalX+predictedX,originalY+predictedY,0.0f,0.0f};
+        const bool sourcePath=movement->bindings.route && (movement->bindings.route->sourceRoadFlags&2u);
+        // The native forecast is planar. Retain authored height in an
+        // imported copied command so the shared3D finite-segment selector
+        // does not mistake this planar calculation for a drop to worldZ0.
+        const float changed[4]={originalX+predictedX,originalY+predictedY,
+            sourcePath?command->points[index].position[2]:0.0f,
+            sourcePath?command->points[index].position[3]:0.0f};
         const CarRecoverySelection road=command->points[index].road;
         const int32_t lane=command->points[index].laneIndex;
         velocity[0]=nextVelocity[0];velocity[1]=nextVelocity[1];
@@ -517,7 +604,7 @@ float driverCommandPlanSpeed(DriverCommand* command,const DriverPhysicsVehicle* 
         command->points[0].targetSpeed=vehicle->speed;
         distances[0]=driverCommandDistanceTwo(vehicle->position,command->points[0].position);
     }
-    const int32_t first=driverCommandClosestPoint(command,vehicle,movement->bindings.environment->clock->worldTimer);
+    const int32_t first=driverCommandOwnedClosestPoint(command,context);
     if(first>=command->count)return -1.0f;
     if(!finished){
         for(int32_t index=first;index<command->count;++index){
@@ -574,4 +661,208 @@ float driverCommandPlanSpeed(DriverCommand* command,const DriverPhysicsVehicle* 
         weighted=weighted+half*speed;
     }
     return 0.0f<totalDistance?finiteRatio(weighted,totalDistance):-1.0f;
+}
+
+float driverCommandSourceFeasibleSpeed(const DriverCommand* command,
+    const DriverPhysicsVehicle* context,float requested)
+{
+    if(!(requested>0) || command->count<2 || command->lastSpeedPoint>=0)return requested;
+    const auto& actual=*context->movement->bindings.state;
+    DriverCommand plan=*command;float origin[4];
+    driverCommandImportedTrafficPointAtDistance(&plan,&actual,context->movement->bindings.environment->clock->worldTimer,0,origin);
+    const int first=plan.closestPoint;float distance=0,allowed=requested;
+    for(int index=first;index<=driverCommandLastSegment(&plan);++index){
+        distance+=driverCommandDistanceTwo(index==first?origin:plan.points[index-1].position,plan.points[index].position);
+        int previous=index-1,next=index+1;
+        while(previous>=0 && driverCommandDistanceTwo(plan.points[previous].position,plan.points[index].position)==0)--previous;
+        // Decision clones retain their individual metadata. Borrow distinct
+        // geometry for the speed query so a zero-length clone cannot hide
+        // the real bend; no command or marker is removed.
+        if(previous<0 || next>=plan.count || driverCommandDistanceTwo(plan.points[index].position,plan.points[next].position)==0)continue;
+        const float segment=driverCommandDistanceTwo(plan.points[previous].position,plan.points[index].position);
+        const auto feasible=[&](float speed){float finalSpeed=speed;
+            return driverCommandCheckTurn(&plan,context,plan.points[previous].position,plan.points[index].position,
+                plan.points[next].position,&finalSpeed,segment,speed)!=0;};
+        if(feasible(requested))continue;
+        float low=0,high=requested;
+        for(unsigned bit=0;bit<24;++bit){const float middle=low+(high-low)*.5f;
+            if(middle==low || middle==high)break;
+            if(feasible(middle))low=middle;else high=middle;
+        }
+        hp2::Require(feasible(low),"Imported corner speed inverse lost its accepted native turn endpoint");
+        // The native braking estimator is monotone in speed. Evaluating it
+        // at the slower corner gives a conservative reachable-speed envelope
+        // from v_now^2 = v_corner^2 - 2*a*remainingArc, without slowing to a
+        // distant corner's speed immediately. No gain or new tyre law.
+        const float acceleration=driverBrakingAcceleration(context,low);
+        const double square=static_cast<double>(low)*low-2.0*acceleration*distance;
+        if(square>=0 && std::isfinite(square))allowed=std::min(allowed,static_cast<float>(std::sqrt(square)));
+    }
+    return allowed;
+}
+
+// The native resource stores a speed at each lane/road sample. PC AIP speed
+// preferences alone are not that baked driving-line input. Prepare the missing
+// input once for the actual car, instead of replacing its live controller or
+// repeatedly inverting every newly published command.
+struct DriverPreparedRoadSpeeds {
+    struct Node {const CarRecoveryGroup* group;const CarRecoveryPose* pose;};
+    DriverPhysicsVehicle vehicle;
+    const CarRecoveryPointRegistry* registry;
+    std::array<size_t,255> groupFirst;
+    std::vector<Node> nodes;
+    std::array<std::vector<float>,21> lanes;
+
+    explicit DriverPreparedRoadSpeeds(const DriverPhysicsVehicle& input)
+        :vehicle(input),registry(input.movement->bindings.recoveryPoints)
+    {groupFirst.fill(SIZE_MAX);}
+
+    float braking(float speed) const
+    {
+        // The same road input is consumed by the physical driver and Belt.
+        // Its approach envelope cannot assume more braking than Belt's
+        // original -20m/s2 world-acceleration limit can actually deliver.
+        return std::max(driverBrakingAcceleration(&vehicle,speed),-20.0f);
+    }
+
+    void prepareNodes()
+    {
+        if(!nodes.empty())return;
+        size_t count=0;
+        for(size_t i=0;i<registry->groupCount;++i)
+            if(registry->groups[i].category==0)count+=registry->groups[i].poseCount;
+        nodes.reserve(count);
+        for(size_t i=0;i<registry->groupCount;++i){const auto& group=registry->groups[i];
+            if(group.category!=0)continue;
+            hp2::Require(group.id>=0 && group.id<255 && group.poseCount>0,
+                "Prepared road speed input has an invalid native group");
+            groupFirst[group.id]=nodes.size();
+            for(int p=0;p<group.poseCount;++p)nodes.push_back({&group,&group.poses[p]});
+        }
+    }
+    size_t index(const CarRecoveryGroup* group,const CarRecoveryPose* pose) const
+    {
+        if(!group || group->id<0 || group->id>=255 || groupFirst[group->id]==SIZE_MAX)return SIZE_MAX;
+        const int p=carRecoveryOwnedPoseIndex(group,pose);
+        if(p<0)return SIZE_MAX;
+        const size_t at=groupFirst[group->id]+static_cast<size_t>(p);
+        return at<nodes.size() && nodes[at].group==group && nodes[at].pose==pose?at:SIZE_MAX;
+    }
+    size_t adjacent(size_t at,bool forward) const
+    {
+        const auto& node=nodes[at];
+        if(const auto* pose=carRecoveryAdjacentPose(node.group,node.pose,forward?1:0))
+            return index(node.group,pose);
+        // At a native group end the mandatory connection owns continuation.
+        // Optional choices retain their own native decision/command owner.
+        // Coincident decision records are not extra road distance.
+        const int begin=forward?node.group->poseCount-1:0;
+        for(int p=begin;p>=0 && p<node.group->poseCount;p+=forward?-1:1){
+            const auto* pose=&node.group->poses[p];
+            if(p!=begin && driverCommandDistanceTwo(pose->position,node.pose->position)>0)break;
+            const auto* link=carRecoveryPointConnection(registry,pose);
+            if(!link || (link->flags&7u)!=2u || !!(link->flags&8u)==forward)continue;
+            const auto* group=carRecoveryConnectionGroup(registry,link);
+            const auto* next=carRecoveryConnectionPose(registry,link);
+            return index(group,next);
+        }
+        return SIZE_MAX;
+    }
+    void prepareLane(int lane)
+    {
+        auto& stored=lanes[lane];if(!stored.empty())return;
+        prepareNodes();const size_t count=nodes.size();
+        std::vector<float> limits(count,std::numeric_limits<float>::infinity());
+        std::vector<std::array<float,4>> points(count);
+        std::vector<size_t> next(count),previous(count),heads(count,SIZE_MAX),links(count,SIZE_MAX);
+        const bool forward=lane<10 || lane==20;
+        for(size_t i=0;i<count;++i){
+            driverRoadPointPosition(nodes[i].pose,points[i].data(),0,
+                static_cast<float>(nodes[i].pose->laneOffsetsQuantized[lane])/256.0f);
+            next[i]=adjacent(i,forward);previous[i]=adjacent(i,!forward);
+            if(next[i]!=SIZE_MAX){links[i]=heads[next[i]];heads[next[i]]=i;}
+        }
+        DriverCommand nativeQuery{};
+        using Pending=std::pair<float,size_t>;
+        std::priority_queue<Pending,std::vector<Pending>,std::greater<Pending>> pending;
+        for(size_t i=0;i<count;++i){
+            size_t following=next[i];
+            for(int k=0;following!=SIZE_MAX && k<DRIVER_COMMAND_CAPACITY &&
+                driverCommandDistanceTwo(points[i].data(),points[following].data())==0;++k)
+                following=next[following];
+            if(following==SIZE_MAX || following==i)continue;
+            const auto feasible=[&](float speed){
+                size_t before=previous[i];float distance=0;
+                for(int k=0;before!=SIZE_MAX && before!=i && k<DRIVER_COMMAND_CAPACITY;++k){
+                    distance=driverCommandDistanceTwo(points[before].data(),points[i].data());
+                    // CalculateMaxSpeed/PlanSpeed combine nearby nodes until
+                    // their native travel time reaches 0.4 seconds. Density
+                    // subdivisions must not become independent sharp turns.
+                    if(driverCommandSegmentTime(distance,speed,speed)>=0.4000000059604645f ||
+                        previous[before]==SIZE_MAX || k+1==DRIVER_COMMAND_CAPACITY)break;
+                    before=previous[before];
+                }
+                if(before==SIZE_MAX || before==i || !(distance>0))return true;
+                float finalSpeed=speed;
+                return driverCommandCheckTurn(&nativeQuery,&vehicle,points[before].data(),points[i].data(),
+                    points[following].data(),&finalSpeed,distance,speed)!=0;
+            };
+            // 255 is the original unsigned-byte lane-speed domain, not a
+            // new desired speed. An unconstrained line remains unbounded;
+            // actual source speed, car performance and native pace still win.
+            if(feasible(255.0f))continue;
+            float low=0,high=255.0f;
+            for(unsigned bit=0;bit<24;++bit){const float middle=low+(high-low)*.5f;
+                if(middle==low || middle==high)break;
+                if(feasible(middle))low=middle;else high=middle;
+            }
+            hp2::Require(feasible(low),"Prepared native lane speed lost its accepted turn endpoint");
+            limits[i]=low;pending.push({low,i});
+        }
+        // Propagate only a real upcoming corner's braking envelope along
+        // native mandatory links. Labels grow with distance, so the shortest
+        // constrained approach wins even on closed circuits. No lap counter,
+        // random choice, live target or command is retained in this cache.
+        while(!pending.empty()){
+            const auto [speed,at]=pending.top();pending.pop();if(speed!=limits[at])continue;
+            const float acceleration=braking(speed);
+            hp2::Require(std::isfinite(acceleration) && acceleration<0,
+                "Prepared road speed input lost its actual native brake model");
+            for(size_t before=heads[at];before!=SIZE_MAX;before=links[before]){
+                const float distance=driverCommandDistanceTwo(points[before].data(),points[at].data());
+                const double square=static_cast<double>(speed)*speed-2.0*acceleration*distance;
+                const float allowed=static_cast<float>(std::sqrt(square));
+                if(allowed<limits[before]){limits[before]=allowed;pending.push({allowed,before});}
+            }
+        }
+        stored.swap(limits);
+    }
+};
+
+DriverPreparedRoadSpeeds* driverPreparedRoadSpeedsCreate(const DriverPhysicsVehicle* vehicle)
+{
+    if(!vehicle || !vehicle->movement || !vehicle->tuning || !vehicle->movement->bindings.route ||
+       !vehicle->movement->bindings.route->nativePreparedPaths ||
+       !vehicle->movement->bindings.recoveryPoints || !vehicle->movement->bindings.recoveryPoints->groups)return nullptr;
+    return new(std::nothrow) DriverPreparedRoadSpeeds(*vehicle);
+}
+
+void driverPreparedRoadSpeedsDispose(DriverPreparedRoadSpeeds* speeds){delete speeds;}
+
+float driverPreparedRoadSpeed(DriverPreparedRoadSpeeds* speeds,const CarRecoveryGroup* group,
+    const CarRecoveryPose* pose,int32_t lane,float requested)
+{
+    if(!speeds || !(requested>0) || lane<0 || lane>=21 || !group || group->category!=0)return requested;
+    hp2::Require(speeds->registry==speeds->vehicle.movement->bindings.recoveryPoints,
+        "Prepared lane speeds crossed a track/model lifetime");
+    speeds->prepareLane(lane);const size_t index=speeds->index(group,pose);
+    if(index==SIZE_MAX)return requested;
+    const float limit=speeds->lanes[lane][index];if(!std::isfinite(limit))return requested;
+    const auto* position=speeds->vehicle.movement->bindings.state->position;
+    float distance=(pose->position[0]-position[0])*pose->direction[0]+
+        (pose->position[1]-position[1])*pose->direction[1];
+    if(lane>=10 && lane!=20)distance=-distance;
+    if(distance>0){const float acceleration=speeds->braking(limit);
+        return std::min(requested,static_cast<float>(std::sqrt(static_cast<double>(limit)*limit-2.0*acceleration*distance)));}
+    return std::min(requested,limit);
 }

@@ -497,13 +497,18 @@ float* mellovatorComputeDerivatives(const Mellovator* component, float derivativ
 
 void mellovatorGroundHeightsAndPositions(Mellovator* component, float positions[4][4], float heights[4])
 {
+    const auto* topology=component->terrain->topology;
+    const bool bodyWindow=topology->nativePreparedInputVersion>=54u && topology->importedBoundaryOrderCount &&
+        component->terrain->importedBoundaryOrdinal>=0 &&
+        static_cast<size_t>(component->terrain->importedBoundaryOrdinal)<topology->importedBoundaryOrderCount;
+    const auto elevation=bodyWindow?terrainSurfaceElevationInWindow:terrainSurfaceElevation;
     for (int wheel = 0; wheel < 4; ++wheel) {
         float lever[4];
         wheelLever(component, wheel, lever);
         vectorMatrixTransformPoint(positions[wheel], component->body->motion.orientation, lever);
         for (int axis = 0; axis < 4; ++axis)
             positions[wheel][axis] = bScalarAdd(positions[wheel][axis], component->body->motion.position[axis]);
-        heights[wheel] = terrainSurfaceElevation(component->terrain, positions[wheel], NULL,
+        heights[wheel] = elevation(component->terrain, positions[wheel], NULL,
                                                   component->groundNormal[wheel], NULL);
     }
 }

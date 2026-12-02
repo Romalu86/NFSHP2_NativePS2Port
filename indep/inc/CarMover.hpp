@@ -57,6 +57,12 @@ typedef struct BeltMover {
     WheelTrail* trails[4];
     WheelTrailStore localTrailStore;
     WheelTrail localTrails[16];
+    /* Derived PC-road parameterization of this same <=20-knot curve.
+     * Rebuilt after a curve/start change or restore; no replay state. */
+    double sourceArcLengths[20];
+    double sourceArcStart;
+    float sourceArcScale;
+    int32_t sourceArcReady;
 } BeltMover;
 
 int32_t beltMoverInitialize(BeltMover* mover, struct CarMovement* movement);

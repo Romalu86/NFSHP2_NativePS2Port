@@ -6,6 +6,7 @@
 #include "indep/inc/Car.hpp"
 #include "indep/inc/Table.hpp"
 #include "indep/inc/TrackPath.hpp"
+#include "indep/inc/Track.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/RaceCoordinator.hpp"
 #include "indep/inc/World.hpp"
@@ -28,6 +29,7 @@
 #include "indep/inc/CarInfo.hpp"
 #include "indep/inc/CameraMover.hpp"
 #include "indep/src/speech/mgr.hpp"
+#include <algorithm>
 #include <cmath>
 
 // Complete released2289F8: eight canonical racer rows, resetPending+64 and
@@ -80,6 +82,7 @@ float pursuitManagerRadarIntensity(const PursuitManager* manager,const Car* car,
 #include "indep/inc/PhysicsCar.hpp"
 
 #include <limits.h>
+#include <limits>
 #include <math.h>
 #include <string.h>
 #include "bware/inc/bChunk.hpp"
@@ -100,6 +103,7 @@ struct PursuitRoadBlockCatalog {
     std::vector<PursuitRoadBlockSite> sites;
     std::vector<PursuitRoadBlock> blocks;
     std::vector<int32_t> bySite;
+    std::vector<std::array<float,2>> layoutWidths;
     size_t count=0;
 };
 
@@ -111,12 +115,127 @@ struct PursuitSpeedTrapCatalog {
 };
 
 struct PursuitManagerOwnedState {
+    const TrackScenarioCatalog* sourceCourse=nullptr;
+    hp2::NativeTrackWorldFrame trackWorldFrame{};
     PursuitCollisionContext collision{};
     std::array<PursuitCollisionEntry,7> entries{};
     std::array<PursuitCollisionEntry*,7> indexed{};
     std::array<PursuitSpikeStrip,PURSUIT_SPIKE_INITIAL_COUNT> strips{};
     PursuitSpikeRegistry spikes{};
 };
+
+namespace {
+const TrackSourceMarker* sourcePoliceSiteInCatalog(const TrackScenarioCatalog* course,uint32_t kind,size_t ordinal)
+{
+    if(!course)return nullptr;
+    for(size_t i=0;i<course->sourceMarkerCount;++i) {
+        const auto& marker=course->sourceMarkers[i];
+        if(marker.sourceKind!=kind || marker.tree!=-1 || marker.event!=-1)continue;
+        if(!ordinal--)return &marker;
+    }
+    return nullptr;
+}
+
+const TrackSourceMarker* sourcePoliceSite(const PursuitManager* manager,uint32_t kind,size_t ordinal)
+{
+    return sourcePoliceSiteInCatalog(manager && manager->ownedState ? manager->ownedState->sourceCourse:nullptr,kind,ordinal);
+}
+
+bool policeSiteGround(TerrainSurface* surface,const float point[2],const TrackSourceMarker* source)
+{
+    if(!source)return terrainSurfaceHasGround(surface,point);
+    // Source marker height selects its road layer, never the PS2 car origin.
+    const float query[4]={point[0],point[1],source->position[2],1.0f};bool found=false;
+    (void)terrainSurfaceElevation(surface,query,nullptr,nullptr,&found);return found;
+}
+
+bool policeSiteRoad(CarRecoverySelection* selected,const CarRecoveryPointRegistry* road,
+    const float point[2],const TrackSourceMarker* source)
+{
+    if(!source)return carRecoverySelectPose(selected,road,point,0,0,0.0f)!=0;
+    // Authored PC roads can cross in XY. PC markers use their actual3D path.
+    float closest=std::numeric_limits<float>::max();*selected={};
+    for(size_t i=0;i<road->groupCount;++i) {
+        const auto& group=road->groups[i];if(group.category!=0)continue;
+        for(int n=0;n<group.poseCount;++n) {
+            const auto& pose=group.poses[n];float squared=0;
+            for(unsigned axis=0;axis<3;++axis){const float d=pose.position[axis]-source->position[axis];squared+=d*d;}
+            if(squared<closest){closest=squared;selected->group=&group;selected->pose=&pose;}
+        }
+    }
+    return selected->pose!=nullptr;
+}
+
+void policeRoadBlockReference(const PursuitRoadBlockSite& site,const CarRecoveryPose& pose,float point[2])
+{
+    const float x=site.position[0]-pose.position[0],y=site.position[1]-pose.position[1];
+    carRoadPreviewPointXY(&pose,point,x*pose.direction[0]+y*pose.direction[1],0.0f);
+}
+
+bool policeRoadBlockFloorWidths(TerrainSurface& surface,const PursuitRoadBlockSite& site,
+    const CarRecoveryPose& pose,std::array<float,2>& widths)
+{
+    // AIP lateral limits can include a cliff or another level. The PAL
+    // patterns need usable finite floor at this actual longitudinal station,
+    // not an extension of its nearest plane. Keep the original PCW/layer and
+    // connect only source faces sharing a real three-dimensional edge.
+    float base[2];policeRoadBlockReference(site,pose,base);
+    const float query[4]{base[0],base[1],site.sourceMarker->position[2],1};bool found=false;
+    (void)terrainSurfaceElevationInWindow(&surface,query,nullptr,nullptr,&found);
+    if(!found)return false;
+    // lastGround is only a fast cache: a boundary/flag1 hit can leave the
+    // previous marker face there. Borrow the actual selected physical face.
+    const auto* topology=surface.topology;const auto* selected=terrainSurfaceImportedGround(&surface,query);
+    if(!selected)return false;
+    const auto anchor=selected-topology->importedGround;
+    if(anchor<0 || static_cast<size_t>(anchor)>=topology->importedGroundCount)return false;
+    struct Span {double first,last;size_t polygon;bool connected;};std::vector<Span> spans;
+    const double across[2]{pose.direction[1],-pose.direction[0]};
+    for(size_t i=0;i<topology->importedGroundCount;++i) {
+        TerrainPolygon owner{};owner.encoded=topology->polygons+i;
+        if(!terrainImportedLayerAllows(&surface,&owner))continue;
+        const auto& ground=topology->importedGround[i];const unsigned count=(owner.encoded->flags&16u)?4u:3u;
+        double area=0;for(unsigned edge=0;edge<count;++edge){const auto* a=ground.corners[edge];const auto* b=ground.corners[(edge+1)%count];area+=double(a[0])*b[1]-double(b[0])*a[1];}
+        if(area==0)continue;const double winding=area>0?1.0:-1.0;
+        double first=-double(pose.halfWidths[0]),last=pose.halfWidths[1];
+        for(unsigned edge=0;edge<count && first<=last;++edge) {
+            const auto* a=ground.corners[edge];const auto* b=ground.corners[(edge+1)%count];
+            const double x=double(b[0])-a[0],y=double(b[1])-a[1];
+            const double side=(x*(double(base[1])-a[1])-y*(double(base[0])-a[0]))*winding;
+            const double rate=(x*across[1]-y*across[0])*winding;
+            if(rate>0)first=std::max(first,-side/rate);
+            else if(rate<0)last=std::min(last,-side/rate);
+            else if(side<0){first=1;last=0;}
+        }
+        const bool anchored=i==static_cast<size_t>(anchor) && first<=0 && last>=0;
+        // A line through a mesh vertex crosses zero-length faces in its
+        // triangle fan. Retain those closed intervals for real shared-edge
+        // connectivity; discarding them can sever two valid road halves.
+        if(first<=last)spans.push_back({first,last,i,anchored});
+    }
+    const auto samePoint=[](const float* a,const float* b){return a[0]==b[0] && a[1]==b[1] && a[2]==b[2];};
+    const auto sharedEdge=[&](size_t a,size_t b) {
+        const auto& first=topology->importedGround[a];const auto& second=topology->importedGround[b];
+        const unsigned firstCount=(topology->polygons[a].flags&16u)?4u:3u,secondCount=(topology->polygons[b].flags&16u)?4u:3u;
+        for(unsigned i=0;i<firstCount;++i)for(unsigned j=0;j<secondCount;++j)
+            if((samePoint(first.corners[i],second.corners[j]) && samePoint(first.corners[(i+1)%firstCount],second.corners[(j+1)%secondCount])) ||
+               (samePoint(first.corners[i],second.corners[(j+1)%secondCount]) && samePoint(first.corners[(i+1)%firstCount],second.corners[j])))return true;
+        return false;
+    };
+    bool changed=true;while(changed){changed=false;for(auto& candidate:spans)if(!candidate.connected)
+        for(const auto& retained:spans)if(retained.connected && candidate.first<=retained.last && retained.first<=candidate.last &&
+            sharedEdge(candidate.polygon,retained.polygon)){candidate.connected=true;changed=true;break;}}
+    double first=0,last=0;bool anchored=false;
+    for(const auto& span:spans)if(span.connected){first=std::min(first,span.first);last=std::max(last,span.last);anchored=true;}
+    if(!anchored || first>0 || last<0 || !(first<last))return false;
+    // Transport exact clipped endpoints to binary32 inward, never extend the
+    // finite source polygon by a rounding unit or a guessed safety margin.
+    float lower=static_cast<float>(first),upper=static_cast<float>(last);
+    if(double(lower)<first)lower=std::nextafter(lower,std::numeric_limits<float>::infinity());
+    if(double(upper)>last)upper=std::nextafter(upper,-std::numeric_limits<float>::infinity());
+    widths={-lower,upper};return widths[0]>=0 && widths[1]>=0 && widths[0]+widths[1]>0;
+}
+}
 
 // CopManager PAL2235F8..2239E4. All three source pools and their canonical
 // views are retained once. Runtime source fields are initialized in source
@@ -128,6 +247,8 @@ PursuitManager::PursuitManager(const hp2::PursuitConstructionBindings& b)
         b.trackBytes && b.trackSize && b.race->route && b.objects,
         "CopManager has incomplete loaded World owners");
     auto state=std::make_unique<PursuitManagerOwnedState>();
+    state->sourceCourse=b.sourceCourse;
+    if(b.trackWorldFrame)state->trackWorldFrame=*b.trackWorldFrame;
     world=b.world;clock=b.clock;simulation=b.simulation;race=b.race;parameters=b.parameters;
     // PAL225664/22567C reads the live RaceCoordinator at GP-56C8, then
     // its state at +0. Frontend flow state4 is ordinary gameplay, while
@@ -142,10 +263,14 @@ PursuitManager::PursuitManager(const hp2::PursuitConstructionBindings& b)
     spikes=&state->spikes;
     pursuitSpikeRegistryInitialize(spikes,state->strips.data(),state->strips.size(),b.terrain,
         b.objects);
+    spikes->sourceCourse=b.sourceCourse;
+    // Make the constructed private source borrows available while loading;
+    // the unique_ptr still owns this allocation until every load succeeds.
+    ownedState=state.get();
     try {
         hp2::Require(pursuitManagerBindGroupStorage(this,b.groups)==WORLD_SERVICES_OK,
             "CopManager pursuit pool could not be constructed");
-        hp2::Require(pursuitManagerLoadRoadBlockSites(this,b.trackBytes,b.trackSize,b.road,b.terrain)==WORLD_SERVICES_OK,
+        hp2::Require(pursuitManagerLoadRoadBlockSites(this,b.trackBytes,b.trackSize,b.road,b.terrain,b.sourceCourse)==WORLD_SERVICES_OK,
             "CopManager authored road-block sites are invalid");
         hp2::Require(pursuitManagerLoadSpeedTrapSites(this,b.trackBytes,b.trackSize,b.road,b.terrain)==WORLD_SERVICES_OK,
             "CopManager authored speed-trap sites are invalid");
@@ -176,7 +301,7 @@ PursuitManager::PursuitManager(const hp2::PursuitConstructionBindings& b)
         if(ownedGroups)pursuitManagerDisposeGroupStorage(this);
         pursuitSpikeRegistryDispose(spikes);
         pursuitManagerDisposeRoadBlockSites(this);pursuitManagerDisposeSpeedTrapSites(this);
-        collision=nullptr;spikes=nullptr;throw;
+        collision=nullptr;spikes=nullptr;ownedState=nullptr;throw;
     }
     ownedState=state.release();
 }
@@ -219,8 +344,21 @@ PursuitCollisionEntry* PursuitCreateCop(PursuitManager& manager,RaceDriverInfo* 
         const uint32_t wanted=manager.parameters->reverse?2u:1u;
         if(manager.speedTrapCatalog)for(size_t i=0;i<manager.speedTrapCatalog->count;++i) {
             const auto& trap=manager.speedTrapCatalog->traps[i];if(!(trap.flags&wanted))continue;
-            const float position[3]={trap.position[0],trap.position[1],0.0f};
-            const auto heading=static_cast<uint16_t>(trap.heading-0x7d00u);
+            const auto* source=trap.site?trap.site->sourceMarker:nullptr;
+            const float position[3]={trap.position[0],trap.position[1],source?source->position[2]:0.0f};
+            const auto heading=source ? vectorAtan2Angle(source->forward[0],source->forward[1]) :
+                static_cast<uint16_t>(trap.heading-0x7d00u);
+            auto* terrain=car->Movement()->bindings.environment->contact.terrain;
+            if(source && terrain && terrain->topology && terrain->topology->importedBoundaryOrderCount &&
+                terrain->topology->nativePreparedInputVersion>=62u) {
+                // This is the initial transfer from the racing grid to the
+                // authored player-cop site, not continuous road traversal.
+                // A repeated compartment can contain both positions while
+                // its two PCW occurrences have different neighbours. Drop
+                // the grid occurrence before Place chooses the site's own
+                // authored path seed; ordinary recoveries retain their window.
+                terrainSurfaceReset(terrain);
+            }
             Require(carMovementPlaceAndNotify(car->Movement(),car->Driver(),position,heading,0.0f)==CAR_MOVEMENT_OK,
                 "PlayerCop speed-trap placement failed");break;
         }
@@ -256,24 +394,111 @@ WorldServicesResult pursuitManagerInitializeSpeedTraps(PursuitManager* manager,
         catalog->bySite[i]=-1;
         const auto& site=catalog->sites[i];
         TerrainSurface ground;terrainSurfaceInitialize(&ground,terrain);
-        if(!terrainSurfaceHasGround(&ground,site.position)){terrainSurfaceDispose(&ground);continue;}
+        if(!policeSiteGround(&ground,site.position,site.sourceMarker)){terrainSurfaceDispose(&ground);continue;}
         if(catalog->count>=catalog->traps.size()) {
             terrainSurfaceDispose(&ground);return manager->result=WORLD_SERVICES_CAPACITY;
         }
         PursuitSpeedTrap& trap=catalog->traps[catalog->count];
-        TrackRouteLocation location;trackRouteLocationAtPoint(road->route,&location,site.position);
+        TrackRouteLocation location;trackRouteLocationInitialize(&location);
+        if(site.sourceMarker)trackRouteUpdateGroundLocation(road->route,&location,site.sourceMarker->position);
+        else trackRouteUpdateLocation(road->route,&location,site.position);
         trap.routeDistance=location.distance;trap.flags=0;
         trap.position[0]=site.position[0];trap.position[1]=site.position[1];trap.officer=nullptr;
         if(site.authoredFlagFirst)trap.flags|=1u;
         else if(site.authoredFlagSecond)trap.flags|=2u;
         CarRecoverySelection selection{};
-        if(!carRecoverySelectPose(&selection,road,site.position,0,0,0.0f) || !selection.pose) {
+        if(!policeSiteRoad(&selection,road,site.position,site.sourceMarker) || !selection.pose) {
             terrainSurfaceDispose(&ground);return manager->result=WORLD_SERVICES_INVALID_BINDING;
         }
         VectorPolar2 heading;vectorPolarFromCartesian2(&heading,selection.pose->direction);
-        trap.heading=heading.angle;trap.site=&site;
+        trap.heading=site.sourceMarker ? vectorAtan2Angle(site.sourceMarker->forward[0],site.sourceMarker->forward[1]) : heading.angle;
+        trap.site=&site;
         catalog->bySite[i]=static_cast<int32_t>(catalog->count++);
         terrainSurfaceDispose(&ground);
+    }
+    if(manager->parameters && manager->parameters->specialPursuit && (road->route->sourceRoadFlags&2u)) {
+        // PC kind1 police sites belong to this selected layout, but carry no
+        // PAL forward/backward player-start flags. The converter's appended
+        // INI PlayerCop1 is a different PC start rule. For native Be the Cop,
+        // bind the nearest real police site ahead of the racing grid to the
+        // actual starting line. A nearby site inside/behind the cohort would
+        // make its front racers drive away from the player at the start.
+        // Only this World's mutable trap flags change; source sites/markers
+        // and every ordinary pursuit mode retain their authored values.
+        const auto* course=manager->ownedState?manager->ownedState->sourceCourse:nullptr;
+        const auto* start=course?trackSourceMarkerFind(course,hashString(manager->parameters->reverse?
+            "BackwardStartLine":"ForwardStartLine"),0):nullptr;
+        if(!start)return manager->result=WORLD_SERVICES_INVALID_BINDING;
+        const TrackSourceMarker* racingGrid[8]{};unsigned racingCount=0;
+        const auto gridKey=hashString(manager->parameters->reverse?"BackwardStartingPosition":"ForwardStartingPosition");
+        if(manager->parameters->driverCount<0 || (manager->parameters->driverCount && !manager->parameters->drivers))
+            return manager->result=WORLD_SERVICES_INVALID_BINDING;
+        for(int32_t i=0;i<manager->parameters->driverCount;++i) {
+            const auto& driver=manager->parameters->drivers[i];
+            if(driver.eliminated>0 || driver.driverClass!=2)continue;
+            if(racingCount>=8 || driver.startingPosition<1 || driver.startingPosition>8)
+                return manager->result=WORLD_SERVICES_INVALID_BINDING;
+            const auto* grid=trackSourceMarkerFind(course,gridKey,static_cast<uint32_t>(driver.startingPosition-1));
+            if(!grid)return manager->result=WORLD_SERVICES_INVALID_BINDING;
+            racingGrid[racingCount++]=grid;
+        }
+        PursuitSpeedTrap* selected=nullptr;double closest=std::numeric_limits<double>::max();
+        const bool routeStart=road->route->nativePreparedInputVersion>=62u;
+        float startDistance=0.0f,frontGridDistance=-std::numeric_limits<float>::max();
+        if(routeStart) {
+            TrackRouteLocation location{};trackRouteLocationInitialize(&location);
+            trackRouteUpdateGroundLocation(road->route,&location,start->position);
+            if(!location.node || location.distance<0.0f || !(road->route->length>0.0f))
+                return manager->result=WORLD_SERVICES_INVALID_BINDING;
+            startDistance=location.distance;
+            for(unsigned racer=0;racer<racingCount;++racer) {
+                trackRouteLocationInitialize(&location);
+                trackRouteUpdateGroundLocation(road->route,&location,racingGrid[racer]->position);
+                if(!location.node || location.distance<0.0f)return manager->result=WORLD_SERVICES_INVALID_BINDING;
+                const float along=road->route->sourceDriveCircuit?
+                    trackRouteDistanceDifference(road->route,location.distance,startDistance):location.distance-startDistance;
+                frontGridDistance=std::max(frontGridDistance,along);
+            }
+            if(!racingCount)frontGridDistance=0.0f;
+        }
+        for(size_t i=0;i<catalog->count;++i) {
+            auto& trap=catalog->traps[i];const auto* source=trap.site?trap.site->sourceMarker:nullptr;
+            if(!source || source->sourceKind!=1 || source->tree!=-1 || source->event!=-1)continue;
+            if(routeStart) {
+                // Select the next real police site along the selected road.
+                // Across a mountain, bridge or hairpin, Euclidean proximity
+                // and a starting-grid tangent can select a site kilometres
+                // away in travel order. Imported forward/backward layouts
+                // already encode increasing travel order independently;
+                // only circuits wrap past the origin.
+                if(!std::isfinite(trap.routeDistance) || trap.routeDistance<0.0f)continue;
+                float along=trap.routeDistance-startDistance;
+                if(road->route->sourceDriveCircuit) {
+                    along=std::fmod(along,road->route->length);
+                    if(along<0.0f)along+=road->route->length;
+                }
+                if(along>frontGridDistance && along<closest){closest=along;selected=&trap;}
+                continue;
+            }
+            bool ahead=true;
+            for(unsigned racer=0;racer<racingCount;++racer) {
+                const auto& grid=*racingGrid[racer];
+                const double along=(double(source->position[0])-grid.position[0])*grid.forward[0]+
+                    (double(source->position[1])-grid.position[1])*grid.forward[1];
+                if(!(along>0)){ahead=false;break;}
+            }
+            if(!ahead)continue;
+            double squared=0;
+            for(unsigned axis=0;axis<3;++axis) {
+                const double delta=double(source->position[axis])-double(start->position[axis]);
+                squared+=delta*delta;
+            }
+            if(squared<closest){closest=squared;selected=&trap;}
+        }
+        if(!selected)return manager->result=WORLD_SERVICES_INVALID_BINDING;
+        const uint32_t wanted=manager->parameters->reverse?2u:1u;
+        for(size_t i=0;i<catalog->count;++i)catalog->traps[i].flags&=~wanted;
+        selected->flags|=wanted;
     }
     return manager->result=WORLD_SERVICES_OK;
 }
@@ -296,7 +521,8 @@ WorldServicesResult pursuitManagerLoadSpeedTrapSites(PursuitManager* manager,con
         if(!encoded.id)return pursuitManagerInitializeSpeedTraps(manager,road,terrain);
         hp2::Require(encoded.size>=4,"Truncated speed-trap catalogue");
         const uint8_t* data=bytes.data()+encoded.payloadOffset;const uint32_t count=hp2::ReadU32(data);
-        hp2::Require(count<=64 && encoded.size==4+static_cast<size_t>(count)*32,
+        hp2::Require((count<=64 || (road && road->route && (road->route->sourceRoadFlags&2u))) &&
+            count<=(encoded.size-4)/32 && encoded.size==4+static_cast<size_t>(count)*32,
             "Speed-trap catalogue exceeds source capacity or has a partial record");
         std::unique_ptr<PursuitSpeedTrapCatalog> catalog(new PursuitSpeedTrapCatalog);
         catalog->sites.resize(count);catalog->traps.resize(count);catalog->bySite.resize(count,-1);
@@ -307,8 +533,11 @@ WorldServicesResult pursuitManagerLoadSpeedTrapSites(PursuitManager* manager,con
                 const uint32_t bits=hp2::ReadU32(record+16+axis*4);memcpy(&site.position[axis],&bits,sizeof(bits));
                 hp2::Require(std::isfinite(site.position[axis]),"Non-finite speed-trap coordinate");
             }
+            if(manager->ownedState)manager->ownedState->trackWorldFrame.Point(site.position);
             const uint32_t first=hp2::ReadU32(record+24),second=hp2::ReadU32(record+28);
             memcpy(&site.authoredFlagFirst,&first,sizeof(first));memcpy(&site.authoredFlagSecond,&second,sizeof(second));
+            site.sourceMarker=(site.authoredFlagFirst || site.authoredFlagSecond) ?
+                sourcePoliceSite(manager,6,0):sourcePoliceSite(manager,1,i);
         }
         manager->speedTrapCatalog=catalog.release();
         const auto result=pursuitManagerInitializeSpeedTraps(manager,road,terrain);
@@ -345,9 +574,16 @@ WorldServicesResult pursuitManagerFindSuitableSpeedTrap(PursuitManager* manager,
     auto* catalog=manager->speedTrapCatalog;
     if(!catalog || !catalog->count)return manager->result=WORLD_SERVICES_OK;
     if(!manager->world || !manager->race || !manager->race->route || !(manager->race->route->length>0.0f) ||
-        catalog->count>64)return manager->result=WORLD_SERVICES_INVALID_BINDING;
+        catalog->count>catalog->traps.size() ||
+        (catalog->count>64 && !(manager->race->route->sourceRoadFlags&2u)))
+        return manager->result=WORLD_SERVICES_INVALID_BINDING;
     const float length=manager->race->route->length;
-    std::array<float,64> scores{};
+    std::array<float,64> nativeScores{};
+    // Original tracks retain the original fixed scratch storage. Larger
+    // imported tables use their checked authored record count, preserving
+    // the same RNG draw, cyclic evaluation and strict-best selection order.
+    std::vector<float> sourceScores(catalog->count>nativeScores.size()?catalog->count:0);
+    float* scores=sourceScores.empty()?nativeScores.data():sourceScores.data();
     size_t index=worldRandomBounded(manager->world,static_cast<uint32_t>(catalog->count));
     for(size_t step=0;step<catalog->count;++step) {
         index=(index+1)%catalog->count;scores[index]=0.0f;
@@ -385,7 +621,7 @@ WorldServicesResult pursuitManagerInitializeRoadBlocks(PursuitManager* manager,
 {
     if(!manager || !manager->parameters)return WORLD_SERVICES_INVALID_BINDING;
     PursuitRoadBlockCatalog* catalog=manager->roadBlockCatalog;
-    if(catalog)catalog->count=0;
+    if(catalog){catalog->count=0;catalog->layoutWidths.assign(catalog->sites.size(),{});}
     if(!catalog || !manager->parameters->roadBlocksEnabled)return manager->result=WORLD_SERVICES_OK;
     if(!road || !road->route || !terrain)return manager->result=WORLD_SERVICES_INVALID_BINDING;
     for(size_t i=0;i<catalog->sites.size();++i) {
@@ -395,14 +631,20 @@ WorldServicesResult pursuitManagerInitializeRoadBlocks(PursuitManager* manager,
             (site.directionEligibility==1 && manager->parameters->reverse==0) && !
             (site.directionEligibility==2 && manager->parameters->reverse!=0))continue;
         CarRecoverySelection selection{};
-        if(!carRecoverySelectPose(&selection,road,site.position,0,0,0.0f))continue;
+        if(!policeSiteRoad(&selection,road,site.position,site.sourceMarker))continue;
         const CarRecoveryPose* pose=selection.pose;
         if(!pose || !selection.group)return manager->result=WORLD_SERVICES_INVALID_BINDING;
-        const float width=pose->halfWidths[0]+pose->halfWidths[1];
-        if(width<9.0f)continue;
+        std::array<float,2> widths{{pose->halfWidths[0],pose->halfWidths[1]}};
+        float width=widths[0]+widths[1];
+        if(width<9.0f && !site.sourceMarker)continue;
         TerrainSurface surface;terrainSurfaceInitialize(&surface,terrain);
-        const bool grounded=terrainSurfaceHasGround(&surface,site.position);
+        const bool grounded=policeSiteGround(&surface,site.position,site.sourceMarker);
         if(!grounded){terrainSurfaceDispose(&surface);continue;}
+        if(site.sourceMarker && terrain->importedGroundCount && !policeRoadBlockFloorWidths(surface,site,*pose,widths)) {
+            terrainSurfaceDispose(&surface);continue;
+        }
+        width=widths[0]+widths[1];catalog->layoutWidths[i]=widths;
+        if(width<9.0f){terrainSurfaceDispose(&surface);continue;}
         if(catalog->count==catalog->blocks.size()) {
             terrainSurfaceDispose(&surface);return manager->result=WORLD_SERVICES_CAPACITY;
         }
@@ -416,10 +658,15 @@ WorldServicesResult pursuitManagerInitializeRoadBlocks(PursuitManager* manager,
         const float along=dx*pose->direction[0]+dy*pose->direction[1];
         const float across=(pose->halfWidths[1]-pose->halfWidths[0])*0.5f;
         carRoadPreviewPointXY(pose,block.groundPoint,along,across);
+        if(site.sourceMarker) {
+            block.groundPoint[0]=site.position[0];block.groundPoint[1]=site.position[1];
+            block.groundPoint[2]=site.sourceMarker->position[2];
+        }
         block.across[0]=pose->direction[1];block.across[1]=-pose->direction[0];
         block.entries[0]=nullptr;block.entries[1]=nullptr;
-        TrackRouteLocation location;
-        trackRouteLocationAtPoint(road->route,&location,block.groundPoint);
+        TrackRouteLocation location;trackRouteLocationInitialize(&location);
+        if(site.sourceMarker)trackRouteUpdateGroundLocation(road->route,&location,block.groundPoint);
+        else trackRouteUpdateLocation(road->route,&location,block.groundPoint);
         block.routeDistance=location.distance;
         catalog->bySite[i]=static_cast<int32_t>(catalog->count++);
         terrainSurfaceDispose(&surface);
@@ -430,7 +677,7 @@ WorldServicesResult pursuitManagerInitializeRoadBlocks(PursuitManager* manager,
 // Native file/chunk ownership boundary. The28-byte wire record is decoded
 // explicitly, never cast into a runtime object or kept as a packed blob.
 WorldServicesResult pursuitManagerLoadRoadBlockSites(PursuitManager* manager,const uint8_t* track,size_t size,
-    const CarRecoveryPointRegistry* road,TerrainTopology* terrain)
+    const CarRecoveryPointRegistry* road,TerrainTopology* terrain,const TrackScenarioCatalog* sourceCourse)
 {
     if(!manager || !track || !size || manager->roadBlockCatalog || manager->groupCount)
         return WORLD_SERVICES_INVALID_BINDING;
@@ -449,7 +696,8 @@ WorldServicesResult pursuitManagerLoadRoadBlockSites(PursuitManager* manager,con
         hp2::Require(count<=(encoded.size-4)/28 && encoded.size==4+static_cast<size_t>(count)*28,
             "Partial authored road-block record");
         std::unique_ptr<PursuitRoadBlockCatalog> catalog(new PursuitRoadBlockCatalog);
-        catalog->sites.resize(count);catalog->blocks.resize(count<64 ? count : 64);catalog->bySite.resize(count,-1);
+        const bool sourceSites=road && road->route && (road->route->sourceRoadFlags&2u);
+        catalog->sites.resize(count);catalog->blocks.resize(sourceSites?count:std::min(count,64u));catalog->bySite.resize(count,-1);
         for(size_t i=0;i<count;++i) {
             const uint8_t* record=data+4+i*28;auto& site=catalog->sites[i];
             memcpy(site.name,record,16);site.name[16]=0;
@@ -457,9 +705,16 @@ WorldServicesResult pursuitManagerLoadRoadBlockSites(PursuitManager* manager,con
                 const uint32_t bits=hp2::ReadU32(record+16+axis*4);memcpy(site.position+axis,&bits,4);
                 hp2::Require(std::isfinite(site.position[axis]),"Non-finite authored road-block point");
             }
+            if(manager->ownedState)manager->ownedState->trackWorldFrame.Point(site.position);
             const uint32_t flags=hp2::ReadU32(record+24);
             site.directionEligibility=flags&3u;site.authoredPattern=(flags>>2)&3u;
             site.authoredOption6C=(flags>>4)&3u;site.initiallyActive=(flags>>6)&1u;
+            site.sourceMarker=sourceCourse ? sourcePoliceSiteInCatalog(sourceCourse,3,i):sourcePoliceSite(manager,3,i);
+            if(site.sourceMarker) {
+                // The canonical marker already carries the loaded world
+                // frame, including callers without a live manager state.
+                site.position[0]=site.sourceMarker->position[0];site.position[1]=site.sourceMarker->position[1];
+            }
         }
         manager->roadBlockCatalog=catalog.release();
         const auto result=pursuitManagerInitializeRoadBlocks(manager,road,terrain);
@@ -476,6 +731,69 @@ PursuitRoadBlock* pursuitManagerRoadBlockBySite(const PursuitManager* manager,in
     if(static_cast<size_t>(authoredIndex)>=catalog.bySite.size())return nullptr;
     const int32_t index=catalog.bySite[static_cast<size_t>(authoredIndex)];
     return index<0 ? nullptr : &catalog.blocks[static_cast<size_t>(index)];
+}
+
+bool pursuitManagerRoadBlockWidthInputs(const PursuitManager* manager,int32_t authoredIndex,float widths[2])
+{
+    if(!manager || !manager->roadBlockCatalog || !widths || authoredIndex<0)return false;
+    const auto& values=manager->roadBlockCatalog->layoutWidths;
+    if(static_cast<size_t>(authoredIndex)>=values.size())return false;
+    const auto& value=values[static_cast<size_t>(authoredIndex)];
+    widths[0]=value[0];widths[1]=value[1];return value[0]>=0 && value[1]>=0 && value[0]+value[1]>0;
+}
+
+WorldServicesResult pursuitManagerBindSourceTrackGraph(PursuitManager* manager,
+    TrackGraph* graph,const CarRecoveryPointRegistry* road)
+{
+    if(!manager || !graph || !road || !road->route)return WORLD_SERVICES_INVALID_BINDING;
+    if(!(road->route->sourceRoadFlags&2u))return WORLD_SERVICES_OK;
+    // Preserve a complete legacy native annotation stream, including its
+    // authored ordering. Only source tables which exceed/lose six-bit slots
+    // need the derived full-index graph bindings.
+    std::vector<bool> seenTraps(manager->speedTrapCatalog?manager->speedTrapCatalog->sites.size():0,false);
+    std::vector<bool> seenBlocks(manager->roadBlockCatalog?manager->roadBlockCatalog->sites.size():0,false);
+    for(size_t i=0;i<trackGraphEdgeCount(graph);++i){
+        int32_t values[8]{};const int32_t *blocks=nullptr,*traps=nullptr;size_t blockCount=0,trapCount=0;
+        if(!trackGraphInspectEdge(graph,i,values,&blocks,&blockCount,&traps,&trapCount))return WORLD_SERVICES_INVALID_BINDING;
+        for(size_t n=0;n<blockCount;++n)if(blocks[n]>=0 && static_cast<size_t>(blocks[n])<seenBlocks.size())seenBlocks[blocks[n]]=true;
+        for(size_t n=0;n<trapCount;++n)if(traps[n]>=0 && static_cast<size_t>(traps[n])<seenTraps.size())seenTraps[traps[n]]=true;
+    }
+    bool complete=true;
+    if(const auto* traps=manager->speedTrapCatalog)for(size_t i=0;i<traps->sites.size();++i)
+        if(traps->bySite[i]>=0 && !seenTraps[i])complete=false;
+    if(const auto* blocks=manager->roadBlockCatalog)for(size_t i=0;i<blocks->sites.size();++i)
+        if(blocks->bySite[i]>=0 && !seenBlocks[i])complete=false;
+    if(complete)return WORLD_SERVICES_OK;
+    struct Binding {CarRecoverySelection road;int32_t site,block;};
+    std::vector<Binding> bindings;
+    const auto retain=[&](int32_t siteIndex,int32_t roadBlock,const float point[2],const TrackSourceMarker* source) {
+        CarRecoverySelection selection{};
+        if(!policeSiteRoad(&selection,road,point,source))return WORLD_SERVICES_INVALID_BINDING;
+        bindings.push_back({selection,siteIndex,roadBlock});return WORLD_SERVICES_OK;
+    };
+    WorldServicesResult result=WORLD_SERVICES_OK;
+    if(const auto* traps=manager->speedTrapCatalog)for(size_t i=0;i<traps->sites.size();++i){
+        if(traps->bySite[i]<0)continue;
+        const auto& site=traps->sites[i];
+        result=retain(static_cast<int32_t>(i),0,site.position,site.sourceMarker);
+        if(result!=WORLD_SERVICES_OK)return result;
+    }
+    if(const auto* blocks=manager->roadBlockCatalog)for(size_t i=0;i<blocks->sites.size();++i){
+        if(blocks->bySite[i]<0)continue;
+        const auto& site=blocks->sites[i];
+        result=retain(static_cast<int32_t>(i),1,site.position,site.sourceMarker);
+        if(result!=WORLD_SERVICES_OK)return result;
+    }
+    std::stable_sort(bindings.begin(),bindings.end(),[](const Binding& first,const Binding& second){
+        if(first.road.group->id!=second.road.group->id)return first.road.group->id<second.road.group->id;
+        return carRecoveryOwnedPoseIndex(first.road.group,first.road.pose)<carRecoveryOwnedPoseIndex(second.road.group,second.road.pose);
+    });
+    result=trackGraphResetSourcePoliceSites(graph);if(result!=WORLD_SERVICES_OK)return result;
+    for(const auto& binding:bindings){
+        result=trackGraphBindSourcePoliceSite(graph,&binding.road,binding.site,binding.block);
+        if(result!=WORLD_SERVICES_OK)return result;
+    }
+    return WORLD_SERVICES_OK;
 }
 
 WorldServicesResult pursuitManagerDisposeRoadBlockSites(PursuitManager* manager)
@@ -633,10 +951,27 @@ WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,Pur
             pattern=block->pattern==1 ? leftFill : rightFill;
         } else pattern=block->pattern==1 ? leftGap : rightGap;
     } else if(manager->parameters->authoredPursuitOption268)pattern=ordinaryFill;
+    // Only the synchronous queue borrows a value copy with the finite-floor
+    // extents. Cars/recovery/snapshots keep the original canonical RoadPose.
+    CarRecoveryPose queuePose{};PursuitRoadBlock bounded{};const PursuitRoadBlock* layout=block;
+    if(block->site->sourceMarker) {
+        float widths[2];if(!pursuitManagerRoadBlockWidthInputs(manager,block->siteIndex,widths))
+            return manager->result=WORLD_SERVICES_INVALID_BINDING;
+        queuePose=*block->roadPose;queuePose.halfWidths[0]=widths[0];queuePose.halfWidths[1]=widths[1];
+        bounded=*block;bounded.roadPose=&queuePose;layout=&bounded;
+    }
     PursuitWordQueue queue;
-    result=pursuitBuildRoadBlockLayout(queue,pattern,count,block,manager,spacing);
+    result=pursuitBuildRoadBlockLayout(queue,pattern,count,layout,manager,spacing);
     if(result!=WORLD_SERVICES_OK)return manager->result=result;
-    float cursor=-block->roadPose->halfWidths[0];
+    float cursor=-layout->roadPose->halfWidths[0];
+    // A PC marker may be between sampled nodes AND laterally off the AIP
+    // reference line. Native pattern widths already span that line's road;
+    // adding markerAcross translates the entire layout by up to14m. Preserve
+    // the authored longitudinal station, with the original zero-across base.
+    float sourceReference[2];const float* base=block->roadPose->position;
+    if(block->site->sourceMarker) {
+        policeRoadBlockReference(*block->site,*block->roadPose,sourceReference);base=sourceReference;
+    }
     int32_t cars=0;uint32_t element=0;
     while(queue.Remove(element)) {
         uint32_t parameter=0;
@@ -646,7 +981,7 @@ WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,Pur
             float distance;memcpy(&distance,&parameter,4);cursor=bScalarAdd(cursor,distance);
             // Exact226664/226674 ordering uses the advanced cursor plus
             // half the just-consumed width for the actual world gap point.
-            vectorMultiplyAdd2(block->along,block->roadPose->position,block->across,bScalarAdd(cursor,bScalarMultiply(distance,0.5f)));
+            vectorMultiplyAdd2(block->along,base,block->across,bScalarAdd(cursor,bScalarMultiply(distance,0.5f)));
             break;
         }
         case 4:cursor=bScalarAdd(cursor,0.800000011920929f);break;
@@ -655,7 +990,7 @@ WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,Pur
             int32_t barrels;memcpy(&barrels,&parameter,4);
             const float width=bScalarMultiply(static_cast<float>(barrels),0.6499999761581421f);
             const float half=bScalarMultiply(width,0.5f);
-            vectorMultiplyAdd2(block->center,block->roadPose->position,block->across,bScalarAdd(cursor,half));
+            vectorMultiplyAdd2(block->center,base,block->across,bScalarAdd(cursor,half));
             cursor=bScalarAdd(cursor,width);
             block->halfSpan[0]=bScalarMultiply(block->across[0],half);
             block->halfSpan[1]=bScalarMultiply(block->across[1],half);
@@ -665,7 +1000,7 @@ WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,Pur
             if(cars>=2 || !queue.Remove(parameter))return manager->result=WORLD_SERVICES_INVALID_BINDING;
             const uint16_t angle=static_cast<uint16_t>(parameter);
             const float width=pursuitProjectedCopWidth(manager,angle);
-            vectorMultiplyAdd2(block->carPositions[cars],block->roadPose->position,block->across,bScalarAdd(cursor,bScalarMultiply(width,0.5f)));
+            vectorMultiplyAdd2(block->carPositions[cars],base,block->across,bScalarAdd(cursor,bScalarMultiply(width,0.5f)));
             cursor=bScalarAdd(cursor,width);
             VectorPolar2 polar;vectorPolarFromCartesian2(&polar,block->across);
             block->carHeadings[cars]=static_cast<uint16_t>(cars==0 ? polar.angle+angle : polar.angle+0x8000u-angle);
@@ -675,8 +1010,17 @@ WorldServicesResult pursuitManagerCalculateRoadBlock(PursuitManager* manager,Pur
             if(!group->owner->bindings->topology || !group->owner->barricades)
                 return manager->result=WORLD_SERVICES_INVALID_BINDING;
             float point[2];
-            vectorMultiplyAdd2(point,block->roadPose->position,block->across,bScalarAdd(cursor,bScalarMultiply(pursuitRoadBlockFillWidth,0.5f)));
-            float grounded[4];pursuitGroundPoint(group->owner->bindings->topology,grounded,point);
+            vectorMultiplyAdd2(point,base,block->across,bScalarAdd(cursor,bScalarMultiply(pursuitRoadBlockFillWidth,0.5f)));
+            float grounded[4];
+            if(block->site && block->site->sourceMarker) {
+                struct Query {
+                    TerrainSurface surface{};
+                    explicit Query(TerrainTopology* t){terrainSurfaceInitialize(&surface,t);}
+                    ~Query(){terrainSurfaceDispose(&surface);}
+                } query(group->owner->bindings->topology);
+                const float seed[4]={point[0],point[1],block->site->sourceMarker->position[2],0};
+                grounded[0]=point[0];grounded[1]=point[1];grounded[2]=terrainSurfaceElevation(&query.surface,seed,nullptr,nullptr,nullptr);grounded[3]=0;
+            } else pursuitGroundPoint(group->owner->bindings->topology,grounded,point);
             int16_t id=-1;
             result=pursuitBarricadesCreateAt(group->owner->barricades,grounded,&id);
             if(result!=WORLD_SERVICES_OK)return manager->result=result;
@@ -702,8 +1046,26 @@ WorldServicesResult pursuitManagerUpdateCopDimensions(PursuitManager* manager,
     if(model<0 || static_cast<size_t>(model)>=resources->Cars().size())return WORLD_SERVICES_INVALID_BINDING;
     const auto& info=resources->Car(static_cast<size_t>(model));
     if(entry->movement->info.body!=&info.rigidBodyInfo)return WORLD_SERVICES_INVALID_BINDING;
-    manager->copDimensions[0]=info.roadBlockDimensions[0]*1.100000023841858f;
-    manager->copDimensions[1]=info.roadBlockDimensions[1]*1.100000023841858f;
+    auto dimensions=info.roadBlockDimensions;
+    // The release fleet uses one authored shape. A native mixed addon fleet
+    // must reserve enough of that same cached span for each actual officer.
+    bool added=false;
+    for(size_t i=0;i<manager->collision->entryCount;++i) {
+        const auto* officer=manager->collision->entries[i];
+        if(!officer || !officer->movement || !officer->movement->bindings.owner || !officer->movement->bindings.owner->driverInfo)continue;
+        const auto code=officer->movement->bindings.owner->driverInfo->appearance.modelCode;
+        if(code>=0 && static_cast<size_t>(code)<resources->Cars().size())added|=resources->Car(static_cast<size_t>(code)).originalModelCode>=0;
+    }
+    if(added)for(size_t i=0;i<manager->collision->entryCount;++i) {
+        const auto* officer=manager->collision->entries[i];
+        if(!officer || !officer->movement || !officer->movement->bindings.owner || !officer->movement->bindings.owner->driverInfo)continue;
+        const auto code=officer->movement->bindings.owner->driverInfo->appearance.modelCode;
+        if(code<0 || static_cast<size_t>(code)>=resources->Cars().size())return WORLD_SERVICES_INVALID_BINDING;
+        const auto& shape=resources->Car(static_cast<size_t>(code)).roadBlockDimensions;
+        for(size_t axis=0;axis<2;++axis)dimensions[axis]=std::max(dimensions[axis],shape[axis]);
+    }
+    manager->copDimensions[0]=dimensions[0]*1.100000023841858f;
+    manager->copDimensions[1]=dimensions[1]*1.100000023841858f;
     return manager->result=WORLD_SERVICES_OK;
 }
 
@@ -902,22 +1264,67 @@ PursuitCollisionEntry* carCameraClosestPursuer(const PursuitManager* manager,
 
 struct PursuitLandmarkCatalog {
     std::vector<PursuitLandmark> landmarks;
+    // Optional PC-authored 3D speech spheres. These are not approximated by
+    // PAL polygons; the same catalogue remains the sole lifetime owner.
+    std::vector<std::array<float,4>> sourceSpheres;
 };
 
-PursuitLandmarkCatalog* pursuitLandmarksCreate(const uint8_t* track, size_t size)
+PursuitLandmarkCatalog* pursuitLandmarksCreate(const uint8_t* track, size_t size,int32_t reflectLegacyY)
 {
     if (!track || !size) return nullptr;
     try {
         const std::vector<std::uint8_t> data(track,track+size);
-        hp2::Chunk encoded{};
+        hp2::Chunk encoded{},sourceSpheres{};
+        bool importedWithoutSpeechRegions=false;
         for (const auto& root:hp2::ReadChunks(data)) {
+            if(root.id==0x34204u) {
+                hp2::Require(!importedWithoutSpeechRegions,"Repeated imported pursuit provider declaration");
+                const auto* record=data.data()+root.payloadOffset;
+                TrackResourceInfo provider{};
+                hp2::DecodeNativeTrackProvider(record,root.size,provider);
+                importedWithoutSpeechRegions=true;
+            }
             if (root.id!=0x80034500u) continue;
             for (const auto& child:hp2::ReadChunks(data,root.payloadOffset,root.size)) {
+                if(child.id==0x34531u) {
+                    hp2::Require(!sourceSpheres.id,"Track repeats its source speech spheres");
+                    sourceSpheres=child;continue;
+                }
                 if (child.id!=0x34530u) continue;
                 hp2::Require(encoded.id==0,"Track repeats its pursuit landmark catalog");
                 encoded=child;
             }
         }
+        if(sourceSpheres.id) {
+            hp2::Require(importedWithoutSpeechRegions && !encoded.id && sourceSpheres.size>=16,
+                "Source speech spheres require a single imported region provider");
+            const auto* bytes=data.data()+sourceSpheres.payloadOffset;
+            const auto count=hp2::ReadU32(bytes+8),stride=hp2::ReadU32(bytes+12);
+            hp2::Require(hp2::ReadU32(bytes)==0x314c5350u && hp2::ReadU32(bytes+4)==1 && stride==24 &&
+                count<=(sourceSpheres.size-16)/24 && sourceSpheres.size==16+static_cast<std::size_t>(count)*24,
+                "Source speech sphere provider has an unsupported version or extent");
+            auto catalog=std::make_unique<PursuitLandmarkCatalog>();
+            catalog->landmarks.resize(count);catalog->sourceSpheres.resize(count);
+            for(std::size_t i=0;i<count;++i) {
+                const auto* row=bytes+16+i*24;
+                for(std::size_t axis=0;axis<4;++axis) {
+                    const auto word=hp2::ReadU32(row+axis*4);float value;std::memcpy(&value,&word,4);
+                    hp2::Require(std::isfinite(value),"Source speech sphere has a non-finite coordinate or radius");
+                    catalog->sourceSpheres[i][axis]=value;
+                }
+                const auto tag=hp2::ReadU32(row+16);
+                if(reflectLegacyY)catalog->sourceSpheres[i][1]=-catalog->sourceSpheres[i][1];
+                hp2::Require(catalog->sourceSpheres[i][3]>=0 && tag>0 && tag<255 && hp2::ReadU32(row+20)==i,
+                    "Source speech sphere changed its original order, radius or native speech identifier");
+                catalog->landmarks[i].tag=tag;
+            }
+            return catalog.release();
+        }
+        // PCT1 permits an imported course without authored speech/uncloak
+        // regions. Ground pursuit and road-block sites are independent
+        // 34510/34520 resources. Keep a real empty region owner, never fake
+        // polygons, and retain the original missing-resource guard elsewhere.
+        if(!encoded.id && importedWithoutSpeechRegions)return new PursuitLandmarkCatalog;
         hp2::Require(encoded.id!=0 && encoded.size>=4,"Track lacks its pursuit landmark catalog");
         const auto* bytes=data.data()+encoded.payloadOffset;
         const std::uint32_t count=hp2::ReadU32(bytes);
@@ -939,6 +1346,7 @@ PursuitLandmarkCatalog* pursuitLandmarksCreate(const uint8_t* track, size_t size
                     hp2::Require(std::isfinite(value),"Pursuit landmark has a non-finite coordinate");
                     landmark.vertices[vertex][axis]=value;
                 }
+                if(reflectLegacyY)landmark.vertices[vertex][1]=-landmark.vertices[vertex][1];
             }
             landmark.tag=hp2::ReadU32(record+52);
             const auto uncloak=hp2::ReadU32(record+56);
@@ -957,6 +1365,16 @@ const PursuitLandmark* pursuitLandmarkAt(const PursuitLandmarkCatalog* catalog,s
 
 const PursuitLandmark* pursuitLandmarkFind(const PursuitLandmarkCatalog* catalog,const float point[2])
 {
+    if(!catalog->sourceSpheres.empty()) {
+        // PC sound_location_retained selects the first sphere using strict
+        // 3D distance < radius. Every caller here supplies a real world XYZ.
+        for(std::size_t i=0;i<catalog->sourceSpheres.size();++i) {
+            const auto& sphere=catalog->sourceSpheres[i];
+            const double x=double(point[0])-sphere[0],y=double(point[1])-sphere[1],z=double(point[2])-sphere[2];
+            if(std::sqrt((x*x+y*y)+z*z)<sphere[3])return &catalog->landmarks[i];
+        }
+        return nullptr;
+    }
     for (const auto& landmark:catalog->landmarks)
         if (pursuitPointInPolygon(point,landmark.vertices,landmark.vertexCount)) return &landmark;
     return nullptr;
@@ -1238,14 +1656,19 @@ WorldServicesResult pursuitManagerSignalHorn(PursuitManager* manager)
 // draws, including retries which change a participant's timer without spawning.
 WorldServicesResult pursuitManagerSpawnSpeedTraps(PursuitManager* manager)
 {
+    const auto failed=[&](const char* owner,WorldServicesResult result,int32_t car=-1) {
+        if(manager && manager->simulation && !manager->simulation->stateFailure.field)
+            manager->simulation->stateFailure={car,owner,static_cast<int32_t>(result)};
+        return resetResult(manager,result);
+    };
     if(!manager || !manager->world || !manager->clock || !manager->collision || !manager->parameters ||
         !manager->race || manager->race->entryCount>8 ||
         (manager->race->entryCount && !manager->race->entries))
-        return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
+        return failed("service.pursuit.spawn.bindings",WORLD_SERVICES_INVALID_BINDING);
     const int32_t difficulty=manager->collision->severity;
     if(difficulty<0 || difficulty>2 || manager->collision->primaryEntryCount>manager->collision->entryCount ||
         (manager->collision->primaryEntryCount && !manager->collision->entries))
-        return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
+        return failed("service.pursuit.spawn.severity",WORLD_SERVICES_INVALID_BINDING);
     static const float retryDelay[3]={10.0f,5.0f,1.0f};
     static const float drawRange[3]={2.0f,1.5f,1.0f};
     const size_t initialGroupCount=manager->groupCount;
@@ -1254,7 +1677,7 @@ WorldServicesResult pursuitManagerSpawnSpeedTraps(PursuitManager* manager)
         if(!entry || entry->completionReason)continue;
         Car* car=entry->car;
         CarFrame* frame=resetFrame(manager,car);
-        if(!frame || car->tableIndex>=8)return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
+        if(!frame || car->tableIndex>=8)return failed("service.pursuit.spawn.participant",WORLD_SERVICES_INVALID_BINDING,car?static_cast<int32_t>(car->tableIndex):-1);
         auto& participant=manager->participantReset[car->tableIndex];
         if(!(participant.spawnDelay<=0.0f))continue;
         if(0.0f<participant.preventPursuitSeconds) {
@@ -1274,7 +1697,7 @@ WorldServicesResult pursuitManagerSpawnSpeedTraps(PursuitManager* manager)
             if(!leader)return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
             int32_t gap,behind;
             result=raceFrameCalculateSplitTime(manager->race,&gap,leader,entry);
-            if(result!=WORLD_SERVICES_OK)return resetResult(manager,result);
+            if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.spawn.split_time",result,static_cast<int32_t>(car->tableIndex));
             physicsSecondsToTicks(&behind,-15.0f);
             bool ready=behind<gap || leader->completionReason!=0;
             if(!ready)ready=worldRandomBounded(manager->world,20)==19;
@@ -1306,11 +1729,11 @@ WorldServicesResult pursuitManagerSpawnSpeedTraps(PursuitManager* manager)
         PursuitSpeedTrap* trap=nullptr;
         result=trackGraphFindSpeedTrap(manager->simulation->pursuitServices->trackGraph,manager,car,
             250.0f,manager->race->route->length*0.5f,1,&trap);
-        if(result!=WORLD_SERVICES_OK)return resetResult(manager,result);
+        if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.spawn.graph",result,static_cast<int32_t>(car->tableIndex));
         if(!trap || trap->officer)continue;
         int32_t clear;
         result=pursuitPositionClear(manager->world,trap->position,&clear);
-        if(result!=WORLD_SERVICES_OK)return resetResult(manager,result);
+        if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.spawn.clearance",result,static_cast<int32_t>(car->tableIndex));
         if(!clear)continue;
         if(pursuitEntryAssignSpeedTrap(officer,trap)!=CAR_DRIVER_OK)
             return resetResult(manager,WORLD_SERVICES_OWNER_FAILURE);
@@ -1327,13 +1750,18 @@ WorldServicesResult pursuitManagerThink(PursuitManager* manager)
     if(!manager || !manager->world || !manager->clock || !manager->parameters || !manager->race ||
         !manager->collision || manager->collision->manager!=manager)
         return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
-    auto result=pursuitManagerTimeBasedSpeech(manager);if(result!=WORLD_SERVICES_OK)return result;
-    result=pursuitManagerActivateSupervisor(manager);if(result!=WORLD_SERVICES_OK)return result;
-    result=pursuitManagerPursuitManagement(manager);if(result!=WORLD_SERVICES_OK)return result;
+    const auto failed=[&](const char* owner,WorldServicesResult result) {
+        if(manager->simulation && !manager->simulation->stateFailure.field)
+            manager->simulation->stateFailure={-1,owner,static_cast<int32_t>(result)};
+        return result;
+    };
+    auto result=pursuitManagerTimeBasedSpeech(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.speech",result);
+    result=pursuitManagerActivateSupervisor(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.supervisor",result);
+    result=pursuitManagerPursuitManagement(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.groups",result);
     if(manager->parameters->specialPursuit) {
-        result=pursuitManagerReclaimPatrollers(manager);if(result!=WORLD_SERVICES_OK)return result;
+        result=pursuitManagerReclaimPatrollers(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.reclaim",result);
     } else {
-        result=pursuitManagerSpawnSpeedTraps(manager);if(result!=WORLD_SERVICES_OK)return result;
+        result=pursuitManagerSpawnSpeedTraps(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.spawn",result);
         int32_t zero;physicsSecondsToTicks(&zero,0.0f);
         if(zero<manager->race->elapsedTicks)for(auto& participant:manager->participantReset) {
             if(0.0f<participant.spawnDelay) {
@@ -1342,8 +1770,8 @@ WorldServicesResult pursuitManagerThink(PursuitManager* manager)
             }
         }
     }
-    result=pursuitManagerMonitorSpikeBelts(manager);if(result!=WORLD_SERVICES_OK)return result;
-    result=pursuitManagerMonitorPullovers(manager);if(result!=WORLD_SERVICES_OK)return result;
+    result=pursuitManagerMonitorSpikeBelts(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.spikes",result);
+    result=pursuitManagerMonitorPullovers(manager);if(result!=WORLD_SERVICES_OK)return failed("service.pursuit.pullovers",result);
     for(size_t i=0;i<manager->collision->entryCount;++i) {
         if(!manager->collision->entries || !manager->collision->entries[i])
             return resetResult(manager,WORLD_SERVICES_INVALID_BINDING);
@@ -2169,7 +2597,12 @@ void pursuitManagerDoSnapshot(PursuitManager* manager,ReplaySnapshot* snapshot)
         replaySnapshotMoveFloat(snapshot,&manager->participantReset[index].preventPursuitSeconds);
     }
     if(manager->parameters->specialPursuit){
-        for(float& damage:collision.damageLevels)replaySnapshotMoveFloat(snapshot,&damage);
+        const auto damageCount=snapshot->wireFormat==REPLAY_SNAPSHOT_NATIVE &&
+            snapshot->nativeStateVersion>=33u?WORLD_MAX_CARS:WORLD_ORIGINAL_MAX_CARS;
+        for(int index=0;index<damageCount;++index)
+            replaySnapshotMoveFloat(snapshot,&collision.damageLevels[index]);
+        if(snapshot->restoring)
+            std::fill(std::begin(collision.damageLevels)+damageCount,std::end(collision.damageLevels),0.0f);
         replaySnapshotMoveFloat(snapshot,&manager->remainingSeconds);
     }
     replaySnapshotMoveData(snapshot,&manager->beginSpeechSent,1,4,0);

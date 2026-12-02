@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -81,6 +82,43 @@ private:
     std::map<std::string, DiscEntry> files_;
 };
 
+// Explicit native PC installation/content transport; no PS2 semantic credit.
+struct NativeInstallProgress {
+    std::string filename;
+    std::uint64_t completed{},total{};
+    std::size_t file{},files{};
+};
+using NativeInstallCallback=std::function<bool(const NativeInstallProgress&)>;
+struct NativeInstallOptions {
+    // Empty selects Windows' current Desktop known folder. Tests use an owned fixture.
+    std::filesystem::path desktopDirectory;
+};
+struct NativeAddonPackage {
+    std::string id,title;
+    std::vector<std::string> catalogs,materials,textures,geometry;
+    std::filesystem::path source;
+    std::vector<std::string> files;
+};
+void installNativeGameIso(const std::filesystem::path& image,
+    const std::filesystem::path& destination,const std::filesystem::path& executable,
+    const NativeInstallCallback& progress={},const NativeInstallOptions& options={});
+bool nativeGameInstalled(const std::filesystem::path& directory);
+void uninstallNativeGame(const std::filesystem::path& directory,
+    const NativeInstallCallback& progress={},const NativeInstallOptions& options={});
+void createNativeGameDesktopShortcut(const std::filesystem::path& directory,
+    const NativeInstallOptions& options={});
+// The launcher exits after true; its external native helper then removes locked files.
+bool deferNativeGameUninstall(const std::filesystem::path& directory);
+// -1 denotes a regular launch; all other values are the helper's final exit code.
+int runNativeGameUninstallHelper(int argc,const wchar_t* const* argv);
+NativeAddonPackage readNativeAddon(const std::filesystem::path& package);
+std::vector<NativeAddonPackage> availableNativeAddons(const std::filesystem::path& directory);
+std::vector<NativeAddonPackage> installedNativeAddons(const std::filesystem::path& directory);
+void enableNativeAddon(const std::filesystem::path& directory,const NativeAddonPackage& package,
+    const NativeInstallCallback& progress={});
+void disableNativeAddon(const std::filesystem::path& directory,const std::string& id,
+    const NativeInstallCallback& progress={});
+
 struct ArchiveEntry {
     std::size_t index = 0;
     std::uint32_t nameHash = 0;
@@ -135,15 +173,12 @@ public:
     std::optional<PhysicalResource> TryOpenPhysical(const std::string& logicalName) const;
 
     // Decoding is explicit; normal file reads preserve compressed data.
-    std::vector<std::uint8_t> Load(const std::string& logicalName) const;
-    // Add-only PC content. A distinct logical prefix cannot replace a file in
-    // the selected release source, and every queue keeps this same owner.
-    void MountAdditionalCars(const std::filesystem::path& directory);
+    std::vector<std::uint8_t> Load(const std::string& logicalName,
+        std::uint32_t maximumDecodedBytes=128u<<20) const;
 
 private:
     std::filesystem::path sourcePath_;
     std::filesystem::path looseRoot_;
-    std::filesystem::path additionalCarsRoot_;
     // Optional original extraction index; only physical-file metadata, not a
     // second game resource owner. Unknown names resolve through its hashes.
     std::filesystem::path looseIndexPath_;

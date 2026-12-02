@@ -164,7 +164,7 @@ MemcardScreens::LoadResult MemcardScreens::LoadProfile()
             if(state.legacySlot!=0) {
                 state.blockedByLoadFailure=false;state.lastLoad=LoadResult::Absent;return state.lastLoad;
             }
-            constexpr auto imageLimit=std::tuple_size_v<FrontendPlayerManager::NativeProfileImage>;
+            constexpr auto imageLimit=FrontendPlayerManager::NativeProfileCapacity;
             read=state.files->ReadFile(LegacyProfileFilename,bytes,imageLimit);
             if(read==cMC::NotFound && state.legacyFiles) {
                 read=state.legacyFiles->MCReadFile(LegacyProfileFilename,bytes,imageLimit);

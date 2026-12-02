@@ -89,20 +89,20 @@ int32_t realControllerMeasureLateralMotion(RealController* controller,float* dis
     float points[4][4];
     int32_t count=0;
     int32_t index=0;
+    const CarRecoveryPointRegistry* registry=controller->base.movement->bindings.recoveryPoints;
     while(index<controller->historyCount){
-        if(driverRoadSelectionValid(&controller->history[index]))
+        if(driverRoadSelectionValid(&controller->history[index],registry))
             lanePoint(controller->history[index].pose,lane,points[count++]);
         ++index;
     }
-    const CarRecoveryPointRegistry* registry=controller->base.movement->bindings.recoveryPoints;
     CarRecoverySelection next;
-    if(controller->historyCount>0&&driverRoadSelectionValid(&controller->history[controller->historyCount-1])){
+    if(controller->historyCount>0&&driverRoadSelectionValid(&controller->history[controller->historyCount-1],registry)){
         next=controller->history[controller->historyCount-1];
         const CarDriverResult result=driverRoadAdvanceSelection(registry,&next);
         if(result!=CAR_DRIVER_OK){controller->base.result=result;return 0;}
     }else next=*road;
     index=count;
-    while(index<4&&driverRoadSelectionValid(&next)){
+    while(index<4&&driverRoadSelectionValid(&next,registry)){
         lanePoint(next.pose,lane,points[count++]);
         ++index;
         const CarDriverResult result=driverRoadAdvanceSelection(registry,&next);

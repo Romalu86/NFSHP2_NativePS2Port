@@ -24,6 +24,8 @@
     <ClCompile Include="..\bware\src\Strings.cpp"><Filter>bware\src</Filter></ClCompile>
     <ClCompile Include="..\bware\src\bDebug.cpp"><Filter>bware\src</Filter></ClCompile>
     <ClCompile Include="..\indep\src\brepeat.cpp"><Filter>indep\src</Filter></ClCompile>
+    <ClCompile Include="..\src\ecstasy\estripdatae.cpp"><Filter>src\ecstasy</Filter></ClCompile>
+    <ClCompile Include="..\src\texturee.cpp"><Filter>src</Filter></ClCompile>
     <ClCompile Include="..\src\ecstasy\ecstasye.cpp"><Filter>src\ecstasy</Filter></ClCompile>
     <ClCompile Include="..\src\ecstasy\eenvmape.cpp"><Filter>src\ecstasy</Filter></ClCompile>
     <ClInclude Include="..\indep\inc\QuickSpline.hpp"><Filter>indep\inc</Filter></ClInclude>
@@ -61,6 +63,8 @@
     <ClInclude Include="..\indep\inc\DriveTarget.hpp"><Filter>indep\inc</Filter></ClInclude>
     <ClInclude Include="..\indep\inc\DrivingChoice.hpp"><Filter>indep\inc</Filter></ClInclude>
     <ClInclude Include="..\indep\inc\DrivingLocation.hpp"><Filter>indep\inc</Filter></ClInclude>
+    <ClInclude Include="..\inc\EcstasyE.hpp" />
+    <ClInclude Include="..\inc\EcstasyDataE.hpp" />
     <ClInclude Include="..\indep\inc\Ecstasy.hpp"><Filter>indep\inc</Filter></ClInclude>
     <ClInclude Include="..\indep\inc\Engine.hpp"><Filter>indep\inc</Filter></ClInclude>
     <ClInclude Include="..\indep\inc\EventTree.hpp"><Filter>indep\inc</Filter></ClInclude>

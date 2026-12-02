@@ -59,6 +59,10 @@ CarNisResult carLiveReplayStart(CarFrameLiveReplay* replay, int32_t index,
     int32_t take, struct CarMovement* first, struct CarMovement* second);
 int32_t carLiveReplayFrameNumber(const CarFrameLiveReplay* replay);
 CarNisResult carLiveReplaySetupForRendering(CarFrameLiveReplay* replay);
+/* Native PC asset presentation adaptation, not a recovered PAL function.
+ * Identify only the human first actor's active arrest view. Geometry and
+ * the source-authored seating/steering frame remain the renderer's owners. */
+int32_t carNisArrestPlayerOwnsView(const struct Car* car,int32_t viewNumber);
 int32_t carLiveReplayCurrentInfoIndex(const CarFrameLiveReplay* replay);
 const CarNisInfo* carLiveReplayCurrentInfo(const CarFrameLiveReplay* replay);
 CarNisResult carLiveReplayRestoreCars(CarFrameLiveReplay* replay);
@@ -93,7 +97,14 @@ struct CarLiveReplayContext {
     int32_t animating;
     EditorMarkerModel actorModels[4];
     float groundHeight;
+    const struct TrackSourceMarker* sourceArrestMarker;
 };
+
+/* PC-course placement adapter: source kind2 selection keeps its 3D nearest
+ * grounded-marker rule; animation/camera ownership remains native NIS. */
+const struct TrackSourceMarker* carLiveReplaySelectSourceArrestMarker(
+    const struct TrackScenarioCatalog* course,struct TerrainTopology* terrain,
+    const float position[3]);
 
 struct CarRecoveryPose;
 

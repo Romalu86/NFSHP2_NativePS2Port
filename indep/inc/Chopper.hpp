@@ -78,6 +78,19 @@ struct Chopper {
     /* Source+0: one actual child produced by CreateChopperSound. It borrows
      * its shared bank sample; that sample is not owned by this pointer. */
     Sound3d* sound;
+    AerialSourceCursor sourceAir;
+    // Explicit PC-map adapter: one PS2 aircraft may travel between separate
+    // source PHG components through its native ground-road guidance. This is
+    // owned by this aircraft and recorded only in native28+, not PAL state.
+    // Imported navigation:0 retained PHG,1 native transit between components;
+    // native29 also admits2 for a finite-geometry-cleared direct air leg.
+    int32_t sourceAirTransit;
+    // Retain an admitted finite climb until its height is reached. A small
+    // yaw/footprint change must not cancel that physical climb mid-step.
+    float sourceClimbTarget;
+    // PC flight controls (+396/+412), separate from PAL's phase decisions.
+    // Pedal/steering bytes are derived each simulation step, not persisted.
+    float sourceDesiredSpeed40,sourceThrottle40;
     struct ChopperOwnedState* ownedState
 #ifdef __cplusplus
         = nullptr
@@ -117,6 +130,9 @@ void chopperChooseAttackDeparture(Chopper* chopper,float distance);
 void chopperAdvanceAttackDeparture(Chopper* chopper);
 void chopperRefreshAttackDeparture(Chopper* chopper);
 int32_t chopperMove(Chopper* chopper,float elapsed);
+// Imported flight: admit the actual finite SIM crossing before a no-floor
+// query can discard the penetrated surface. No path/height target is changed.
+int32_t chopperAdmitSourceGroundStep41(Chopper* chopper,const float before[4]);
 int32_t chopperUpdateSound(Chopper* chopper);
 int32_t chopperMuteSound(Chopper* chopper,int32_t muted);
 void chopperPlace(Chopper* chopper,const float point[2],float height);

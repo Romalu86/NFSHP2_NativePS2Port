@@ -15,6 +15,9 @@
 #include "indep/inc/FMenus.hpp"
 #include "indep/inc/GameFlow.hpp"
 #include "indep/inc/World.hpp"
+#include "indep/inc/Chopper.hpp"
+#include "indep/inc/TrackRoute.hpp"
+#include "indep/inc/Race.hpp"
 #include "bware/inc/bWare.hpp"
 #include <fstream>
 #include <stdexcept>
@@ -25,6 +28,7 @@
 #include "indep/inc/DemoModeReplay.hpp"
 #include "indep/inc/CarLoader.hpp"
 #include "indep/inc/RealDriver.hpp"
+#include "indep/inc/TrackedController.hpp"
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/CarMover.hpp"
 #include "indep/inc/MellowMover.hpp"
@@ -45,10 +49,12 @@
 #include "bsound/include/bJukebox.h"
 #include "indep/inc/CameraMover.hpp"
 #include "indep/inc/CarDriver.hpp"
+#include "indep/inc/bRepeat.hpp"
 #include "indep/inc/AnimatedDriver.hpp"
 #include <array>
 #include <cstring>
 #include <cstdio>
+#include <cmath>
 #include <thread>
 
 // Native terminal lifetime API in the proven weatherman.cpp definition path.
@@ -58,9 +64,6 @@ namespace hp2 { void InitDisplaySystem(const GameResources& files,GameTime& cloc
 
 ApplicationBootState applicationBootState={-1};
 ApplicationFrameTiming applicationFrameTiming{};
-float applicationPreviousCpuFrameRate=0.0f;
-float applicationPreviousGpuFrameRate=0.0f;
-bool applicationGpuTimingAvailable=false;
 
 // PAL12EE30..12EE94; same process vector RNG. vectorRandomSeed performs
 // its actual initial bound1 draw; assigning a seed directly would differ.
@@ -227,8 +230,20 @@ struct ApplicationRuntime::Storage {
     bool frameTimingStarted{};
     std::chrono::steady_clock::time_point renderTimingWindowStart{std::chrono::steady_clock::now()};
     std::uint64_t renderTimedFrames{},gpuTimedFrames{},lastCompletedGpuFrame{};
-    double renderUpdateMs{},renderCaptureMs{},renderSealMs{},renderGatherMs{},renderFenceMs{},renderSubmitMs{},renderPresentMs{},renderGpuMs{};
+    double renderUpdateMs{},renderCaptureMs{},renderSealMs{},renderGatherMs{},renderFenceMs{},renderSubmitMs{},renderPresentMs{},renderGpuMs{},renderHostMs{};
+    double renderCaptureMaxMs{},renderGatherMaxMs{},renderSubmitMaxMs{},renderFenceMaxMs{};
+    std::chrono::steady_clock::time_point lastSlowSourceReport{};
+    double renderPipelineBuildMs{},renderPipelineBuildMaxMs{};
+    std::uint64_t renderDrawDataUploadBytes{},renderDrawDataRequestedBytes{},renderDrawDataGrowths{},renderDrawDataAllocationBytes{};
     std::uint64_t renderLogicalUpdates{},renderSceneCaptures{},renderPreparedFrames{};
+    std::uint64_t renderInstanceRecords{},renderInstanceReused{};
+    std::uint64_t renderPresentationBlits{},renderPresentationImageReuses{};
+    std::uint64_t renderPresentationRetireBatches{};
+    std::uint64_t renderQueueJobs{},renderAcceptedBaseline{};
+    double renderQueueSubmitMs{};
+    double renderAcquireMs{},renderQueueWaitMs{};
+    double renderAcquireHostWaitMs{},renderPresentRecycleMs{};
+    bool renderAcceptedBaselineValid{};
     GameResources& files;NativeApplicationHost& host;
     std::filesystem::path profileDirectory,legacyProfileDirectory;
     GameTime clock{};ReplayIntegerLog joylog{};ApplicationChecksumState checksum{};
@@ -253,9 +268,10 @@ struct ApplicationRuntime::Storage {
     frontend::DemoModeReplay demoReplay;
     frontend::ApplicationFrontendFlow flow;
     frontend::FrontendRaceSetupBindings setup{};
-    std::unique_ptr<TexturePack> dynamicTextures,hudTextures,carTextures,additionalCarTextures;
-    std::unique_ptr<LightMaterialResources> additionalCarMaterials;
-    std::unique_ptr<TrackRouteEditorResources> additionalPaintGeometry;
+    std::unique_ptr<TexturePack> dynamicTextures,hudTextures,carTextures;
+    std::vector<std::unique_ptr<TexturePack>> additionalCarTextures;
+    std::vector<std::unique_ptr<LightMaterialResources>> additionalCarMaterials;
+    std::vector<std::unique_ptr<TrackRouteEditorResources>> additionalPaintGeometry;
     CarTextureNamingPolicy carNaming;PositionMarkerRegistry positionMarkers{};
     GameInputRouter input{};std::array<GameInputRegistration,256> registrations{};
     JoystickSystem samples{};RealDriverTuning driverTuning{};
@@ -339,6 +355,8 @@ struct ApplicationRuntime::Storage {
     }
     std::array<int32_t,7> journalState{{INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN}};
     uint32_t journalSummaryTicks{};
+    int32_t journalRaceStart{INT32_MIN};
+    std::array<int16_t,WORLD_MAX_CARS> journalCompletions{};
     void RecordLifecycle(WorldSimulation* simulation,GameSession* session)
     {
         const auto* first=parameters.drivers && parameters.driverCount>0?parameters.drivers:nullptr;
@@ -346,12 +364,41 @@ struct ApplicationRuntime::Storage {
         const std::array<int32_t,7> state{{active?active->screenId:-1,session?session->state:-1,
             parameters.selectedScenario,parameters.mode,parameters.driverCount,
             first?first->appearance.modelCode:-1,first?first->appearance.skinNumber:-1}};
-        char detail[640]{};
+        char detail[1024]{};
         if(state!=journalState) {
             journalState=state;
-            std::snprintf(detail,sizeof(detail),"screen=%08x race_state=%d scenario=%d mode=%d drivers=%d player_model=%d skin=%d demo=%d",
-                static_cast<unsigned>(state[0]),state[1],state[2],state[3],state[4],state[5],state[6],demoReplay.active);
+            std::snprintf(detail,sizeof(detail),"screen=%08x race_state=%d scenario=%d mode=%d drivers=%d player_model=%d skin=%d demo=%d source_paths=%d native_replay=%u",
+                static_cast<unsigned>(state[0]),state[1],state[2],state[3],state[4],state[5],state[6],demoReplay.active,
+                parameters.nativeImportedPreparedPaths,static_cast<unsigned>(REPLAY_NATIVE_STATE_VERSION));
             host.RecordSessionEvent("application.state",detail);
+        }
+        const auto* race=simulation?simulation->race:nullptr;
+        if(!race || race->startTicks!=journalRaceStart) {
+            journalCompletions.fill(0);journalRaceStart=race?race->startTicks:INT32_MIN;
+        }
+        if(race && race->route && race->route->nativePreparedPaths &&
+            race->finishCheckpoint>=0 && race->finishCheckpoint<5)for(size_t i=0;i<race->entryCount;++i) {
+            const auto* entry=race->entries[i];const auto* vehicle=entry?entry->car:nullptr;
+            if(!vehicle || vehicle->tableIndex>=journalCompletions.size())continue;
+            auto& observed=journalCompletions[vehicle->tableIndex];
+            if(!entry->completionReason || entry->completionReason==observed)continue;
+            observed=entry->completionReason;
+            const auto* movement=static_cast<const CarMovement*>(vehicle->movement);
+            const auto* driver=static_cast<const CarDriver*>(vehicle->controller);
+            const auto* group=driver?carDriverCurrentGroup(driver,0):nullptr;
+            const auto* pose=driver?carDriverCurrentPose(driver,0):nullptr;
+            std::snprintf(detail,sizeof(detail),
+                "world_loop=%d scenario=%d slot=%u model=%d reason=%d position=%d finish_position=%d "
+                "finish_ticks=%d checkpoint_ticks=%d start_ticks=%d lap=%d furthest_lap=%d target=%d "
+                "progress=%.8f percent=%.8f section=%d road=%d pose=%d xyz=(%.3f,%.3f,%.3f) restoring=%d",
+                clock.worldLoopCounter,parameters.selectedScenario,unsigned(vehicle->tableIndex),
+                movement?movement->info.modelCode:-1,entry->completionReason,int(entry->position),int(entry->finishPosition),
+                entry->finishTicks,entry->checkpointTicks[race->finishCheckpoint],race->startTicks,
+                int(entry->lap),int(entry->furthestLap),race->targetLapCount,entry->progress,entry->previousPercent,
+                movement && movement->routeLocation.node?int(movement->routeLocation.node->section):-1,
+                group?int(group->id):-1,carRecoveryOwnedPoseIndex(group,pose),
+                vehicle->position[0],vehicle->position[1],vehicle->position[2],race->replayRestoring?*race->replayRestoring:0);
+            host.RecordSessionEvent("race.finish",detail);
         }
         const auto ticks=static_cast<uint32_t>(clock.realTimer);
         if(!simulation || !simulation->world || ticks-journalSummaryTicks<20000u)return;
@@ -380,7 +427,47 @@ struct ApplicationRuntime::Storage {
             applicationNativeGameplay.strongerOpponents?1:0);
         if(demoReplay.active)demoReplay.RecordSessionEvent("demo.status",nullptr,detail);
         else host.RecordSessionEvent("gameplay.status",detail);
+        if(!demoReplay.active && race && movement && car && car->raceEntry &&
+            race->route && race->route->nativePreparedPaths &&
+            race->finishCheckpoint>=0 && race->finishCheckpoint<race->checkpointCount) {
+            const auto& entry=*car->raceEntry;
+            const auto* driver=static_cast<const CarDriver*>(car->controller);
+            const auto* group=driver?carDriverCurrentGroup(driver,0):nullptr;
+            const auto* pose=driver?carDriverCurrentPose(driver,0):nullptr;
+            // Same five-second journal cadence, borrowing the real owners.
+            // A missed lap must distinguish an initial wrong road, an actual
+            // backwards crossing and a finish that was never reached.
+            std::snprintf(detail,sizeof(detail),
+                "world_loop=%d scenario=%d race_state=%d starting_position=%d lap=%d furthest_lap=%d target=%d "
+                "progress=%.8f percent=%.8f section=%d road=%d pose=%d checkpoint=%d furthest_checkpoint=%d "
+                "start_percent=%.8f finish_percent=%.8f completed=%d input_version=%u",
+                clock.worldLoopCounter,parameters.selectedScenario,race->state,
+                car->driverInfo?int(car->driverInfo->startingPosition):-1,int(entry.lap),int(entry.furthestLap),race->targetLapCount,
+                entry.progress,entry.previousPercent,movement->routeLocation.node?int(movement->routeLocation.node->section):-1,
+                group?int(group->id):-1,carRecoveryOwnedPoseIndex(group,pose),int(entry.currentCheckpoint),int(entry.furthestCheckpoint),
+                race->checkpointPositions[race->previousCheckpoint],race->checkpointPositions[race->finishCheckpoint],
+                int(entry.completionReason),race->route->nativePreparedInputVersion);
+            host.RecordSessionEvent("race.progress",detail);
+        }
         if(!demoReplay.active) {
+            const auto* playerDriver=car?static_cast<const CarDriver*>(car->controller):nullptr;
+            if(playerDriver && playerDriver->kind==CAR_DRIVER_REAL && playerDriver->owner.real && vehicle && movement->bindings.controls) {
+                const auto& real=playerDriver->owner.real->input;const auto& controls=*movement->bindings.controls;
+                const auto port=real.port;
+                std::snprintf(detail,sizeof(detail),
+                    "world_loop=%d dt=%.6f port=%d keyboard_layout=%d input_enabled=%d "
+                    "steering_bytes=%u,%u steer_input=%.4f steer_angle=%d gas_input=%.4f brake_input=%.4f "
+                    "gas=%.4f brake=%.4f contacts=%d%d%d%d forward_mps=%.3f heading=%u force_brake=%d force_reverse=%d",
+                    clock.worldLoopCounter,static_cast<double>(clock.worldTimeElapsed),port,
+                    port>=0 && port<2?input.keyboardDrivingLayout[port]:-1,real.inputEnabled,
+                    static_cast<unsigned>(real.steeringBytes[0]),static_cast<unsigned>(real.steeringBytes[1]),
+                    static_cast<double>(real.steeringInput),static_cast<int>(static_cast<std::int16_t>(controls.steeringAngle)),
+                    static_cast<double>(real.throttleInput),static_cast<double>(real.brakeInput),
+                    static_cast<double>(controls.throttle),static_cast<double>(controls.brake),
+                    vehicle->wheelContact[0]!=0,vehicle->wheelContact[1]!=0,vehicle->wheelContact[2]!=0,vehicle->wheelContact[3]!=0,
+                    static_cast<double>(vehicle->forwardSpeed),static_cast<unsigned>(vehicle->heading),real.forceBrake,real.forceReverse);
+                host.RecordSessionEvent("gameplay.player_controls",detail);
+            }
             // One periodic record from the actual World/Car/Driver owners.
             // Runtime evidence separates a wrong Catch Up preference from an
             // excessive road-speed target or physical performance multiplier.
@@ -425,6 +512,66 @@ struct ApplicationRuntime::Storage {
                 static_cast<double>(fastestTarget),static_cast<double>(fastestScale),
                 static_cast<double>(fastestLimit),fastestMode,fastestDelay,fullThrottleTransitions);
             host.RecordSessionEvent("gameplay.ai_pacing",detail);
+            if(replay) {
+                const auto* stream=replay->stream;
+                std::snprintf(detail,sizeof(detail),
+                    "world_loop=%d begin_loop=%d end_loop=%d begin_time=%d end_time=%d stop=%d "
+                    "paused=%d exhausted=%d desynchronized=%d input_version=%u "
+                    "stream_bits=%u capacity_bytes=%u write_values=%u read_values=%u read_error=%d stream_result=%d "
+                    "snapshots=%d lap_snapshots=%d instant_snapshots=%d last_snapshot_loop=%d",
+                    clock.worldLoopCounter,replay->beginCapturingLoopCount,replay->endCapturingLoopCount,
+                    replay->beginCapturingTime,replay->endCapturingTime,replay->stopRequested,replay->paused,
+                    replay->exhausted,replay->desynchronized,replay->nativeStateVersion,
+                    stream?stream->writePosition:0u,stream?stream->capacity:0u,stream?stream->writeCount:0u,
+                    stream?stream->readCount:0u,stream?stream->readError:0,stream?static_cast<int>(stream->result):0,
+                    replay->snapshotsTaken,replay->lapSnapshotCount,replay->instantReplaySnapshotCount,replay->lastSnapshotTime);
+                host.RecordSessionEvent("replay.timeline",detail);
+            }
+            // Borrow the actual aircraft at this existing journal cadence.
+            // A hidden/departing aircraft, a held attack and a retained air
+            // reference must be distinguishable without per-tick logging.
+            if(const auto* helicopter=simulation->chopper) {
+                const auto* target=helicopter->target ? helicopter->target->car : nullptr;
+                const auto& air=helicopter->sourceAir;
+                AerialSupportSweep worldGround{};
+                const auto* navigation=helicopter->environment.navigation;
+                const bool worldGroundFound=helicopter->visible && navigation && navigation->sourceGeometry &&
+                    aerialNavigationSourceContactBelow(navigation,helicopter->position,&worldGround);
+                std::snprintf(detail,sizeof(detail),
+                    "world_loop=%d phase=%d visible=%d target_driver=%d forced_player=%d air_transit=%d climb_active=%d climb_target=%.2f "
+                    "position=(%.2f,%.2f,%.2f) speed=%.2f vertical=%.2f ground=%.2f "
+                    "profile=%d drops=%d total_drops=%d attack_seconds=%.2f blocked_seconds=%.3f "
+                    "road=%d:%d air_previous=%d:%d air_current=%d:%d:%d:%.5f air_next=%d:%d result=%d "
+                    "departure=%d:%d target_distance=%.2f target_gap=%.2f yaw=%.2f movement=%d input_version=%u "
+                    "desired_mps=%.3f throttle=%.4f ground_found=%d ground_window=%d "
+                    "world_ground_found=%d world_ground=%.2f world_clearance=%.2f world_ground_kind=%u",
+                    clock.worldLoopCounter,helicopter->phase,helicopter->visible,
+                    target ? target->driverNumber : -1,helicopter->forceFirstPlayerTarget,helicopter->sourceAirTransit,
+                    helicopter->sourceClimbTarget>helicopter->position[2],
+                    static_cast<double>(helicopter->sourceClimbTarget==std::numeric_limits<float>::lowest()?0.0f:helicopter->sourceClimbTarget),
+                    static_cast<double>(helicopter->position[0]),static_cast<double>(helicopter->position[1]),
+                    static_cast<double>(helicopter->position[2]),static_cast<double>(helicopter->horizontalSpeed),
+                    static_cast<double>(helicopter->verticalVelocity),static_cast<double>(helicopter->groundHeight),
+                    helicopter->attackProfile,helicopter->drops,helicopter->totalDrops,
+                    static_cast<double>(helicopter->attackSeconds),static_cast<double>(helicopter->blockedSeconds),
+                    helicopter->current.group ? helicopter->current.group->id : -1,
+                    carRecoveryOwnedPoseIndex(helicopter->current.group,helicopter->current.pose),
+                    air.previousSection,air.previousDirection,air.currentSection,air.currentDirection,
+                    air.currentSegment,static_cast<double>(air.fraction),air.nextSection,air.nextDirection,
+                    static_cast<int>(helicopter->result),
+                    helicopter->departure.group ? helicopter->departure.group->id : -1,
+                    carRecoveryOwnedPoseIndex(helicopter->departure.group,helicopter->departure.pose),
+                    static_cast<double>(helicopter->targetDistance),
+                    target ? static_cast<double>(std::hypot(target->position[0]-helicopter->position[0],
+                        target->position[1]-helicopter->position[1])) : 0.0,
+                    static_cast<double>(helicopter->yaw),helicopter->movementMode,
+                    helicopter->environment.route ? helicopter->environment.route->nativePreparedInputVersion : 0u,
+                    static_cast<double>(helicopter->sourceDesiredSpeed40),static_cast<double>(helicopter->sourceThrottle40),
+                    helicopter->terrain.lastGround!=nullptr,helicopter->terrain.importedBoundaryOrdinal,
+                    worldGroundFound,worldGroundFound?static_cast<double>(worldGround.supportHeight-5.5f):0.0,
+                    worldGroundFound?static_cast<double>(worldGround.distance):0.0,worldGroundFound?worldGround.sourceKind:9u);
+                host.RecordSessionEvent("gameplay.helicopter",detail);
+            }
             // All race opponents, not only whichever car happens to be
             // fastest at this sample. A mode transition can otherwise
             // disguise a BeltMover velocity discontinuity as a MellowMover
@@ -852,7 +999,7 @@ void ApplicationRuntime::Initialize(const std::filesystem::path& configFile)
     // InitializeEverything12EE98. Native allocation/thread/window setup is
     // supplied by host. All game services retain their actual dependencies.
     s.demo.Init(s.clock,applicationLaunchOptions,DemoDiscConfiguration{});
-    s.demoReplay.BindSessionHost(&s.host);
+    s.demoReplay.BindSessionHost(&s.host,s.profileDirectory);
     applicationSeedRandomNumber(s.joylog);
     applicationLoadConfig(configFile.empty()?s.profileDirectory/NativeTrackOverrideFilename:configFile,s.joylog);
     eMathInit();
@@ -890,24 +1037,23 @@ void ApplicationRuntime::Initialize(const std::filesystem::path& configFile)
     const auto& global=s.global->Resources();
     Require(global.cars && global.track && global.characters && global.driverBehavior,
         "GLOBALB did not publish its original catalogues");
-    s.tracks=std::make_unique<TrackInfoResources>(*global.track);
     s.language.Init(s.files);s.languageInitialized=true;
     s.dynamicTextures=std::make_unique<TexturePack>(texturePackRegistry,s.files,registry.Models(),"DynTextures","GLOBAL/DYNTEX.BIN");
     Require(s.dynamicTextures->LoadTextureTableFromFile("GLOBAL/DYNTEX.BIN"),"Missing final resource GLOBAL/DYNTEX.BIN");
     s.hudTextures=std::make_unique<TexturePack>(texturePackRegistry,s.files,registry.Models(),"HudTextures","GLOBAL/HUDTEX.BIN");
     Require(s.hudTextures->LoadTextureTableFromFile("GLOBAL/HUDTEX.BIN"),"Missing final resource GLOBAL/HUDTEX.BIN");
-    const auto extraCarsDirectory=nativeExecutablePath().parent_path()/"Extras"/"Restored";
-    if(std::filesystem::is_regular_file(extraCarsDirectory/"CATALOG.BIN")) {
-        s.files.MountAdditionalCars(extraCarsDirectory);
-        global.cars->LoadAdditionalCars(s.files.Load("EXTR/CATALOG.BIN"));
-        if(applicationNativeGameplay.restoredCarContent) {
-            s.additionalCarMaterials=std::make_unique<LightMaterialResources>(s.files.Load("EXTR/MATERIALS.BIN"),registry.Models());
-            s.additionalCarTextures=std::make_unique<TexturePack>(texturePackRegistry,registry.Models(),
-                s.files.Load("EXTR/TEXTURES.BIN"),0);
-            s.additionalPaintGeometry=std::make_unique<TrackRouteEditorResources>(
-                s.files.Load("EXTR/GEOMETRY/LAMBOCOP_W.BUN"),&registry.Models());
+    for(const auto& addon:installedNativeAddons(s.files.SourcePath())) {
+        for(const auto& file:addon.catalogs) {
+            const auto data=s.files.Load(file);
+            if(data.size()>=8 && std::memcmp(data.data(),"RESTCARS",8)==0)global.cars->LoadAdditionalCars(data);
+            else global.track->LoadAdditionalScenarios(data);
         }
+        for(const auto& file:addon.materials)s.additionalCarMaterials.push_back(std::make_unique<LightMaterialResources>(s.files.Load(file),registry.Models()));
+        for(const auto& file:addon.textures)s.additionalCarTextures.push_back(std::make_unique<TexturePack>(texturePackRegistry,registry.Models(),
+            s.files.Load(file,static_cast<std::uint32_t>(INT32_MAX)),0));
+        for(const auto& file:addon.geometry)s.additionalPaintGeometry.push_back(std::make_unique<TrackRouteEditorResources>(s.files.Load(file),&registry.Models()));
     }
+    s.tracks=std::make_unique<TrackInfoResources>(*global.track);
     s.carTextures=std::make_unique<TexturePack>(texturePackRegistry,s.files,registry.Models(),"CarTextures","CARS/TEXTURES.BIN");
     Require(s.carTextures->LoadTextureTableFromFile("CARS/TEXTURES.BIN"),"Missing final resource CARS/TEXTURES.BIN");
     worldAudioInitialize(&s.audioQueue,nullptr,0,s.audioRequests.data(),s.audioRequests.size());
@@ -1047,6 +1193,9 @@ bool ApplicationRuntime::Tick()
         s.frameTiming.Reset(resumed);s.simulationClock.Reset(resumed);applicationFrameTiming={};
     }
     auto observed=s.host.FrameTime();
+    // PollEvents, native input and the Win32 host precede sourceMeasure.
+    // Expose this cost instead of attributing its unmeasured time to Vulkan.
+    s.renderHostMs+=std::chrono::duration<double,std::milli>(observed-tickStarted).count();
     const bool updateDue=s.simulationClock.UpdateDue(observed);
     if(updateDue && s.frame->State()==EcstasyFrame::Phase::Ready)s.InvalidatePreparedScene();
     const bool captureReady=s.frame->State()==EcstasyFrame::Phase::Ready;
@@ -1059,8 +1208,8 @@ bool ApplicationRuntime::Tick()
     if(!captureReady && !updateDue && s.PreparedSceneUnchanged()) {
         platform::ScopedNativeDuration measure(s.presentationTiming);
         reusedPreparation=s.host.TrySubmitPreparedFrame();
-        // Preserve the display owner's counter for this real render. It is
-        // independent of logical time, input sampling and GPU completion.
+        // Preserve the display owner's request counter, independent of
+        // logical time and the separately measured physical acceptance count.
         if(reusedPreparation)++s.cameras.renderFrameCounter;
     }
     const auto sourceBefore=s.sourceUpdateTiming.totalNanoseconds;
@@ -1071,6 +1220,15 @@ bool ApplicationRuntime::Tick()
     if(!captureReady && !reusedPreparation)for(;;) {
         advancedPresentation=s.simulationClock.UpdateDue(observed);
         if(advancedPresentation) {
+            // Native host diagnostic: measure actual logical work separately
+            // from captured geometry, GPU execution and reused presentations.
+            std::array<double,10> sourceStages{};
+            auto sourceStageStarted=std::chrono::steady_clock::now();
+            const auto sourceStage=[&](std::size_t index) {
+                const auto now=std::chrono::steady_clock::now();
+                sourceStages[index]+=std::chrono::duration<double,std::milli>(now-sourceStageStarted).count();
+                sourceStageStarted=now;
+            };
             s.InvalidatePreparedScene();
             // The previous logical frame stayed unchanged while additional
             // presentations borrowed it. Retire its post-draw mutations once.
@@ -1091,6 +1249,7 @@ bool ApplicationRuntime::Tick()
             if(s.language.currentLanguage!=s.profilesOwner.currentLanguage)s.language.SetLanguage(s.profilesOwner.currentLanguage);
             const auto* previousSimulation=s.Simulation();
             const bool previouslyInGame=s.flow.inGameFlag!=0;
+            sourceStage(0);
             s.ServiceFlow();
             s.host.SetRacePresentation(s.flow.inGameFlag!=0);
             s.RefreshNativeDisplayGeometry();
@@ -1136,6 +1295,7 @@ bool ApplicationRuntime::Tick()
                 if(restoringFrame)s.clock.worldTimerPolicy=worldPolicy;
             }
             s.sourceJoylogTiming=sourceJoylog;s.pendingLegacyRealClock=sourceJoylog;
+            sourceStage(1);
             Require((s.pendingLegacyRealClock ? gameTimePrepareRealTimestep(&s.clock,elapsed,&s.joylog):
                 gameTimePrepareNativeRealTimestep(&s.clock,elapsed,&s.joylog))!=0,"Native real timestep preparation failed");
             s.scheduledStepQuanta=s.clock.realTimeQuantized>0 ? static_cast<std::uint32_t>(s.clock.realTimeQuantized):60u;
@@ -1172,7 +1332,9 @@ bool ApplicationRuntime::Tick()
                             s.scheduledStepQuanta=static_cast<std::uint32_t>(gameTimeQuantizeElapsed(recordedElapsed));
                         }
                         gameTimeSetWorldElapsed(&s.clock,worldElapsed);s.GenerateInput(replay);
+                        sourceStage(2);
                         const auto stepResult=worldDoTimestep(simulation,worldElapsed);
+                        sourceStage(3);
                         if(stepResult!=WORLD_SIMULATION_OK) {
                             // Report actual owner results without replacing a failure
                             // with a successful step or attributing a global collision
@@ -1269,6 +1431,7 @@ bool ApplicationRuntime::Tick()
                     replayManagerEndFrame(replay,&s.clock);
                 }
             }
+            sourceStage(4);
             s.soundClock.ticks=static_cast<uint32_t>(s.clock.realTimer);
             MenuSystemTick(&s.screens);
             s.trackPhase->ServicePresentation(s.flow,s.profilesOwner);
@@ -1282,20 +1445,37 @@ bool ApplicationRuntime::Tick()
             // views. C++ dispatch targets the actual owner, never a replacement pose.
             for(auto& screen:s.cameras.screens)if(screen.last)
                 Require(carCinematicAdvanceOwned(screen.last)==CAR_CINEMATIC_OK,"Active camera mover update failed");
+            sourceStage(5);
             s.AudioResult(soundUpdate(s.soundBindings,s.trackPhase->Simulation(),s.speechStream,s.profilesOwner,s.parameters,s.flow,&s.joylog),"Original sound frame");
+            sourceStage(6);
             if(s.audioOpened)s.AudioResult(s.host.PumpAudio(s.sound),"Physical audio frame");
+            sourceStage(7);
             joystickUpdatePortRumblers(s.input,s.clock);
             for(int32_t port=0;port<2;++port)if(s.input.pendingMotorDirty[port]) {
                 s.host.SetRumble(port,s.input.pendingMotorBytes[port][0],s.input.pendingMotorBytes[port][1]);s.input.pendingMotorDirty[port]=0;
             }
+            sourceStage(8);
             if(simulation)carCameraShakeAdvance(s.trackPhase->ViewMovers()->environment.shake,s.clock.realTimeElapsed);
             // Temporal driver state belongs to the same logical update as
             // input and cameras. Every visible view samples this prepared
             // pose; extra presentations and culling never advance its clock.
             if(simulation && simulation->world)
                 for(std::int32_t index=0;index<simulation->world->totalCars;++index)
-                    if(auto* car=simulation->world->carTable[index])
+                    if(auto* car=simulation->world->carTable[index]) {
+                        carRenderAdvanceSurfaceLighting(car,s.clock.worldTimeFrames);
                         if(car->visual)carDriverVisualAdvance(car->visual);
+                    }
+            sourceStage(9);
+            double sourceTotal=0;for(const auto value:sourceStages)sourceTotal+=value;
+            if(sourceTotal>=8.0 && sourceStageStarted-s.lastSlowSourceReport>=std::chrono::seconds(1)) {
+                s.lastSlowSourceReport=sourceStageStarted;
+                char detail[768]{};
+                std::snprintf(detail,sizeof(detail),
+                    "loop=%d scenario=%d total_ms=%.3f prepare_ms=%.3f flow_input_ms=%.3f replay_input_ms=%.3f world_ms=%.3f replay_end_ms=%.3f ui_camera_ms=%.3f audio_ms=%.3f audio_device_ms=%.3f rumble_ms=%.3f driver_pose_ms=%.3f capture_excluded=1",
+                    s.clock.worldLoopCounter,s.parameters.selectedScenario,sourceTotal,sourceStages[0],sourceStages[1],
+                    sourceStages[2],sourceStages[3],sourceStages[4],sourceStages[5],sourceStages[6],sourceStages[7],sourceStages[8],sourceStages[9]);
+                platform::RecordSessionEvent("gameplay.slow_source_tick",detail);
+            }
             s.pendingClockAdvance=true;
             s.simulationClock.CompleteStep(s.scheduledStepQuanta);
             ++updates;
@@ -1319,7 +1499,9 @@ bool ApplicationRuntime::Tick()
         const auto sealStarted=std::chrono::steady_clock::now();
         s.frame->Seal();
         const auto sealCompleted=std::chrono::steady_clock::now();
-        captureMilliseconds+=std::chrono::duration<double,std::milli>(sealStarted-captureStarted).count();
+        const auto capturedMilliseconds=std::chrono::duration<double,std::milli>(sealStarted-captureStarted).count();
+        captureMilliseconds+=capturedMilliseconds;
+        s.renderCaptureMaxMs=std::max(s.renderCaptureMaxMs,capturedMilliseconds);
         sealMilliseconds+=std::chrono::duration<double,std::milli>(sealCompleted-sealStarted).count();
         ++captures;
         // Bound work per host call while carrying outstanding logical steps
@@ -1371,19 +1553,34 @@ bool ApplicationRuntime::Tick()
     s.deferredPresentationCpuMilliseconds=0.0;
     s.deferredCaptureMilliseconds=0.0;s.deferredSealMilliseconds=0.0;
     s.deferredLogicalUpdates=0;s.deferredSceneCaptures=0;
-    applicationGpuTimingAvailable=hasRenderTiming && renderTiming.gpuTimeAvailable;
-    if(s.clock.realTimeFrames>0 && (s.clock.realTimeFrames&8)!=((s.clock.realTimeFrames-1)&8)) {
-        const auto rate=[](double milliseconds) {return static_cast<float>(1000.0/std::max(milliseconds,0.001));};
-        applicationPreviousCpuFrameRate=rate(updateMs+renderTiming.gatherMilliseconds+renderTiming.recordSubmitMilliseconds);
-        applicationPreviousGpuFrameRate=applicationGpuTimingAvailable?rate(renderTiming.gpuMilliseconds):0.0f;
-    }
     if(hasRenderTiming) {
+        if(renderTiming.asynchronousPresentation && (!s.renderAcceptedBaselineValid ||
+           renderTiming.acceptedPresentCount<s.renderAcceptedBaseline)) {
+            s.renderAcceptedBaseline=renderTiming.acceptedPresentCount;s.renderAcceptedBaselineValid=true;
+        }
         ++s.renderTimedFrames;s.renderUpdateMs+=updateMs;
         s.renderCaptureMs+=captureMs;s.renderSealMs+=sealMs;
         s.renderLogicalUpdates+=logicalUpdates;s.renderSceneCaptures+=sceneCaptures;
         s.renderPreparedFrames+=renderTiming.reusedPreparation?1u:0u;
+        s.renderInstanceRecords+=renderTiming.instanceRecords;
+        s.renderInstanceReused+=renderTiming.instanceRecordCacheHits;
+        s.renderPresentationBlits+=renderTiming.presentationBlits;
+        s.renderPresentationImageReuses+=renderTiming.presentationImageReuses;
+        s.renderPresentationRetireBatches+=renderTiming.presentationRetireBatches;
         s.renderGatherMs+=renderTiming.gatherMilliseconds;s.renderFenceMs+=renderTiming.fenceWaitMilliseconds;
+        s.renderGatherMaxMs=std::max(s.renderGatherMaxMs,renderTiming.gatherMilliseconds);
+        s.renderSubmitMaxMs=std::max(s.renderSubmitMaxMs,renderTiming.recordSubmitMilliseconds);
+        s.renderFenceMaxMs=std::max(s.renderFenceMaxMs,renderTiming.fenceWaitMilliseconds);
+        s.renderDrawDataUploadBytes+=renderTiming.drawDataUploadBytes;
+        s.renderDrawDataRequestedBytes+=renderTiming.drawDataRequestedBytes;
+        s.renderDrawDataGrowths+=renderTiming.drawDataBufferGrowths;
+        s.renderDrawDataAllocationBytes+=renderTiming.drawDataAllocationBytes;
+        s.renderPipelineBuildMs+=renderTiming.pipelineBuildMilliseconds;
+        s.renderPipelineBuildMaxMs=std::max(s.renderPipelineBuildMaxMs,renderTiming.pipelineBuildMilliseconds);
         s.renderSubmitMs+=renderTiming.recordSubmitMilliseconds;s.renderPresentMs+=renderTiming.presentMilliseconds;
+        s.renderQueueJobs+=renderTiming.queueCompletedJobs;s.renderQueueSubmitMs+=renderTiming.queueSubmitMilliseconds;
+        s.renderAcquireMs+=renderTiming.acquireMilliseconds;s.renderQueueWaitMs+=renderTiming.queueWaitMilliseconds;
+        s.renderAcquireHostWaitMs+=renderTiming.acquireHostWaitMilliseconds;s.renderPresentRecycleMs+=renderTiming.presentRecycleWaitMilliseconds;
         if(renderTiming.gpuTimeAvailable && renderTiming.completedGpuFrame!=s.lastCompletedGpuFrame) {
             ++s.gpuTimedFrames;s.renderGpuMs+=renderTiming.gpuMilliseconds;
             s.lastCompletedGpuFrame=renderTiming.completedGpuFrame;
@@ -1391,13 +1588,17 @@ bool ApplicationRuntime::Tick()
         const auto timingObserved=s.host.FrameTime();
         if(timingObserved-s.renderTimingWindowStart>=std::chrono::seconds(5)) {
             const auto count=static_cast<double>(s.renderTimedFrames);
+            const auto accepted=renderTiming.asynchronousPresentation ?
+                renderTiming.acceptedPresentCount-s.renderAcceptedBaseline:s.renderTimedFrames;
+            const auto queueCount=renderTiming.asynchronousPresentation ? static_cast<double>(s.renderQueueJobs):count;
             const auto windowMilliseconds=std::chrono::duration<double,std::milli>(timingObserved-s.renderTimingWindowStart).count();
-            char detail[768]{};
+            char detail[2048]{};
             std::snprintf(detail,sizeof(detail),
                 "frames=%llu cpu_update_ms=%.3f cpu_gather_ms=%.3f cpu_submit_ms=%.3f fence_wait_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_samples=%llu gpu_completed_frame=%llu hud_fps=%.2f hud_frame_ms=%.3f "
-                "cpu_update_only_ms=%.3f cpu_capture_ms=%.3f cpu_seal_ms=%.3f logical_updates=%llu scene_captures=%llu window_ms=%.3f prepared_frames=%llu",
-                static_cast<unsigned long long>(s.renderTimedFrames),s.renderUpdateMs/count,s.renderGatherMs/count,
-                s.renderSubmitMs/count,s.renderFenceMs/count,s.renderPresentMs/count,
+                "cpu_update_only_ms=%.3f cpu_capture_ms=%.3f cpu_seal_ms=%.3f logical_updates=%llu scene_captures=%llu window_ms=%.3f prepared_frames=%llu instance_records=%llu instance_reused=%llu present_blits=%llu present_image_reuses=%llu cpu_samples=%llu queue_jobs=%llu queue_submit_ms=%.3f async_queue=%u acquire_ms=%.3f queue_wait_ms=%.3f acquire_host_wait_ms=%.3f present_recycle_wait_ms=%.3f present_fence_sync=%u present_retire_batches=%llu queue_on_window_thread=%u present_mode=%u cpu_host_ms=%.3f "
+                "draw_data_staged=%u draw_data_upload_bytes=%llu draw_data_requested_bytes=%llu draw_data_growths=%llu draw_data_allocated_bytes=%llu capture_max_ms=%.3f gather_max_ms=%.3f submit_max_ms=%.3f fence_max_ms=%.3f draw_data_local=%u pipeline_build_ms=%.3f pipeline_build_max_ms=%.3f pcie_gen=%u pcie_lanes=%u",
+                static_cast<unsigned long long>(accepted),s.renderUpdateMs/count,s.renderGatherMs/count,
+                s.renderSubmitMs/count,s.renderFenceMs/count,queueCount?s.renderPresentMs/queueCount:0.0,
                 s.gpuTimedFrames?s.renderGpuMs/static_cast<double>(s.gpuTimedFrames):0.0,
                 static_cast<unsigned long long>(s.gpuTimedFrames),static_cast<unsigned long long>(s.lastCompletedGpuFrame),
                 applicationFrameTiming.framesPerSecond,applicationFrameTiming.frameMilliseconds,
@@ -1405,11 +1606,36 @@ bool ApplicationRuntime::Tick()
                 s.renderCaptureMs/count,s.renderSealMs/count,
                 static_cast<unsigned long long>(s.renderLogicalUpdates),
                 static_cast<unsigned long long>(s.renderSceneCaptures),windowMilliseconds,
-                static_cast<unsigned long long>(s.renderPreparedFrames));
+                static_cast<unsigned long long>(s.renderPreparedFrames),
+                static_cast<unsigned long long>(s.renderInstanceRecords),
+                static_cast<unsigned long long>(s.renderInstanceReused),
+                static_cast<unsigned long long>(s.renderPresentationBlits),
+                static_cast<unsigned long long>(s.renderPresentationImageReuses),
+                static_cast<unsigned long long>(s.renderTimedFrames),static_cast<unsigned long long>(s.renderQueueJobs),
+                queueCount?s.renderQueueSubmitMs/queueCount:0.0,renderTiming.asynchronousPresentation?1u:0u,
+                queueCount?s.renderAcquireMs/queueCount:0.0,s.renderQueueWaitMs/count,
+                queueCount?s.renderAcquireHostWaitMs/queueCount:0.0,queueCount?s.renderPresentRecycleMs/queueCount:0.0,
+                renderTiming.presentationFenceSync?1u:0u,static_cast<unsigned long long>(s.renderPresentationRetireBatches),
+                renderTiming.queueOnWindowThread?1u:0u,renderTiming.nativePresentMode,s.renderHostMs/count,
+                renderTiming.drawDataStaged?1u:0u,static_cast<unsigned long long>(s.renderDrawDataUploadBytes),
+                static_cast<unsigned long long>(s.renderDrawDataRequestedBytes),
+                static_cast<unsigned long long>(s.renderDrawDataGrowths),static_cast<unsigned long long>(s.renderDrawDataAllocationBytes),
+                s.renderCaptureMaxMs,s.renderGatherMaxMs,s.renderSubmitMaxMs,s.renderFenceMaxMs,
+                renderTiming.drawDataDeviceLocal?1u:0u,s.renderPipelineBuildMs,s.renderPipelineBuildMaxMs,
+                renderTiming.pcieLinkGeneration,renderTiming.pcieLinkWidth);
             s.host.RecordSessionEvent("render.timing_window",detail);
             s.renderTimingWindowStart=timingObserved;s.renderTimedFrames=0;s.gpuTimedFrames=0;
-            s.renderUpdateMs=0.0;s.renderCaptureMs=0.0;s.renderSealMs=0.0;
+            s.renderUpdateMs=0.0;s.renderCaptureMs=0.0;s.renderSealMs=0.0;s.renderHostMs=0.0;
+            s.renderCaptureMaxMs=0.0;s.renderGatherMaxMs=0.0;s.renderSubmitMaxMs=0.0;s.renderFenceMaxMs=0.0;
+            s.renderDrawDataUploadBytes=0;s.renderDrawDataRequestedBytes=0;s.renderDrawDataGrowths=0;s.renderDrawDataAllocationBytes=0;
+            s.renderPipelineBuildMs=0.0;s.renderPipelineBuildMaxMs=0.0;
             s.renderLogicalUpdates=0;s.renderSceneCaptures=0;s.renderPreparedFrames=0;
+            s.renderInstanceRecords=0;s.renderInstanceReused=0;
+            s.renderPresentationBlits=0;s.renderPresentationImageReuses=0;
+            s.renderPresentationRetireBatches=0;
+            s.renderQueueJobs=0;s.renderQueueSubmitMs=0.0;s.renderAcceptedBaseline=renderTiming.acceptedPresentCount;
+            s.renderAcquireMs=0.0;s.renderQueueWaitMs=0.0;
+            s.renderAcquireHostWaitMs=0.0;s.renderPresentRecycleMs=0.0;
             s.renderGatherMs=0.0;s.renderFenceMs=0.0;
             s.renderSubmitMs=0.0;s.renderPresentMs=0.0;s.renderGpuMs=0.0;
         }
@@ -1548,9 +1774,9 @@ std::exception_ptr ApplicationRuntime::ShutdownNoThrow() noexcept
     s.movie.reset();s.environmentMap.reset();
     for(auto* pack:{s.carTextures.get(),s.hudTextures.get(),s.dynamicTextures.get()})
         if(pack)s.RecordCleanupFailure("Texture pack",pack->Shutdown());
-    s.additionalPaintGeometry.reset();
-    s.carTextures.reset();s.additionalCarTextures.reset();s.hudTextures.reset();s.dynamicTextures.reset();
-    s.additionalCarMaterials.reset();
+    s.additionalPaintGeometry.clear();
+    s.carTextures.reset();s.additionalCarTextures.clear();s.hudTextures.reset();s.dynamicTextures.reset();
+    s.additionalCarMaterials.clear();
     s.highScores.reset();s.tracks.reset();s.resources.reset();
     if(s.inputBound) {
         s.Retire("Input type monitoring",[&]{joystickCloseTypeMonitoring(&s.input);});

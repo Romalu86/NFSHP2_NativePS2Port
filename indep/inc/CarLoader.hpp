@@ -7,6 +7,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace hp2 {
 class TexturePack;
@@ -60,8 +61,8 @@ public:
     // It is retained on this same asynchronous CarLoader, not a global copy.
     void BeginLoading(frontend::ApplicationFrontendFlow& flow,const frontend::GameFlowBindings& bindings);
     void LoadingDoneCallback();
-    std::int32_t GetUsedTextures(LoadedSkin& skin,std::uint32_t* keys,std::int32_t count,
-        std::int32_t capacity,std::int32_t frontend) const;
+    std::int32_t GetUsedTextures(LoadedSkin& skin,std::vector<std::uint32_t>& keys,
+        std::int32_t frontend) const;
     bool singleSkinBatch{true};
     std::int32_t frontendTextures{};
 private:

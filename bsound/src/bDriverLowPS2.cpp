@@ -123,7 +123,7 @@ PcmWave DecodePcmWave(const uint8_t* bytes,size_t size)
         throw std::invalid_argument("Sound payload is not an explicit RIFF/WAVE PCM resource");
     const uint64_t end=uint64_t{word(bytes,size,4)}+8u;
     if (end>size || end<12) throw std::out_of_range("RIFF sound extent is invalid");
-    size_t format=0,formatBytes=0,data=0,dataBytes=0;
+    size_t format=0,formatBytes=0,data=0,dataBytes=0,loops=0,loopBytes=0;
     for (size_t at=12;at<end;) {
         if (end-at<8) throw std::out_of_range("Truncated sound chunk header");
         const uint32_t kind=word(bytes,size,at),count=word(bytes,size,at+4);
@@ -135,6 +135,9 @@ PcmWave DecodePcmWave(const uint8_t* bytes,size_t size)
         } else if (kind==0x61746164u) {
             if (data) throw std::invalid_argument("Repeated sound PCM data chunk");
             data=at+8;dataBytes=count;
+        } else if(kind==0x6c706d73u) {
+            if(loops)throw std::invalid_argument("Repeated PCM loop descriptor");
+            loops=at+8;loopBytes=count;
         }
         at=static_cast<size_t>(next);
     }
@@ -151,6 +154,16 @@ PcmWave DecodePcmWave(const uint8_t* bytes,size_t size)
         word(bytes,size,format+8)!=rate*align || dataBytes%align)
         throw std::invalid_argument("Unsupported or inconsistent PCM sound format");
     PcmWave result;result.channels=channels;result.sampleRate=rate;
+    if(loops) {
+        if(loopBytes<36 || word(bytes,size,loops+28)>1 || (word(bytes,size,loops+28)==1 && loopBytes<60))
+            throw std::invalid_argument("Invalid PCM loop table");
+        if(word(bytes,size,loops+28)==1) {
+            const auto start=word(bytes,size,loops+44),loopEnd=word(bytes,size,loops+48);
+            if(start>loopEnd || loopEnd>=dataBytes/align || word(bytes,size,loops+40)!=0)
+                throw std::invalid_argument("PCM loop exceeds its sample frames");
+            result.loopStartFrame=start;result.loopEndFrame=loopEnd+1;
+        }
+    }
     result.samples.resize(dataBytes/(bits/8u));
     for (size_t sample=0;sample<result.samples.size();++sample) {
         if (bits==8) result.samples[sample]=static_cast<int16_t>((int32_t{bytes[data+sample]}-128)*256);
@@ -395,6 +408,37 @@ PcmWave DecodeSoundStreamRange(const WorldAudioRequest& operation)
     return DecodeStreamRangeSnapshot(CaptureStreamDecodeRange(operation));
 }
 
+uint16_t NativeResidentCueChannels(const WorldAudioBank& bank,const WorldAudioCue& cue)
+{
+    if(!cue.metadata || cue.metadataSize!=52)throw std::invalid_argument("Resident cue has no exact native MSH record");
+    const auto legacy=static_cast<uint16_t>(GetChannelNum(cue.metadata[0x21])+1u);
+    // Metadata-only source voices keep the original contract. The actual
+    // resident backend still requires encoded bytes before any PLAY.
+    if(!bank.metadata || !bank.encodedSamples)return legacy;
+    const auto base=reinterpret_cast<uintptr_t>(bank.metadata),address=reinterpret_cast<uintptr_t>(cue.metadata);
+    if(address<base || address-base>bank.metadataSize || bank.metadataSize-(address-base)<52)
+        throw std::invalid_argument("Resident cue metadata is outside its actual bank owner");
+    const auto offset=word(cue.metadata,52,0x28);
+    if(offset>=bank.encodedSampleSize)throw std::out_of_range("Resident cue channel format exceeds its bank");
+    const auto* data=bank.encodedSamples+offset;const auto bytes=bank.encodedSampleSize-offset;
+    if(bytes<12 || word(data,bytes,0)!=0x46464952u)return legacy;
+    const auto extent=std::uint64_t(word(data,bytes,4))+8;
+    if(extent>bytes || extent<12 || word(data,bytes,8)!=0x45564157u)
+        throw std::invalid_argument("Resident RIFF channel descriptor is truncated");
+    for(std::size_t at=12;at+8<=extent;) {
+        const auto count=word(data,bytes,at+4);
+        if(count>extent-at-8)throw std::invalid_argument("Resident RIFF channel chunk exceeds its declared extent");
+        if(word(data,bytes,at)==0x20746d66u) {
+            if(count<16)throw std::invalid_argument("Resident RIFF fmt channel descriptor is truncated");
+            const auto channels=static_cast<uint16_t>(word(data,bytes,at+8)>>16);
+            if(channels!=1 && channels!=2)throw std::invalid_argument("Resident RIFF PCM must declare mono or stereo");
+            return channels;
+        }
+        at+=8+std::size_t(count)+(count&1u);
+    }
+    throw std::invalid_argument("Resident RIFF cue has no authored fmt channels");
+}
+
 PcmWave DecodeSoundBankCue(const WorldAudioBank& bank,size_t at)
 {
     if (!bank.metadata || !bank.encodedSamples || bank.metadataSize<12 || at<12 ||
@@ -584,10 +628,14 @@ std::shared_ptr<const PcmWave> NativeSoundBankCache::Acquire(size_t metadataOffs
     const auto* encoded=bank_->encodedSamples+entry.offset;
     PcmWave pcm;
     try {
-        pcm=entry.bytes>=12u && word(encoded,entry.bytes,0)==0x46464952u ?
+        const bool nativeWave=entry.bytes>=12u && word(encoded,entry.bytes,0)==0x46464952u;
+        pcm=nativeWave ?
             DecodePcmWave(encoded,entry.bytes):
             DecodePs2Adpcm(encoded,entry.bytes,entry.rate,1,16,true);
-        if (pcm.channels!=1)
+        // MSH's resident Sony-ADPCM transport is mono. The explicitly
+        // supported native RIFF extension carries its own channel count;
+        // preserve source stereo instead of rejecting/downmixing that PCM.
+        if ((!nativeWave && pcm.channels!=1) || (nativeWave && pcm.channels!=1 && pcm.channels!=2))
             throw std::invalid_argument("PCM channels disagree with the authored mono MSH cue");
     } catch (const std::exception& error) {
         const char* name=reinterpret_cast<const char*>(bank_->metadata+metadataOffset);
@@ -1387,7 +1435,8 @@ struct bSound::NativeDevice {
                 if (!operation.cue || !operation.cue->metadata || operation.cue->metadataSize!=52)
                     throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,E_INVALIDARG,"Prime has no actual MSH record"};
                 rate=hp2::audio::word(operation.cue->metadata,52,0x20)>>16;
-                channels=static_cast<uint16_t>(hp2::audio::GetChannelNum(operation.cue->metadata[0x21])+1);
+                if(!operation.bank)throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,E_INVALIDARG,"Resident PRIME has no bank owner"};
+                channels=hp2::audio::NativeResidentCueChannels(*operation.bank,*operation.cue);
             }
             (void)allocate(operation,rate,channels);return;
         }

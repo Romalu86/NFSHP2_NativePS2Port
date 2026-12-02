@@ -92,7 +92,9 @@ size_t fernShakersCount(const FernShakerSystem* system);
 #include <memory>
 #include <vector>
 
+struct TerrainTopology;
 namespace hp2 {
+class TrackScenarioData;
 class VisibleZoneResources final {
 public:
     explicit VisibleZoneResources(EditorMarkerResources& models);
@@ -142,12 +144,17 @@ struct SceneryNativeRenderStatistics {
 class SceneryResources final {
 public:
     explicit SceneryResources(const std::vector<std::uint8_t>& bundle,
-        EditorMarkerResources& models,bool reverse);
+        EditorMarkerResources& models,bool reverse,bool importedTrack=false,const NativeTrackWorldFrame& frame={});
     ~SceneryResources();
     SceneryResources(const SceneryResources&)=delete;
     SceneryResources& operator=(const SceneryResources&)=delete;
     Scenery& Native() noexcept { return native_; }
+    const Scenery& Native() const noexcept { return native_; }
     EditorMarkerResources& Models() noexcept { return *models_; }
+    const EditorMarkerResources& Models() const noexcept { return *models_; }
+    // Immutable instance transform already used by static native drawing.
+    // Airborne support borrows it once at load; billboards remain excluded.
+    const std::array<float,16>* StaticRenderFrame(const ScenerySection& section,std::size_t instance) const noexcept;
     const SceneryNativeRenderStatistics& NativeRenderStatistics() const noexcept { return nativeRenderStatistics_; }
     // Source visibility-zone selection, retained34104 tree traversal and
     // DrawAScenery LOD selection feed the actual model strip consumer.
@@ -155,7 +162,33 @@ public:
         std::size_t capacity=128);
     void Render(const CarCinematicScreen& view,EcstasyFrame& frame,std::uint32_t viewMask,
         std::int32_t worldFrames,bool retainPausedView=false,bool emitGeometry=true);
+    void BindSourceStartLines(const TrackScenarioData& track,TerrainTopology& terrain);
+    std::size_t RenderSourceStartLines(const CarCinematicScreen& view,EcstasyFrame& frame) const;
+    std::size_t SourceStartLineCount() const noexcept {return sourceStartLines_.size();}
+    std::size_t SourceStartLineVertices() const noexcept {return sourceStartLineVertices_;}
+    std::size_t SourceStartLineMissingGround() const noexcept {return sourceStartLineMissingGround_;}
 private:
+    NativeTrackWorldFrame worldFrame_{};
+    bool importedTrack_{};
+    TerrainTopology* sourceTerrain_{};
+    std::array<std::int32_t,10> sourceRenderOrdinals_{{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}};
+    std::array<const Car*,10> sourceRenderCars_{};
+    struct SourceFogView {
+        std::int32_t occurrence{-1},lastFrame{};
+        std::array<std::int32_t,2> rampFrame{{1,1}};
+        // Per source transition: origin, difference, increment. Retargeting
+        // deliberately retains these until source interpolate resets them.
+        std::array<std::array<float,3>,2> transition{};
+        std::array<std::array<float,4>,2> current{};
+    };
+    std::array<SourceFogView,10> sourceFogViews_{};
+    std::array<std::uint64_t,64> sourceCompetingOwners_{};
+    struct SourceStartLine {
+        std::array<float,3> position{};
+        std::vector<EditorMarkerSolidGeometry::Strip> packets;
+    };
+    std::vector<SourceStartLine> sourceStartLines_;
+    std::size_t sourceStartLineVertices_{},sourceStartLineMissingGround_{};
     struct SectionStorage;
     struct PausedView;
     std::array<std::unique_ptr<PausedView>,10> pausedViews_;
@@ -173,15 +206,23 @@ private:
         std::uint8_t nativeLod{};
     };
     struct RenderNode {std::size_t index{};std::int32_t clip{};};
-    struct RenderSectionCapture {
+    struct alignas(64) RenderSectionCapture {
         std::vector<RenderDraw> draws;
         std::vector<RenderNode> nodes;
         std::array<std::size_t,3> lods{};
         std::size_t visited{};
+        std::array<std::byte,64-(sizeof(draws)+sizeof(nodes)+sizeof(lods)+sizeof(visited))%64> nativeCachePadding{};
     };
     std::vector<RenderDraw> drawScratch_;
     std::vector<RenderNode> nodeScratch_;
     std::vector<RenderSectionCapture> sectionCaptureScratch_;
+    struct RenderSectionGroup {
+        SectionStorage* storage{};
+        std::vector<std::size_t> ordinals;
+        std::vector<std::uint8_t> nearState;
+    };
+    std::vector<RenderSectionGroup> sectionGroupScratch_;
+    std::vector<std::int32_t> rootClipScratch_;
     std::vector<std::optional<SceneLightContext>> lightContextScratch_;
     struct PreparedVisibility {
         const EditorMarkerSolid* solid{};
@@ -200,6 +241,7 @@ private:
     std::size_t nativeInstanceCapacity_{};
     std::uint32_t renderGeneration_{};
     SceneryNativeRenderStatistics nativeRenderStatistics_{};
+    std::int32_t SourceRenderOrdinal(const CarCinematicScreen& view);
     const SceneryVisibleZone* CollectSections(const CarCinematicScreen& view,
         std::vector<std::int16_t>& output,std::size_t capacity,std::size_t* sourceCount=nullptr);
     // Native journal cadence only; it does not participate in visibility.

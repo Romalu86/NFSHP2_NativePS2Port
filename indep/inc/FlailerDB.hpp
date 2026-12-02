@@ -71,7 +71,8 @@ public:
     // their physical files complete. Existing decoded object addresses stay
     // stable. A bundle must retire its UI users before RemoveBundle.
     explicit FlailerResources(EditorMarkerResources& modelRegistry);
-    std::uint64_t AppendBundle(const std::vector<std::uint8_t>& authored);
+    std::uint64_t AppendBundle(const std::vector<std::uint8_t>& authored,
+        const NativeTrackWorldFrame& frame={});
     bool CanRemoveBundle(std::uint64_t token) const;
     bool RemoveBundle(std::uint64_t token);
     explicit FlailerResources(GameResources& resources,
@@ -93,6 +94,7 @@ public:
     FlailerScreenResource* FindScreen(std::uint32_t key);
     void CloneOptionsPage(std::uint32_t key,std::size_t rows);
     FlailerTextChunk& CloneNativeText(std::uint32_t screen,const FlailerTextChunk& source,std::uint32_t key);
+    FlailerBitmapChunk& CloneNativeBitmap(std::uint32_t screen,const FlailerBitmapChunk& source,std::uint32_t key);
     void AddNativeBackHints();
     void CloneProfileKeyboard(std::uint32_t screen);
     void AddNativeAudioMaster(std::uint32_t screen);
@@ -142,7 +144,7 @@ public:
 private:
     FlailerResources(std::vector<std::vector<std::uint8_t>> bundles,
         const EditorMarkerTexture* textures,std::size_t textureCount,
-        EditorMarkerResources* modelRegistry);
+        EditorMarkerResources* modelRegistry,const NativeTrackWorldFrame& frame={});
     struct Storage;
     std::unique_ptr<Storage> storage_;
 };
